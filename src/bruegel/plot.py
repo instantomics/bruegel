@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import scanpy as sc
 import pathlib
+import polyptich as pp
 
 
 class RectangleCollection(mpl.collections.Collection):
@@ -194,10 +195,11 @@ def plot_spatial(
     show_locations=False,
     legend_ax=None,
     show_grid=False,
+    step_grid=100,
     scale_spot=1,
     zorder=0,
     norm="minmax",
-    spot_to_pixel="image",
+    spot_to_pixel=None,
     layer=None,
     fig_width=None,
     fig_height=None,
@@ -244,13 +246,11 @@ def plot_spatial(
     zorder
         Zorder of the spots.
     spot_to_pixel
-        Key in adata.obsm. Should be a 2D array with x and y coordinates in pixels.
+        Key in adata.obsm. Should point to a 2D array with x and y coordinates in pixels. If None, use "image". If provided in the image, use that.
     transparent_colors
         Colors to make transparent.
     """
     image = adata.uns["spatial"]["images"][image_id]
-    w = image["dimensions"][1] * image["microns_per_pixel"]
-    h = image["dimensions"][0] * image["microns_per_pixel"]
 
     if ax is None:
         fig, ax = plt.subplots(figsize=figsize, dpi=100)
@@ -259,6 +259,11 @@ def plot_spatial(
         fig = ax.get_figure()
     axsize = ax.get_window_extent().transformed(fig.dpi_scale_trans.inverted()).size
 
+    if spot_to_pixel is None:
+        if "spot_to_pixel" in image:
+            spot_to_pixel = image["spot_to_pixel"]
+        else:
+            spot_to_pixel = "image"
     if spot_to_pixel not in adata.obsm:
         raise ValueError(f"Could not find {spot_to_pixel} in adata.obsm")
 
@@ -306,6 +311,19 @@ def plot_spatial(
                 img = np.concatenate([img] * 3, axis=2)
             else:
                 img = image["image"]
+            extents_image = (extents / image["microns_per_pixel"]).astype(int)
+
+            # TODO: if out of bounds, simply pad with white
+            if extents_image[0, 0] < 0:
+                raise ValueError("Extents are out of bounds")
+            if extents_image[1, 0] < 0:
+                raise ValueError("Extents are out of bounds")
+            if extents_image[0, 1] > image["dimensions"][1]:
+                raise ValueError("Extents are out of bounds")
+            if extents_image[1, 1] > image["dimensions"][0]:
+                raise ValueError("Extents are out of bounds")
+
+            img = img[extents_image[1, 0]:extents_image[1, 1], extents_image[0, 0]:extents_image[0, 1]]
         else:
             import tiffslide
 
@@ -324,13 +342,17 @@ def plot_spatial(
                 raise ValueError("image should be a numpy array or tiffslide.TiffSlide")
             
         # make transparent
-        for transparent_color in transparent_colors:
-            transparent_color = ((np.array(mpl.colors.hex2color(transparent_color)))*255).astype(int)
-            img = np.where(
-                (img == transparent_color).all(axis=2)[:, :, None],
-                np.array([255, 255, 255]),
-                img,
-            )
+        # for transparent_color in transparent_colors:
+        #     transparent_color = ((np.array(mpl.colors.hex2color(transparent_color)))*255).astype(int)
+        #     img = np.where(
+        #         (img == transparent_color).all(axis=2)[:, :, None],
+        #         np.array([255, 255, 255]),
+        #         img,
+        #     )
+
+        if img.shape[0] == 0 or img.shape[1] == 0:
+            print(extents_image)
+            raise ValueError("No image data found in the specified area")
 
         ax.imshow(
             img,
@@ -397,13 +419,21 @@ def plot_spatial(
 
         # Choose colormap
         if len(plotdata) > 0:
-            if "rotation" not in adata.uns["spatial"]:
-                adata.uns["spatial"]["rotation"] = 0
 
+            # determine rotation
+            if "rotation" in image:
+                rotation = image["rotation"]
+            else:
+                if "rotation" not in adata.uns["spatial"]:
+                    rotation = 0
+                else:
+                    rotation = adata.uns["spatial"]["rotation"]
+
+            # TODO: if not rotated, we could use matshow
             collection = RectangleCollection(
                 widths=[radius * scale_spot * 1.01] * len(plotdata),
                 heights=[radius * scale_spot * 1.01] * len(plotdata),
-                angles=[adata.uns["spatial"]["rotation"]] * len(plotdata),
+                angles=[rotation] * len(plotdata),
                 facecolors=cmap(norm(plotdata["expression"])),
                 edgecolors="none",
                 units="xy",
@@ -440,6 +470,10 @@ def plot_spatial(
 
     if show_grid:
         ax.grid()
+        ax.set_xticks(np.arange(*(np.array(ax.get_xlim()) // step_grid * step_grid), step_grid))
+        ax.tick_params(axis="x", which="major", labelrotation=90)
+        ax.set_yticks(np.arange(*(np.array(ax.get_ylim()[::-1]) // step_grid * step_grid), step_grid))
+        ax.tick_params(axis="y", which="major", labelrotation=0)
     else:
         ax.set_xticks([extents[0, 0], extents[0, 0] + size])
         ax.set_xticklabels(["", ""])
@@ -449,8 +483,28 @@ def plot_spatial(
 
         ax.set_yticks([])
 
-    if fig is not None:
-        return fig
+    return fig, [
+        {
+            "norm": norm,
+            "cmap": cmap,
+            "type": "colorbar",
+            "label": color,
+        }
+    ]
+
+def plot_spatial_legend(ax_legends, legends_info):
+    for legend_info in legends_info:
+        if legend_info["type"] == "colorbar":
+            ax_legend = ax_legends.add_right(pp.grid.Panel((0.2, 1.5)))
+            cbar = mpl.colorbar.ColorbarBase(
+                ax_legend,
+                cmap=legend_info["cmap"],
+                norm=legend_info["norm"],
+                orientation="vertical",
+            )
+            # put label underneath color bar
+            ax_legend.annotate(legend_info["label"], xy=(0.5, 0), xytext=(0, -5), textcoords="offset points", ha="center", va="top", fontsize=12)
+            # cbar.set_label(legend_info["label"], rotation = 0, labelpad = 10)
 
 
 def plot_spatial_rgb(
@@ -462,7 +516,6 @@ def plot_spatial_rgb(
     r=None,
     g=None,
     b=None,
-    cmap=mpl.cm.Blues,
     extents=None,
     center=None,
     width=200,
@@ -475,7 +528,7 @@ def plot_spatial_rgb(
     scale_spot=1,
     zorder=0,
     norm="minmax",
-    spot_to_pixel="image",
+    spot_to_pixel=None,
     layer=None,
 ):
     """
@@ -491,10 +544,6 @@ def plot_spatial_rgb(
         Transparency of the image.
     image_id
         Key in adata.uns["spatial"]["images"].
-    color
-        Key in adata.obs or adata.var.
-    cmap
-        Colormap to use.
     extents
         Extents in microns.
     center
@@ -518,7 +567,7 @@ def plot_spatial_rgb(
     zorder
         Zorder of the spots.
     spot_to_pixel
-        Key in adata.obsm. Should be a 2D array with x and y coordinates in pixels.
+        Key in adata.obsm. Should point to a 2D array with x and y coordinates in pixels. If None, use "image". If provided in the image, use that.
     """
     image = adata.uns["spatial"]["images"][image_id]
     w = image["dimensions"][1] * image["microns_per_pixel"]
@@ -531,6 +580,11 @@ def plot_spatial_rgb(
         fig = ax.get_figure()
     axsize = ax.get_window_extent().transformed(fig.dpi_scale_trans.inverted()).size
 
+    if spot_to_pixel is None:
+        if "spot_to_pixel" in image:
+            spot_to_pixel = image["spot_to_pixel"]
+        else:
+            spot_to_pixel = "image"
     if spot_to_pixel not in adata.obsm:
         raise ValueError(f"Could not find {spot_to_pixel} in adata.obsm")
 
@@ -627,6 +681,7 @@ def plot_spatial_rgb(
     ]
 
     # plot spots (if any)
+    legends_info = []
     if len(plotdata) and (r is not None):
         colors = np.zeros((len(plotdata), 3))
         for i, color in enumerate([r, g, b]):
@@ -659,9 +714,17 @@ def plot_spatial_rgb(
                     np.quantile(plotdata["expression"].values, 0.99),
                     # 0, plotdata["expression"].max()
                 )
-                print(normalizer.vmin, normalizer.vmax)
 
             colors[:, i] = np.clip(normalizer(plotdata["expression"]), 0, 1)
+
+            legends_info.append(
+                {
+                    "norm": normalizer,
+                    "cmap": mpl.cm.Reds if i == 0 else mpl.cm.Greens if i == 1 else mpl.cm.Blues,
+                    "type": "colorbar",
+                    "label": color,
+                }
+            )
 
         filter = colors.sum(1) > 0
         plotdata_oi = plotdata.loc[filter]
@@ -669,13 +732,18 @@ def plot_spatial_rgb(
 
         # Choose colormap
         if len(plotdata) > 0:
-            if "rotation" not in adata.uns["spatial"]:
-                adata.uns["spatial"]["rotation"] = 0
+            if "rotation" in image:
+                rotation = image["rotation"]
+            else:
+                if "rotation" not in adata.uns["spatial"]:
+                    rotation = 0
+                else:
+                    rotation = adata.uns["spatial"]["rotation"]
 
             collection = RectangleCollection(
                 widths=[radius * scale_spot] * len(plotdata_oi),
                 heights=[radius * scale_spot] * len(plotdata_oi),
-                angles=[adata.uns["spatial"]["rotation"]] * len(plotdata_oi),
+                angles=[rotation] * len(plotdata_oi),
                 facecolors=colors_oi,
                 edgecolors="none",
                 units="xy",
@@ -720,5 +788,5 @@ def plot_spatial_rgb(
 
         ax.set_yticks([])
 
-    if fig is not None:
-        return fig
+    return fig, legends_info
+

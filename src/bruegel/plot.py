@@ -729,6 +729,9 @@ def plot_spatial_rgb(
         filter = colors.sum(1) > 0
         plotdata_oi = plotdata.loc[filter]
         colors_oi = colors[filter]
+        opacity = np.sqrt(np.max(colors_oi, axis = 1))
+        colors_oi = colors_oi / colors_oi.max(0)
+        colors_oi = np.concatenate([colors_oi, opacity[:, None]], axis=1)
 
         # Choose colormap
         if len(plotdata) > 0:

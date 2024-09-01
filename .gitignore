@@ -9,3 +9,4 @@ code/*.png
 output/
 pixi.toml
 pixi.lock
+dist/

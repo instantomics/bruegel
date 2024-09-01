@@ -161,6 +161,36 @@ def read_tiff_slide(image_tif, extents, microns_per_pixel, axsize, desired_dpi=3
     )
     return img
 
+def read_zarr_slide(image_zarr, extents, microns_per_pixel, axsize, desired_dpi=300):
+    from ome_zarr.io import parse_url
+    if isinstance(image_zarr, (pathlib.Path, str)):
+        pass
+    else:
+        raise ValueError("image_zarr should be a path to a zarr file")
+
+    # calculate expected dpi based on axis sizes and extents
+    size_pixels = np.diff(extents)[:, 0] / microns_per_pixel
+    desired_dpi = 300
+    expected_dpi = (size_pixels / np.array(axsize)).min()
+    zoom = expected_dpi / desired_dpi
+
+    # round to nearest power of 2
+    level = int(np.round(np.log2(zoom)))
+    mag = 2 ** level
+
+    # read image
+    from ome_zarr.reader import Reader
+    reader = Reader(parse_url(image_zarr))
+    nodes = list(reader())
+
+    # first node is the image
+    image_node = nodes[0]
+    extents_image = (extents / microns_per_pixel / mag).astype(int)
+
+    # ome_zarr stores in CMY => 255-
+    img = 255-image_node.data[level][:, extents_image[1, 0]:extents_image[1, 1], extents_image[0, 0]:extents_image[0, 1]].transpose(1, 2, 0)
+    return img
+
 
 def get_value(adata, color, layer=None):
     if color in adata.var.index:
@@ -193,7 +223,6 @@ def plot_spatial(
     grayscale=False,
     figsize=(5, 5),
     show_locations=False,
-    legend_ax=None,
     show_grid=False,
     step_grid=100,
     scale_spot=1,
@@ -201,8 +230,6 @@ def plot_spatial(
     norm="minmax",
     spot_to_pixel=None,
     layer=None,
-    fig_width=None,
-    fig_height=None,
     transparent_colors = ("#FFFFFF", ),
     alpha_spot = 1,
 ):
@@ -237,8 +264,6 @@ def plot_spatial(
         Figure size, only used if ax is None.
     show_locations
         Whether to show the spot locations.
-    legend_ax
-        Matplotlib axis to plot the legend on.
     show_grid
         Whether to show the grid.
     scale_spot
@@ -338,6 +363,17 @@ def plot_spatial(
                     axsize,
                     desired_dpi=100,
                 )
+            elif (
+                isinstance(image["image"], (str, pathlib.Path))
+                and (str(image["image"]).endswith(".zarr"))
+            ):
+                img = read_zarr_slide(
+                    image["image"],
+                    extents,
+                    image["microns_per_pixel"],
+                    axsize,
+                    desired_dpi=100,
+            )
             else:
                 raise ValueError("image should be a numpy array or tiffslide.TiffSlide")
             
@@ -351,9 +387,10 @@ def plot_spatial(
         #     )
 
         if img.shape[0] == 0 or img.shape[1] == 0:
-            print(extents_image)
-            raise ValueError("No image data found in the specified area")
+            raise ValueError("No image data found in the specified area", f"{extents=}", f"{extents_image=}")
 
+        if img.ndim == 2:
+            img = np.stack([img] * 3, axis=2)
         ax.imshow(
             img,
             extent=[
@@ -429,7 +466,7 @@ def plot_spatial(
                 else:
                     rotation = adata.uns["spatial"]["rotation"]
 
-            # TODO: if not rotated, we could use matshow
+            # TODO: if not rotated, we could use matshow to speed things up
             collection = RectangleCollection(
                 widths=[radius * scale_spot * 1.01] * len(plotdata),
                 heights=[radius * scale_spot * 1.01] * len(plotdata),
@@ -570,8 +607,6 @@ def plot_spatial_rgb(
         Key in adata.obsm. Should point to a 2D array with x and y coordinates in pixels. If None, use "image". If provided in the image, use that.
     """
     image = adata.uns["spatial"]["images"][image_id]
-    w = image["dimensions"][1] * image["microns_per_pixel"]
-    h = image["dimensions"][0] * image["microns_per_pixel"]
 
     if ax is None:
         fig, ax = plt.subplots(figsize=figsize, dpi=100)

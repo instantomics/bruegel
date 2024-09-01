@@ -10,3 +10,4 @@ output/
 pixi.toml
 pixi.lock
 dist/
+build/

@@ -207,7 +207,6 @@ def get_value(adata, color, layer=None):
     else:
         raise ValueError(f"Could not find {color} in var or obs")
 
-
 def plot_spatial(
     adata: sc.AnnData,
     ax=None,
@@ -228,6 +227,7 @@ def plot_spatial(
     scale_spot=1,
     zorder=0,
     norm="minmax",
+    remove_zeros=True,
     spot_to_pixel=None,
     layer=None,
     transparent_colors = ("#FFFFFF", ),
@@ -452,7 +452,8 @@ def plot_spatial(
             norm = norm
 
         # remove spots with 0 value
-        plotdata = plotdata.loc[plotdata["expression"] > 0]
+        if remove_zeros:
+            plotdata = plotdata.loc[plotdata["expression"] > 0]
 
         # Choose colormap
         if len(plotdata) > 0:

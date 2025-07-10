@@ -6,11 +6,11 @@ build-backend = "setuptools.build_meta"
 enabled = true
 
 [project]
-name = "bruegel"
+name = "rubens"
 authors = [
     {name = "Wouter Saelens", email = "wouter.saelens@gmail.com"},
 ]
-description = "Modelling (super)(sub)cellular states in spatial transcriptomics"
+description = "End-to-end modeling of cellular manifolds"
 requires-python = ">=3.8"
 keywords = ["visualization"]
 classifiers = [
@@ -24,8 +24,8 @@ dynamic = ["version", "readme"]
 license = {text = "MIT"}
 
 [project.urls]
-"Homepage" = "https://github.com/probabilistic-cell/bruegel"
-"Bug Tracker" = "https://github.com/probabilistic-cell/bruegel/issues"
+"Homepage" = "https://github.com/probabilistic-cell/rubens"
+"Bug Tracker" = "https://github.com/probabilistic-cell/rubens/issues"
 
 [tool.setuptools.dynamic]
 readme = {file = "README.md", content-type = "text/markdown"}
@@ -61,4 +61,4 @@ include = ['src/**/*.py']
 exclude = ['scripts/*']
 
 [project.scripts]
-convertor = "bruegel.render:convert"
+convertor = "rubens.render:convert"

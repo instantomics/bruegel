@@ -1,0 +1,100 @@
+      
+# config.yaml
+
+# ===================================================================
+# Execution and I/O Parameters
+# ===================================================================
+execution:
+  seed: 42
+  output_folder: "./simulation_output_from_yaml"
+  device: "auto" # "auto" will detect cuda, can be "cpu" or "cuda:0" etc.
+
+# ===================================================================
+# Simulation Parameters
+# ===================================================================
+simulation:
+  num_simulations: 16384
+  
+  # n_cells: 32
+  # n_genes: 16
+  n_cells: 512
+  n_genes: 128
+  poisson_lambda: 2.5
+  max_processes: 5
+  
+  # Probabilities for using empirical data
+  p_empirical_z: 0.
+  p_empirical_x: 0. # Probability of using empirical X *if* empirical Z is already being used
+  
+  # Gene assignment parameters
+  dependence_factor: 0.
+  p_gene_assignment_base: 0.5
+  
+  # Distribution parameters for synthetic Z
+  p_distributors: [0.5, 0.5] # [P(beta), P(histogram)] for first two processes
+
+  # Noise parameters
+  # variance_noisy_genes: 2.0
+  # overall_noise_scale: 0.5
+  # noise: 0.5
+  variance_noisy_genes: 0.1
+  overall_noise_scale: 0.3
+  noise: 0.1
+
+  # Probabilities for each process's effect type [P(linear), P(spline)]
+  # Must have `max_processes` rows.
+  effect_type_probabilities:
+    - [0.3, 0.7]  # Process 1
+    - [0.3, 0.7]  # Process 2
+    - [0.9, 0.1]  # Process 3
+    - [0.9, 0.1]  # Process 4
+    - [0.9, 0.1]  # Process 5
+
+  # Parameters for spline effects
+  spline_params:
+    n_modules_min: 2
+    n_modules_max: 11
+    n_knots_min: 3
+    n_knots_max: 12
+    step_p: 0.5
+    step_scale: 0.5
+    step_scale_scale: 0.0
+    sharpness_max: 8.
+    sharpness_min: 1.
+
+  # Parameters for clustering
+  n_cell_clusters: 32
+  n_gene_clusters: 16
+
+  seed: 42
+
+  empirical_data_path: "/srv/data/wouters/projects/rubens_manuscript/output/real_datasets/ABL005-8_EC"
+
+# ===================================================================
+# Model Hyperparameters
+# ===================================================================
+model:
+  embed_dim: 128
+  num_heads_encoder: 16
+  num_heads_decoder: 4
+  num_encoder_layers: 5
+  num_decoder_layers: 2
+  num_objects: 6
+  dim_feedforward_encoder: 128
+  dim_feedforward_decoder: 64
+  dropout: 0.2
+  decode_across: "none"
+  encoder_type: "axial"
+  axial_attention_type: "linear"
+  output_dim_row: 1
+  output_dim_col: 1
+
+training:
+  learning_rate: 3e-4
+  batch_size: 256
+  device: "cuda:0"
+  num_desired_steps: 10000
+  loss_weights:
+    class: 3.0
+    z_attr: 1.0
+    a_attr: 1.0

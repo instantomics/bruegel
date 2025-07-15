@@ -54,51 +54,77 @@ def numpy_json_hook(dct):
 # ===================================================================
 # 3. RECURSIVE DICTIONARY-TO-DATACLASS CONVERTER
 # ===================================================================
+import dataclasses
+import json
+from typing import Type, TypeVar, Any, get_origin, get_args, Union
+
+# Assume NumpyJSONEncoder, numpy_json_hook, and all your config
+# dataclasses (PCAConfig, AlternativeSurrogateConfig, etc.) are defined
+# as in the previous examples.
+
+T = TypeVar('T')
 
 def from_dict_to_dataclass(cls: Type[T], data: Any) -> T:
     """
     Recursively converts a dictionary to a dataclass instance.
-    Handles nested dataclasses, lists of dataclasses, and optionals.
+    This version is metadata-aware and can correctly deserialize fields
+    that are Unions of different dataclass types.
     """
     if data is None:
         return None
-        
-    if not dataclasses.is_dataclass(cls):
-        # Handle lists of dataclasses
-        origin = get_origin(cls)
-        if origin is list:
-            item_type = get_args(cls)[0]
-            if dataclasses.is_dataclass(item_type):
-                return [from_dict_to_dataclass(item_type, item) for item in data]
-        # Handle unions (like Optional[...])
-        if origin is Union:
-            # Try to find a dataclass type in the Union arguments
-            for arg_type in get_args(cls):
-                if dataclasses.is_dataclass(arg_type) and isinstance(data, dict):
-                    try:
-                        return from_dict_to_dataclass(arg_type, data)
-                    except (TypeError, KeyError):
-                        continue # This dict doesn't match this dataclass type
-            # If no dataclass matches, or it's not a dict, return data as is
-            return data
 
-        # If it's not a dataclass or a list/union of them, return data as is
+    # Handle lists of items
+    origin = get_origin(cls)
+    if origin is list:
+        item_type = get_args(cls)[0]
+        return [from_dict_to_dataclass(item_type, item) for item in data]
+    
+    # The main logic is for when cls is a dataclass
+    if not dataclasses.is_dataclass(cls):
+        # If it's not a list or a dataclass (e.g., int, str, or a simple Union
+        # like Optional[str]), return the data as is.
         return data
 
-    # This is a dataclass, so we process its fields
-    field_types = {f.name: f.type for f in dataclasses.fields(cls)}
+    # --- This is the core of the new logic ---
     constructor_args = {}
-    for key, value in data.items():
-        if key in field_types:
-            field_type = field_types[key]
-            # Recursively call this function for nested dataclasses or lists of them
-            constructor_args[key] = from_dict_to_dataclass(field_type, value)
+    for f in dataclasses.fields(cls):
+        # Check if the key exists in the input data dictionary
+        if f.name not in data:
+            continue
+        
+        field_value = data[f.name]
+        field_type = f.type
+        metadata = f.metadata
+
+        # --- Dynamic Type Resolution using Metadata ---
+        # Check if this field is a dynamic Union managed by our system
+        if "dynamic_class_map" in metadata and isinstance(field_value, dict):
+            type_key = metadata.get("type_key", "type")
+            
+            if type_key not in field_value:
+                raise ValueError(
+                    f"Dictionary for dynamic field '{f.name}' is missing the "
+                    f"discriminator key '{type_key}'."
+                )
+            
+            type_string = field_value[type_key]
+            class_map = metadata["dynamic_class_map"]
+
+            if type_string not in class_map:
+                raise TypeError(
+                    f"Unknown type '{type_string}' for dynamic field '{f.name}'. "
+                    f"Valid types are: {list(class_map.keys())}"
+                )
+            
+            # We've determined the specific class. Now use it for the recursive call.
+            TargetClass = class_map[type_string]
+            constructor_args[f.name] = from_dict_to_dataclass(TargetClass, field_value)
         else:
-            # If a key from the dict is not in the dataclass, ignore it
-            pass
+            # --- Standard Recursive Call ---
+            # If it's not a special dynamic field, proceed as normal.
+            constructor_args[f.name] = from_dict_to_dataclass(field_type, field_value)
             
     return cls(**constructor_args)
-
 
 # ===================================================================
 # 4. WRAPPER FUNCTIONS FOR SAVING AND LOADING
@@ -127,32 +153,76 @@ def load_config(filepath: str, config_class: Type[T]) -> T:
     config_obj = from_dict_to_dataclass(config_class, data_dict)
     return config_obj
 
-def update_dataclass_recursively(obj, updates):
-    """
-    Recursively update a dataclass object with a dictionary of updates.
-    Raise an error if an unknown field is encountered.
-    """
-    if isinstance(obj, dict):
-        for key, value in updates.items():
-            if key not in obj:
-                raise KeyError(f"Invalid key for dict: '{key}'")
-            if isinstance(obj[key], dict) and isinstance(value, dict):
-                update_dataclass_recursively(obj[key], value)
-            else:
-                obj[key] = value
+from typing import Dict, Any, Type, Union, Literal, Optional
+import copy
 
-    elif hasattr(obj, '__dataclass_fields__'):
-        fields = obj.__dataclass_fields__
-        for key, value in updates.items():
-            if key not in fields:
-                raise KeyError(f"Invalid field for dataclass '{obj.__class__.__name__}': '{key}'")
-            attr = getattr(obj, key)
-            if isinstance(value, dict) and hasattr(attr, '__dataclass_fields__'):
-                update_dataclass_recursively(attr, value)
-            else:
-                setattr(obj, key, value)
-    else:
-        raise TypeError("Object must be a dataclass or a dictionary")
+from dataclasses import dataclass, field, is_dataclass
+
+def update_dataclass_recursively(obj: Any, updates: Dict[str, Any]):
+    """
+    (Helper function) Recursively updates a dataclass object in-place,
+    discovering how to handle dynamic type switching from field metadata.
+    """
+    if not is_dataclass(obj):
+        raise TypeError(f"Target object for update must be a dataclass, but got {type(obj)}.")
+
+    fields = obj.__dataclass_fields__
+
+    for key, value in updates.items():
+        if key not in fields:
+            raise KeyError(f"Invalid field '{key}' for dataclass '{obj.__class__.__name__}'.")
+
+        field_obj = fields[key]
+        metadata = field_obj.metadata
+
+        # --- Dynamic Type Switching Logic ---
+        # Check if this field is configured for dynamic switching via metadata.
+        if "dynamic_class_map" in metadata and isinstance(value, dict):
+            type_key = metadata.get("type_key", "type") # Default to 'type'
+            
+            if type_key in value:
+                type_string = value[type_key]
+                class_map = metadata["dynamic_class_map"]
+
+                if type_string not in class_map:
+                    raise ValueError(f"Unknown type '{type_string}' for field '{key}'. Valid types are: {list(class_map.keys())}")
+
+                TargetClass = class_map[type_string]
+                current_attr = getattr(obj, key)
+                
+                # If the current attribute's type is incorrect, swap it out
+                # with a default instance of the correct new type.
+                if not isinstance(current_attr, TargetClass):
+                    setattr(obj, key, TargetClass())
+
+        # --- Standard Recursive Update ---
+        current_attr = getattr(obj, key)
+        if is_dataclass(current_attr) and isinstance(value, dict):
+            # Recurse into the nested dataclass
+            update_dataclass_recursively(current_attr, value)
+        else:
+            # Base case: assign the final value
+            setattr(obj, key, value)
+
+
+def create_dynamic_config(base_config: Any, param_updates: Dict[str, Any]) -> Any:
+    """
+    Creates a new config object by applying updates to a base config.
+
+    It handles nested dataclasses and discovers how to dynamically switch the
+    type of a field by inspecting the `metadata` of the dataclass fields.
+    The metadata should contain a 'dynamic_class_map' key.
+
+    Args:
+        base_config: The starting dataclass object.
+        param_updates: A nested dictionary of updates to apply.
+
+    Returns:
+        A new, deeply copied dataclass object with the updates applied.
+    """
+    new_config = copy.deepcopy(base_config)
+    _update_recursively_from_metadata(new_config, param_updates)
+    return new_config
     
 def update_dicts_recursively(*dicts):
     """

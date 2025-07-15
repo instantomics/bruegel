@@ -1,10 +1,8 @@
-import torch
-import scipy
 import numpy as np
+import pandas as pd
+import scipy
 import scipy.optimize
-import pandas as pd
 import torch
-import pandas as pd
 
 
 def pearson_distance(x, y, dim=1, epsilon=1e-8, weight=None):
@@ -22,8 +20,10 @@ def pearson_distance(x, y, dim=1, epsilon=1e-8, weight=None):
     Returns:
         torch.Tensor: The Pearson distance.
     """
+    eps = max(torch.finfo(x.dtype).eps, epsilon)
+
     if weight is not None:
-        weight = weight / (torch.sum(weight, dim=dim, keepdim=True) + epsilon)  # normalize weights
+        weight = weight / (torch.sum(weight, dim=dim, keepdim=True) + eps)  # normalize weights
 
         # Compute weighted means
         x_mean = torch.sum(weight * x, dim=dim, keepdim=True)
@@ -49,11 +49,11 @@ def pearson_distance(x, y, dim=1, epsilon=1e-8, weight=None):
         y_var = torch.sum(y_centered**2, dim=dim)
 
     # Standard deviations
-    x_std = torch.sqrt(x_var + epsilon)
-    y_std = torch.sqrt(y_var + epsilon)
+    x_std = torch.sqrt(x_var + eps)
+    y_std = torch.sqrt(y_var + eps)
 
     # Correlation
-    correlation = covariance / (x_std * y_std + epsilon)
+    correlation = covariance / (x_std * y_std + eps)
 
     # Pearson distance
     return torch.clip(1 - correlation, 0, 2)
@@ -87,8 +87,8 @@ def calculate_matching(
     P,
     p,
     weight_z=1.0,
-    weight_p=0.5,
-    weight_a=1.0,
+    weight_p=0.0,
+    weight_a=0.0,
     return_cost=False,
     match_highest=False,
 ):
@@ -97,22 +97,24 @@ def calculate_matching(
     all attribute and classification costs. This version correctly handles variable
     numbers of ground truth objects.
 
+    Args:
+        match_highest (bool): If True, only considers the top-k most certain predictions
+                              for matching, where k is the number of ground truth objects
+                              in the sample. This mimics a real-world scenario.
+
     Z = batch, process, cell, cell_feature
     A = batch, process, gene, gene_feature
     P = batch, process, process_feature  (P[:,:,0] > 0 indicates a real object)
     z = batch, query, cell, cell_feature
     a = batch, query, gene, gene_feature
-    p = batch, query, process_feature
+    p = batch, query, process_feature (p[:,:,0] is the certainty/ranking)
     """
     num_gt = Z.shape[1]
     num_queries = z.shape[1]
 
-    # This check might still be useful depending on your architecture
     if num_gt > num_queries:
-        print(
-            f"Warning: Number of GT objects (processes) {num_gt} "
-            f"is greater than the number of queries {num_queries}. "
-            f"Some GT objects will not be matched."
+        raise ValueError(
+            f"Number of queries ({num_queries}) must be greater than or equal to the number of ground truth objects ({num_gt})."
         )
 
     # --- Cost for z attributes ---
@@ -140,64 +142,92 @@ def calculate_matching(
 
     # --- Total Cost ---
     # Cost matrix shape: (B, Q, P)
-    # cost = cost_z * weight_z + cost_class * weight_p + cost_a * weight_a
-    cost = cost_z * weight_z# + cost_class * weight_p + cost_a * weight_a
+    cost = cost_z * weight_z + cost_class * weight_p + cost_a * weight_a
 
     if torch.isnan(cost).any():
-        raise ValueError("Cost matrix contains NaN values. Check your inputs.", torch.where(cost.isnan()))
+        which = {
+            "A": A.isnan().any(),
+            "Z": Z.isnan().any(),
+            "P": P.isnan().any(),
+            "a": a.isnan().any(),
+            "z": z.isnan().any(),
+            "p": p.isnan().any(),
+            "cost_z": cost_z.isnan().any(),
+            "cost_a": cost_a.isnan().any(),
+            "cost_class": cost_class.isnan().any(),
+            "cost": cost.isnan().any(),
+            "cost where": torch.where(cost.isnan()),
+        }
+        raise ValueError("Cost matrix contains NaN values. Check your inputs.", which)
 
-    # --- FIX: Handle variable number of GT objects ---
-    # For each batch item, compute the assignment using the Hungarian algorithm.
+    # --- Handle variable number of GT objects ---
     # Scipy expects a cost matrix of (n_gt, n_queries). Our cost is (B, n_queries, n_gt).
     # We transpose the last two dimensions for the assignment.
     cost_for_assignment = cost.transpose(1, 2).detach().cpu()
 
     # Create a mask for valid (real) ground truth objects.
-    # Assumption: P[:, :, 0] > 0 indicates a real object.
     valid_gt_mask = P[:, :, 0] > 0.0  # Shape: (B, n_gt)
     valid_gt_mask = valid_gt_mask.cpu()
 
-    # We will run the assignment for each sample in the batch individually.
     batch_size = cost_for_assignment.shape[0]
     all_col_indices = []
 
     for i in range(batch_size):
-        # Get the cost matrix for the current sample: (n_gt, n_queries)
         sample_cost = cost_for_assignment[i]
-        # Get the mask for the current sample's valid GT objects
         sample_valid_mask = valid_gt_mask[i]
-
-        # Number of real GT objects in this sample
         num_real_gt = sample_valid_mask.sum().item()
 
         if num_real_gt == 0:
-            # If there are no GT objects, the matching is empty for the real ones.
-            # We still need a placeholder of the correct full size (num_gt)
-            # The values don't matter as they will be ignored by the loss function.
             col_indices = np.zeros(num_gt, dtype=int)
             all_col_indices.append(col_indices)
             continue
 
         # Filter the cost matrix to only include rows for real GT objects
-        # The new cost matrix will have shape (num_real_gt, n_queries)
-        valid_cost_matrix = sample_cost[sample_valid_mask]
+        valid_cost_matrix = sample_cost[sample_valid_mask]  # Shape: (num_real_gt, n_queries)
 
-        # Run the Hungarian algorithm on the smaller, valid-only cost matrix
-        row_ind, col_ind = scipy.optimize.linear_sum_assignment(valid_cost_matrix.numpy())
+        # --- MODIFICATION START ---
+        if match_highest:
+            # New logic: only match the top-k most certain predictions
+            k = num_real_gt
+            if num_queries < k:
+                raise ValueError(
+                    f"For match_highest, num_queries ({num_queries}) must be >= num_real_gt ({k}) in sample {i}."
+                )
 
-        # Create a full-size result tensor for this sample, initialized with a placeholder
-        # (e.g., -1 or 0). The values for non-matched GTs are irrelevant.
+            # Get the indices of the top k predictions based on their certainty score p[:,:,0]
+            # p[i, :, 0] has shape (num_queries,)
+            _, top_k_query_indices = torch.topk(p[i, :, 0], k, largest=True)
+
+            # Reduce the cost matrix to only include columns for the top k predictions
+            # The new cost matrix will have shape (num_real_gt, k)
+            reduced_cost_matrix = valid_cost_matrix[:, top_k_query_indices.cpu()]
+
+            # Run Hungarian algorithm on the smaller (k x k) cost matrix
+            row_ind, col_ind_reduced = scipy.optimize.linear_sum_assignment(
+                reduced_cost_matrix.numpy()
+            )
+
+            # IMPORTANT: The returned col_ind_reduced are indices into the top_k_query_indices tensor.
+            # We must map them back to the original query indices.
+            # We sort by row_ind to ensure the order of assignments matches the order of GTs.
+            matched_query_indices = (
+                top_k_query_indices[col_ind_reduced[np.argsort(row_ind)]].cpu().numpy()
+            )
+
+        else:
+            # Original logic: match against all predictions
+            row_ind, col_ind = scipy.optimize.linear_sum_assignment(valid_cost_matrix.numpy())
+            # Here, col_ind directly corresponds to the original query indices
+            matched_query_indices = col_ind[np.argsort(row_ind)]
+        # --- MODIFICATION END ---
+
+        # Create a full-size result tensor for this sample
         final_col_indices = np.zeros(num_gt, dtype=int) - 1
-
-        # Place the matched query indices (col_ind) into the correct positions
-        # corresponding to the original indices of the real GT objects.
-        # `np.where(sample_valid_mask.cpu().numpy())[0]` gives the original indices of real GTs.
         original_gt_indices = np.where(sample_valid_mask.cpu().numpy())[0]
-        final_col_indices[original_gt_indices] = col_ind
+        final_col_indices[original_gt_indices] = matched_query_indices
 
         all_col_indices.append(final_col_indices)
 
-    # Stack the results back into a single tensor
     matchings = torch.from_numpy(np.stack(all_col_indices)).to(Z.device)
 
     if return_cost:
@@ -341,7 +371,6 @@ def _calculate_per_sample_losses(
             )
             loss_a = loss_fn_a(a_pred_matched, A_sample_valid)
 
-
             per_sample_loss_z.append(loss_z.mean().item())
             per_samplexprocess_loss_z.append(loss_z.mean(dim=-1).cpu().numpy())
             per_sample_loss_a.append(loss_a.mean().item())
@@ -370,7 +399,6 @@ def evaluate(
     p: torch.Tensor,
     Z_weight: torch.Tensor = None,
     pred_threshold: float = 0.0,
-    match_highest: bool = False,
 ) -> pd.DataFrame:
     """
     Evaluates model predictions against ground truth and returns a detailed DataFrame.
@@ -380,7 +408,13 @@ def evaluate(
 
         # Get Optimal Matching
         matchings, cost = calculate_matching(
-            Z, z, A, a, P, p, return_cost=True, match_highest=match_highest
+            Z,
+            z,
+            A,
+            a,
+            P,
+            p,
+            return_cost=True,
         )
 
         # Calculate Per-Sample Losses
@@ -388,13 +422,24 @@ def evaluate(
             Z, A, P, z, a, p, matchings, Z_weight=Z_weight
         )
 
+        # Get highest matching
+        matchings_highest, cost_highest = calculate_matching(
+            Z, z, A, a, P, p, match_highest=True, return_cost=True
+        )
+        per_sample_losses_highest = _calculate_per_sample_losses(
+            Z, A, P, z, a, p, matchings_highest, Z_weight=Z_weight
+        )
+        per_sample_losses_highest = {
+            k + "_highest": v for k, v in per_sample_losses_highest.items()
+        }
+
         # --- Calculate Additional Metrics ---
         n_gt_objects = (P[:, :, 0] > 0.0).sum(dim=1).cpu().numpy()
 
         n_pred_objects = (p[:, :, 0] > pred_threshold).sum(dim=1).cpu().numpy()
 
         # --- Assemble the DataFrame ---
-        df = pd.DataFrame(per_sample_losses)
+        df = pd.DataFrame(per_sample_losses | per_sample_losses_highest)
         df["n_gt"] = n_gt_objects
         df["n_pred"] = n_pred_objects
 

@@ -85,7 +85,7 @@ def loss_fn_row_pearson(z, Z, reduce=True, weight=None):
     return loss
 
 
-def calculate_matching(Z, z, A, a, P, p, weight_z = 1.0, weight_class = 0.5, weight_a = 1.0, return_cost = False, match_highest=False):
+def calculate_matching(Z, z, A, a, P, p, weight_z = 1.0, weight_class = 0.0, weight_a = 1.0, return_cost = False, match_highest=False):
     """
     Calculates the optimal matching (assignment) using a cost matrix derived from
     Pearson distance for (z, Z), loss_fn_col for (a, A), and objectness cost.

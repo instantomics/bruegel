@@ -3,24 +3,60 @@ import numpy as np
 import math
 from dataclasses import dataclass
 
-# --- Utility Functions (Unchanged) ---
+import matplotlib as mpl
+import matplotlib.pyplot as plt
+import matplotlib.cm as cm
+
+
+# --- Utility and Basis Functions ---
+
 def manhattan(x, y):
-    return np.abs(x - y[..., None])
+    return np.abs(x - y[..., None]) # shape (n_knots, n_x)
 
-def angular(x, y):
-    return np.abs((((x - y[..., None]) + math.pi) % (math.tau)) - math.pi)
+# --- Basis Functions ---
+def gaussian_unnormalized(distance):
+    """Numerically unstable at high bw if used directly, but fine in log-space."""
+    return np.exp(-(distance**2) / 2)
 
-def gaussian(distance):
-    return np.exp(-(distance**2) / 2) / 2.506
+def triangular_basis(distance):
+    """A linear, tent-like basis function. Naturally stable."""
+    return np.maximum(0, 1 - distance)
 
-def weight(x, knot, basis = gaussian, distance = manhattan, bw = 1.0):
-    """Calculates weights for a single module's knots."""
-    weights = basis(bw * distance(knot, x))
-    # Ensure weights sum to 1 across the knot dimension
-    # Add a small epsilon to avoid division by zero if all weights are zero
-    weights = weights / (weights.sum(1, keepdims = True) + 1e-9)
-    return weights
+# --- Log-space path (for Gaussian) ---
+def log_gaussian_unnormalized(distance):
+    return -(distance**2) / 2
 
+def weight_logspace(x, knot, bw):
+    """Stable weight calculation for bases that need it (like Gaussian)."""
+    unnormalized_log_w = log_gaussian_unnormalized(bw * manhattan(knot, x))
+    max_log_w = np.max(unnormalized_log_w, axis=1, keepdims=True)
+    log_sum_w = max_log_w + np.log(np.sum(np.exp(unnormalized_log_w - max_log_w), axis=1, keepdims=True))
+    return unnormalized_log_w - log_sum_w
+
+# --- Direct path (for Triangular) ---
+def weight_direct(x, knot, basis, bw):
+    """Direct weight calculation for stable bases (like Triangular)."""
+    if basis in (triangular_basis, bump_basis):
+        bw = len(knot)
+    unnormalized_weights = basis(bw * manhattan(knot, x))
+    # boundaries
+    unnormalized_weights[:, 0] = np.where(
+        knot[0] <= x, unnormalized_weights[:, 0], 1.
+    )
+    unnormalized_weights[:, -1] = np.where(
+        knot[-1] >= x, unnormalized_weights[:, -1],1.
+    )
+    return unnormalized_weights / (unnormalized_weights.sum(axis=1, keepdims=True) + 1e-9)
+
+
+def bump_basis(distance):
+    """
+    NEW: A smooth "bump" (Raised Cosine) with compact support.
+    It's a cosine wave that goes from 1 down to 0 over a distance of 1.
+    """
+    # Only calculate the cosine for distances < 1, otherwise it's 0.
+    # This ensures compact support.
+    return (1 + np.cos(np.pi * distance)) / 2 * (distance < 1)
 
 # --- Configuration (Unchanged) ---
 @dataclass
@@ -29,12 +65,13 @@ class ModuleSplineParamsConfig:
     n_modules_min: int = 4
     n_modules_max: int = 11
     n_knots_min: int = 2
-    n_knots_max: int = 12
+    n_knots_max: int = 10
     step_p: float = 0.5
     step_scale: float = 0.5
     step_scale_scale: float = 0.0
-    sharpness_max: float = 3.0
-    sharpness_min: float = 0.5
+    sharpness_max: float = 2.5
+    sharpness_min: float = 1.
+    basis: str = "gaussian"
 
 
 # --- Parameter Dataclass (MODIFIED) ---
@@ -49,10 +86,11 @@ class ModuleSplineEffectParams:
     n_knots_per_module: list[int]
     knots_per_module: list[np.ndarray]
     a_unscaled_per_module: list[np.ndarray]
-    
-    bw: np.ndarray  # This can remain a single array (n_modules, 1)
+    sharpness: np.ndarray
+    bw: np.ndarray
     gene_module_assignment: np.ndarray
     A_process: np.ndarray
+    basis: str = "gaussian"
 
 # --- Effect Planning & Calculation (MODIFIED) ---
 
@@ -114,10 +152,34 @@ def plan_spline_effect_params(
         n_knots_per_module=list(n_knots_per_module_arr),
         knots_per_module=knots_list,
         a_unscaled_per_module=a_unscaled_list,
+        sharpness = sharpness,
         bw=bw,
         gene_module_assignment=gene_module_assignment,
         A_process=A_process,
+        basis=config.basis,
     )
+
+def calculate_spline_effect_(a_unscaled, z_values, knots, bw, basis):
+    """
+    Calculates the spline effect using the appropriate method based on the basis function.
+    
+    This is the robust, unified function you should use.
+    """
+    basis_func = basis_str_to_func[basis] if isinstance(basis, str) else basis
+
+    # Check which basis function is being used to choose the correct path
+    if basis_func == gaussian_unnormalized:
+        # Use the numerically stable log-space path for Gaussians
+        log_weights = weight_logspace(z_values, knots, bw=bw)
+        weights = np.exp(log_weights)
+    else:
+        # Use the direct calculation for other stable bases (like triangular)
+        weights = weight_direct(z_values, knots, basis=basis_func, bw=bw)
+        
+    # The final calculation is the same for both paths
+    # a_unscaled @ weights is (n_knots,) @ (n_knots, n_z_points) -> (n_z_points,)
+    final_spline = a_unscaled[None, :] @ weights.T
+    return final_spline[0]
 
 
 def calculate_spline_effect(z: np.ndarray, params: ModuleSplineEffectParams) -> np.ndarray:
@@ -143,36 +205,85 @@ def calculate_spline_effect(z: np.ndarray, params: ModuleSplineEffectParams) -> 
         knots_m = params.knots_per_module[m]
         a_unscaled_m = params.a_unscaled_per_module[m]
         bw_m = params.bw[m]
+        basis = params.basis
 
-        # Calculate the weights for this module's knots over all z points
-        # w_m shape: (n_knots_m, n_z_points)
-        w_m = weight(
-            z,
-            knots_m,
-            basis=gaussian,
-            distance=manhattan,
-            bw=bw_m,
+        module_effect = calculate_spline_effect_(
+            a_unscaled_m, 
+            z, 
+            knots_m, 
+            bw_m, 
+            basis=basis
         )
-
-        # Get the process-specific scaling factor for the genes in this module
-        # A_process_m shape: (n_genes_in_module,)
-        A_process_m = params.A_process[gene_mask]
-
-        # Scale the module's coefficients by the gene-specific factor A_process
-        # Using np.outer to create a matrix of scaled coefficients
-        # a_scaled_m shape: (n_genes_in_module, n_knots_m)
-        a_scaled_m = np.outer(A_process_m, a_unscaled_m)
-
-        # Calculate the effect for all genes in this module at once via matrix multiplication
-        # (n_genes_in_module, n_knots_m) @ (n_knots_m, n_z_points) -> (n_genes_in_module, n_z_points)
-        # print(a_scaled_m.shape, w_m.shape)  # Debugging line to check shapes
-        module_effect = a_scaled_m @ w_m.T
         
         # Place the calculated effects into the correct rows of the final output array
         effect[gene_mask, :] = module_effect
 
+    A = params.A_process
+    # Scale the effect by the process A
+    # A is (n_genes,), effect is (n_genes, n_z_points)
+    effect = effect * A[:, None]  # Broadcasting A to match effect shape
+
+
     # The original function returned shape (n_z_points, n_genes), so we transpose
     return effect.T
+
+basis_str_to_func = {
+    "gaussian": gaussian_unnormalized,
+    "triangular": triangular_basis,
+    "bump": bump_basis,
+}
+
+# %%
+def demonstrate_sharpness(n_knots = 8, basis = "gaussian", ax = None):
+    """
+    Generates plots to illustrate the effect of the sharpness parameter.
+    """
+    # 1. --- Setup a single, fixed module for a clear comparison ---
+    N_Z_POINTS = 200
+
+    # The points at which we evaluate the spline
+    z_values = np.linspace(0, 1, N_Z_POINTS)
+    
+    # Fixed knot positions
+    knots = np.linspace(0.1, 0.9, n_knots)
+    
+    # Fixed knot coefficients (the "heights" or values at each knot)
+    np.random.seed(42) # for reproducibility
+    a_unscaled = np.sin(knots * 3 * np.pi) + np.random.randn(n_knots) * 0.1
+    a_unscaled -= a_unscaled.mean() # Center the coefficients
+
+    # 2. --- Define the sharpness values we want to test ---
+    # sharpness_values = [0.1, 0.5, 1.0, 2.0, 3.0,5.0, 8.0, 10., 15., 20.0]
+    sharpness_values = np.linspace(1., 2.5, 5)  # More gradual range for better visualization
+    colors = cm.viridis(np.linspace(0, 1, len(sharpness_values)))
+
+    # 3. --- Create the plots ---
+    if ax is None:
+        fig, (ax) = plt.subplots(
+            1, 1, 
+            figsize=(3, 3), 
+            sharex=True, 
+            gridspec_kw={'height_ratios': [2]}
+        )
+        # fig.suptitle("Effect of 'Sharpness' on RBF Spline Shape", fontsize=16)
+
+    # --- Plot 1: The Final Spline for different sharpness values ---
+    # ax.set_title("Resulting RBF Spline")
+    ax.scatter(knots, a_unscaled, c='k', zorder=10, label="Knot Values (Coefficients)")
+    
+    for i, sharpness in enumerate(sharpness_values):
+        # Calculate bandwidth as in your original code
+        bw = n_knots * sharpness
+        final_spline = calculate_spline_effect_(
+            a_unscaled, z_values, knots, bw=bw, basis=basis
+        )
+        
+        ax.plot(z_values, final_spline, label=f"Sharpness = {sharpness}", color=colors[i], lw=2.5)
+
+    # ax.legend()
+    ax.grid(True, linestyle='--', alpha=0.6)
+    ax.set_ylabel("Effect Value")
+
 
 # %%
 # --- Example Usage ---

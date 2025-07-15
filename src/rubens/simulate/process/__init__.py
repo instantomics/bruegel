@@ -97,8 +97,10 @@ def cluster_cells_and_get_stats(
                 X_batch = X_batch[:, :, Amask_all[i, :]]
 
         # 2. Perform Clustering (PCA + K-Means)
+        if not isinstance(X_batch, np.ndarray):
+            X_batch = X_batch.values
         U_batch, L_batch = perform_batched_cell_pca_kmeans(
-            X_batch.values, n_cell_clusters, pca_rank, kmeans_params, seeds = seeds_batch
+            X_batch, n_cell_clusters, pca_rank, kmeans_params, seeds = seeds_batch
         )
 
         Zc_all.append(

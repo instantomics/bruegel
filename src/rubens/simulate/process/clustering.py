@@ -28,7 +28,8 @@ def perform_batched_cell_pca_kmeans(
         raise ValueError("Input matrix contains non-finite values. Cannot proceed with SVD.")
 
     torch.manual_seed(seeds[0] if seeds is not None else 0)  # Set seed for reproducibility
-    U, S, V = torch.pca_lowrank(X_batch_torch, pca_rank+20, center=False)
+    U, S, V = torch.pca_lowrank(X_batch_torch, pca_rank+20, center=True)
+    U = U * S[:, None, :]
     U = U[..., :pca_rank]  # Keep only the first pca_rank components
 
     kmeans = BatchedKMeans(n_clusters=n_cell_clusters, **kmeans_params)

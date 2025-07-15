@@ -7,8 +7,7 @@ from pathlib import Path
 from typing import List, Dict, Set, Optional, Tuple, Any
 import json
 import hashlib
-import nltk
-
+import pathlib
 
 # --- Resource Manager Class ---
 
@@ -25,10 +24,10 @@ def hash_to_adjective_noun(data, adjectives, nouns):
     adj_index = hash_int % len(adjectives)
     noun_index = (hash_int // len(adjectives)) % len(nouns)
 
-    return f"{adjectives[adj_index]}-{nouns[noun_index]}"
+    return f"{adjectives[adj_index]}-{nouns[noun_index]}".replace("'", "").replace('"', "")
 
-def nameit(d, include_values=True):
-    global preloaded
+def download_wordnet():
+    preloaded = {}
     if "adjectives" not in preloaded:
         import nltk
         from nltk.corpus import wordnet as wn
@@ -52,7 +51,19 @@ def nameit(d, include_values=True):
                 if "_" not in lemma.name() and "-" not in lemma.name():  # Avoid multi-word nouns
                     nouns.add(lemma.name().lower().replace('_', '-'))
         preloaded["nouns"] = sorted(nouns)
-    import nltk
+    import pickle
+    pickle.dump(preloaded, open(pathlib.Path("/home/wouters/wordnet_preloaded.pkl").resolve(), "wb"))
+
+def nameit(d, include_values=True):
+    global preloaded
+
+    import pickle
+    if not preloaded:
+        try:
+            preloaded = pickle.load(open(pathlib.Path("/home/wouters/wordnet_preloaded.pkl").resolve(), "rb"))
+        except FileNotFoundError:
+            download_wordnet()
+
     json_str = json.dumps(d, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return hash_to_adjective_noun(json_str, preloaded["adjectives"], preloaded["nouns"])
 
@@ -258,7 +269,7 @@ class DAG:
     def run(
         self,
         total_cpus: int,
-        gpu_ids: List[str],
+        gpu_ids: List[str] = tuple(),
         dry: bool = False,
         log_dir: str = ".dag_logs",
     ):

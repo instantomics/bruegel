@@ -30,6 +30,28 @@ logger = logging.getLogger(__name__)
 
 #     return type(batch[0])(**collated_data)
 
+
+def to(self, device, non_blocking=True):
+    """
+    Moves all tensor fields in the dataclass to the specified device.
+    Returns a new instance of the dataclass with the moved tensors.
+    """
+    new_data = {}
+    # Iterate over all the fields of the dataclass
+    for field in fields(self):
+        # Get the value of the field for the current instance
+        value = getattr(self, field.name)
+
+        # If the value is a tensor, move it to the device
+        if isinstance(value, torch.Tensor):
+            new_data[field.name] = value.to(device, non_blocking=non_blocking)
+        # Otherwise, keep the value as is (e.g., for 'idx')
+        else:
+            new_data[field.name] = value
+
+    # Create a new instance of the same class with the updated data
+    return type(self)(**new_data)
+
 @dataclass
 class MatrixSample:
     # --- Define your fields with type hints ---
@@ -41,26 +63,20 @@ class MatrixSample:
     Xrows: Optional[torch.Tensor] = None
     Xcols: Optional[torch.Tensor] = None
 
-    def to(self, device, non_blocking=True):
-        """
-        Moves all tensor fields in the dataclass to the specified device.
-        Returns a new instance of the dataclass with the moved tensors.
-        """
-        new_data = {}
-        # Iterate over all the fields of the dataclass
-        for field in fields(self):
-            # Get the value of the field for the current instance
-            value = getattr(self, field.name)
+    to = to
 
-            # If the value is a tensor, move it to the device
-            if isinstance(value, torch.Tensor):
-                new_data[field.name] = value.to(device, non_blocking=non_blocking)
-            # Otherwise, keep the value as is (e.g., for 'idx')
-            else:
-                new_data[field.name] = value
+@dataclass
+class MatrixSampleFull:
+    # --- Define your fields with type hints ---
+    X: torch.Tensor
+    Z: torch.Tensor
+    A: torch.Tensor
+    P: torch.Tensor
+    idx: int
+    Zc: Optional[torch.Tensor] = None
+    Ac: Optional[torch.Tensor] = None
 
-        # Create a new instance of the same class with the updated data
-        return type(self)(**new_data)
+    to = to
 
 
 
@@ -274,6 +290,89 @@ class MatrixBatchCollator:
             P=P_tensor,
             Xrows=Xrows_tensor,
             Xcols=Xcols_tensor,
+            idx=idx_tensor
+        )
+    
+    @property
+    def num_Xrows(self):
+        return len(self.Zrc_features_ixs)
+
+    @property
+    def num_Xcols(self):
+        return len(self.Arc_features_ixs)
+
+    @property
+    def num_X(self):
+        return len(self.X_features_ixs)
+    
+
+
+class MatrixBatchCollatorFull:
+    def __init__(self, folder: Path = None, simulations=None, start=0, P_scale=1.0, A_scale=1.0, Z_scale=1.0):
+        self.start = start
+        self.P_scale = P_scale
+        self.A_scale = A_scale
+        self.Z_scale = Z_scale
+
+        use_sim = simulations is not None
+        specs = {
+            "X": ("X", "expression_feature", ["count"]),
+            "A": ("A", "gene_feature", ["llr_removal"]),
+            "Z": ("Z", "cell_feature", ["position"]),
+            "P": ("P", "process_feature", ["llr_removal"]),
+            "Zc": ("Zc", "cell_feature", ["cluster"]),
+            "Ac": ("Ac", "gene_feature", ["cluster"]),
+        }
+
+        for attr, (key, dim, features) in specs.items():
+            if use_sim:
+                data = getattr(simulations, key)
+                feature_order = data.coords[dim].values.tolist()
+            else:
+                z = zarr.open(str(folder / f"{key}.zarr"), mode='r')
+                feature_order = z[dim][:].tolist()
+                data = z[key]
+
+            setattr(self, attr, data)
+            setattr(self, f"{attr}_features_ixs", [feature_order.index(f) for f in features])
+            logger.info(f"Collator using {key} features: {features}")
+
+
+    def __call__(self, batch_indices: list[int]) -> MatrixSample:
+        """
+        Collates a batch of data from either xarray (simulations) or Zarr (disk) input.
+        """
+        # Handle different types of batch indices
+        if isinstance(batch_indices, slice):
+            idx = np.arange(batch_indices.start or 0, batch_indices.stop, batch_indices.step or 1)
+        elif isinstance(batch_indices, list):
+            idx = np.array(batch_indices, dtype=int)
+        else:
+            idx = np.sort(np.array(batch_indices, dtype=int))
+
+        def _select(data, feature_ixs):
+            if hasattr(data, "isel"):  # xarray
+                return data.values[idx][..., feature_ixs].astype(np.float32)
+            else:  # Zarr or numpy-like
+                return data.get_orthogonal_selection(idx)[..., feature_ixs].astype(np.float32)
+
+        X_tensor = torch.from_numpy(_select(self.X, self.X_features_ixs))
+        Z_tensor = torch.from_numpy(_select(self.Z, self.Z_features_ixs) * self.Z_scale)
+        A_tensor = torch.from_numpy(_select(self.A, self.A_features_ixs) * self.A_scale)
+        P_tensor = torch.from_numpy(_select(self.P, self.P_features_ixs) * self.P_scale)
+        Zc_tensor = torch.from_numpy(_select(self.Zc, self.Zc_features_ixs))
+        Ac_tensor = torch.from_numpy(_select(self.Ac, self.Ac_features_ixs))
+
+        # Finalize index tensor
+        idx_tensor = torch.tensor(idx + self.start, dtype=torch.long)
+
+        return MatrixSampleFull(
+            X=X_tensor,
+            Z=Z_tensor,
+            A=A_tensor,
+            P=P_tensor,
+            Zc=Zc_tensor,
+            Ac=Ac_tensor,
             idx=idx_tensor
         )
     

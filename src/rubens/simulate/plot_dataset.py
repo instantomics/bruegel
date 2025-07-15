@@ -56,6 +56,7 @@ def plot_dataset(
     X_emb=None,
     cell_clustering=None,
     gene_clustering=None,
+    z = None,
 ):
     """
     Generates a comprehensive plot summarizing the dataset and model components.

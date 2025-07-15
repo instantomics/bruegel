@@ -79,12 +79,14 @@ class SplineParamsConfig:
     sharpness_max: float = 3.0
     sharpness_min: float = 0.5
 
-
+from .modulesplines import ModuleSplineParamsConfig
 @dataclass
 class EffectsConfig:
     """Configuration for all biological effects."""
 
     spline: SplineParamsConfig = field(default_factory=SplineParamsConfig)
+    modulespline: ModuleSplineParamsConfig = field(default_factory=ModuleSplineParamsConfig)
+
     effect_type_probabilities: List[List[float]] = field(
         default_factory=lambda: [
             [0.3, 0.7, 0.0],
@@ -140,7 +142,7 @@ class ProcessConfig:
     seed: Optional[int] = None
     Z_weight: Optional[np.ndarray] = None
     pca_rank: int = 10
-    batch_size: int = 100
+    batch_size: int = 50
     n_init: int = 5
 
 
@@ -556,7 +558,7 @@ def plan_simulation(config: SimulationConfig) -> SimulationPlan:
                     n_genes=config.n_genes,
                     generator=generator,
                     A_process=A_k,
-                    config=cfg_eff.spline,
+                    config=cfg_eff.modulespline,
                 )
                 process_def = ProcessDefinition(type="modulespline", params=params)
             elif chosen_effect_type == "none":  # no effect

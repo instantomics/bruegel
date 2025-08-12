@@ -204,6 +204,8 @@ def run_training(
                       f"Avg Train Loss: {avg_train_losses['total']:.4f} | "
                       f"Val Loss: {val_losses['total']:.4f} | "
                       f"Val Loss z: {val_losses['z']:.4f} | "
+                        f"Val Loss a: {val_losses['a']:.4f} | "
+                        f"Val Loss p: {val_losses['p']:.4f} | "
                       f"Learning Rate: {optimizer.param_groups[0]['lr']:.6f} | "
                       )
                 pbar.set_postfix(train_loss=f"{avg_train_losses['total']:.4f}", val_loss=f"{val_losses['total']:.4f}")

@@ -1,6 +1,6 @@
 import numpy as np
 
-def preprocess_for_pca(count_matrix: np.ndarray, target_sum: float = 1e4, scale: bool = False) -> np.ndarray:
+def preprocess_for_pca(count_matrix: np.ndarray, target_sum_per_1000_genes: float = 1e4, scale: bool = False) -> np.ndarray:
     """
     Simulates Scanpy preprocessing steps up to just before PCA.
     
@@ -23,7 +23,7 @@ def preprocess_for_pca(count_matrix: np.ndarray, target_sum: float = 1e4, scale:
 
     # Step 1: Normalize total counts per cell
     row_sums = count_matrix.sum(axis=-1, keepdims=True) + 1e-8
-    normalized = count_matrix / row_sums * target_sum
+    normalized = count_matrix / row_sums * (target_sum_per_1000_genes * count_matrix.shape[-1] / 1000)
 
     # Step 2: Log1p transform
     log_normalized = np.log1p(normalized)

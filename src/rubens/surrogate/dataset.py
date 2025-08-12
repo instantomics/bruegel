@@ -224,11 +224,12 @@ class IndexMatrixDataset(Dataset):
 #
 
 class MatrixBatchCollator:
-    def __init__(self, folder: Path = None, simulations=None, start=0, P_scale=1.0, A_scale=1.0, Z_scale=1.0):
+    def __init__(self, folder: Path = None, simulations=None, start=0, P_scale=1.0, A_scale=1.0, Z_scale=1.0, P_class_cutoff = 0.):
         self.start = start
         self.P_scale = P_scale
         self.A_scale = A_scale
         self.Z_scale = Z_scale
+        self.P_class_cutoff = P_class_cutoff
 
         use_sim = simulations is not None
 
@@ -276,7 +277,11 @@ class MatrixBatchCollator:
         X_tensor = torch.from_numpy(_select(self.X, self.X_features_ixs))
         Z_tensor = torch.from_numpy(_select(self.Z, self.Z_features_ixs) * self.Z_scale)
         A_tensor = torch.from_numpy(_select(self.A, self.A_features_ixs) * self.A_scale)
-        P_tensor = torch.from_numpy(_select(self.P, self.P_features_ixs) * self.P_scale)
+        P_tensor = torch.from_numpy(_select(self.P, self.P_features_ixs))
+        P_tensor = torch.concat([
+            P_tensor[..., 0:1] * self.P_scale, 
+            (P_tensor[..., 0:1] > self.P_class_cutoff).float()
+        ], dim=-1)
         Xrows_tensor = torch.from_numpy(_select(self.Zrc, self.Zrc_features_ixs))
         Xcols_tensor = torch.from_numpy(_select(self.Arc, self.Arc_features_ixs))
 
@@ -308,11 +313,12 @@ class MatrixBatchCollator:
 
 
 class MatrixBatchCollatorFull:
-    def __init__(self, folder: Path = None, simulations=None, start=0, P_scale=1.0, A_scale=1.0, Z_scale=1.0):
+    def __init__(self, folder: Path = None, simulations=None, start=0, P_scale=1.0, A_scale=1.0, Z_scale=1.0, P_class_cutoff = 0.):
         self.start = start
         self.P_scale = P_scale
         self.A_scale = A_scale
         self.Z_scale = Z_scale
+        self.P_class_cutoff = P_class_cutoff
 
         use_sim = simulations is not None
         specs = {
@@ -359,7 +365,11 @@ class MatrixBatchCollatorFull:
         X_tensor = torch.from_numpy(_select(self.X, self.X_features_ixs))
         Z_tensor = torch.from_numpy(_select(self.Z, self.Z_features_ixs) * self.Z_scale)
         A_tensor = torch.from_numpy(_select(self.A, self.A_features_ixs) * self.A_scale)
-        P_tensor = torch.from_numpy(_select(self.P, self.P_features_ixs) * self.P_scale)
+        P_tensor = torch.from_numpy(_select(self.P, self.P_features_ixs))
+        P_tensor = torch.concat([
+            P_tensor[..., 0:1] * self.P_scale, 
+            (P_tensor[..., 0:1] > self.P_class_cutoff).float()
+        ], dim=-1)
         Zc_tensor = torch.from_numpy(_select(self.Zc, self.Zc_features_ixs))
         Ac_tensor = torch.from_numpy(_select(self.Ac, self.Ac_features_ixs))
 

@@ -264,14 +264,24 @@ def calculate_grouped_expression_stats(
     n_gene_clusters: int,
     Zmask_all: Optional[np.ndarray] = None,
     Amask_all: Optional[np.ndarray] = None,
+    log_transform: bool = True,
+    target_sum_per_1000_genes: float = 1e3,
+
 ) -> Dict[str, np.ndarray]:
     """
     Calculates grouped expression statistics using the final cluster assignments.
     """
-    X_norm = X_all
-    X_norm = X_norm / (1e-8 + X_norm.values.sum(axis=2, keepdims=True)) # lib
-    X_norm = X_norm - X_norm.values.min(axis=1, keepdims=True) # min
-    X_norm = X_norm / (X_norm.values.max(axis=1, keepdims=True) + 1e-8) # max
+    X_norm = X_all.values
+    X_norm = X_norm / (1e-8 + X_norm.sum(axis=2, keepdims=True)) # lib
+    if log_transform:
+        X_norm = X_norm * (target_sum_per_1000_genes * X_norm.shape[2] / 1000)
+        X_norm = np.log1p(X_norm)
+
+    # import scipy.stats
+    # X_norm = scipy.stats.rankdata(X_norm, axis=2, method="average") / X_norm.shape[2]  # rank transform
+
+    X_norm = X_norm - X_norm.min(axis=1, keepdims=True) # min
+    X_norm = X_norm / (X_norm.max(axis=1, keepdims=True) + 1e-8) # max
 
     Xr_all, Xrvar_all = [], []
     shape = (n_cell_clusters, n_gene_clusters)
@@ -287,7 +297,7 @@ def calculate_grouped_expression_stats(
             X = X[:, Amask_all[i, :]]
             B = B[Amask_all[i, :]]
 
-        Xr, Xrvar = grouped_stats_2d(X.values, L, B, shape=shape)
+        Xr, Xrvar = grouped_stats_2d(X, L, B, shape=shape)
         Xr_all.append(Xr)
         Xrvar_all.append(Xrvar)
 
@@ -354,6 +364,8 @@ def full_process(
         n_gene_clusters=config.n_gene_clusters,
         Zmask_all=simulations.Zmask,
         Amask_all=simulations.Amask,
+        log_transform=config.log_normalize,
+        target_sum_per_1000_genes=config.target_sum_per_1000_genes,
     )
     for k, v in expression_stats.items():
         setattr(simulations, k, v)

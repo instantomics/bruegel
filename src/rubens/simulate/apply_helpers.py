@@ -146,7 +146,7 @@ def load_model_and_config(run_folder, device):
             - simparams (dict): The simulation parameters.
         Returns None if model or config files are missing.
     """
-    model_path = run_folder / "best_matrix_transformer_model.pth"
+    model_path = run_folder / "best_parameters.pth"
     simparams_path = run_folder / "simparams.json"
     surroparams_path = run_folder / "surroparams.json"
 

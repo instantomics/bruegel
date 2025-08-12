@@ -87,10 +87,12 @@ def calculate_matching(
     P,
     p,
     weight_z=1.0,
-    weight_p=0.0,
+    weight_p=1.0,
     weight_a=0.0,
     return_cost=False,
     match_highest=False,
+    P_objectness_dim=0,
+    P_class_dim=1,
 ):
     """
     Calculates the optimal matching (assignment) using a cost matrix derived from
@@ -107,7 +109,7 @@ def calculate_matching(
     P = batch, process, process_feature  (P[:,:,0] > 0 indicates a real object)
     z = batch, query, cell, cell_feature
     a = batch, query, gene, gene_feature
-    p = batch, query, process_feature (p[:,:,0] is the certainty/ranking)
+    p = batch, query, process_feature (p[:,:,0] is the predicted logit for presence)
     """
     num_gt = Z.shape[1]
     num_queries = z.shape[1]
@@ -132,17 +134,28 @@ def calculate_matching(
         dim=(-1, -2)
     )
 
-    # --- Cost for p (classification) ---
-    p_broadcast = p.unsqueeze(2)
-    P_broadcast = P.unsqueeze(1)
-    p_broadcast, P_broadcast = torch.broadcast_tensors(p_broadcast, P_broadcast)
-    cost_class = torch.nn.functional.mse_loss(p_broadcast, P_broadcast, reduction="none").mean(
-        dim=-1
-    )
+    # --- ADJUSTMENT START: Cost for p (classification) ---
+    p_broadcast = p.unsqueeze(2)  # Shape: (B, Q, 1, P_feat)
+    P_broadcast = P.unsqueeze(1)  # Shape: (B, 1, G, P_feat)
+
+    # Convert ground truth log-likelihoods to binary {0, 1} class labels.
+    P_target_broadcast = (P_broadcast[:, :, :, [P_class_dim]] > 0).float()
+
+    p_broadcast, P_target_broadcast = torch.broadcast_tensors(
+        p_broadcast, P_target_broadcast
+    )  # Ensure shapes match: (B, Q, G, P_feat)
+    
+    # p_broadcast and P_target_broadcast are auto-broadcast to (B, Q, G, P_feat).
+    # Calculate element-wise loss, then average over the feature dimension
+    # to get a cost for each (query, gt) pair.
+    cost_p = torch.nn.functional.binary_cross_entropy_with_logits(
+        p_broadcast, P_target_broadcast, reduction="none"
+    ).mean(dim=-1) # Resulting shape: (B, Q, G)
+    # --- ADJUSTMENT END ---
 
     # --- Total Cost ---
     # Cost matrix shape: (B, Q, P)
-    cost = cost_z * weight_z + cost_class * weight_p + cost_a * weight_a
+    cost = cost_z * weight_z + cost_p * weight_p + cost_a * weight_a
 
     if torch.isnan(cost).any():
         which = {
@@ -154,7 +167,7 @@ def calculate_matching(
             "p": p.isnan().any(),
             "cost_z": cost_z.isnan().any(),
             "cost_a": cost_a.isnan().any(),
-            "cost_class": cost_class.isnan().any(),
+            "cost_p": cost_p.isnan().any(),
             "cost": cost.isnan().any(),
             "cost where": torch.where(cost.isnan()),
         }
@@ -166,7 +179,7 @@ def calculate_matching(
     cost_for_assignment = cost.transpose(1, 2).detach().cpu()
 
     # Create a mask for valid (real) ground truth objects.
-    valid_gt_mask = P[:, :, 0] > 0.0  # Shape: (B, n_gt)
+    valid_gt_mask = P[:, :, P_objectness_dim] > 0.0  # Shape: (B, n_gt)
     valid_gt_mask = valid_gt_mask.cpu()
 
     batch_size = cost_for_assignment.shape[0]
@@ -185,7 +198,6 @@ def calculate_matching(
         # Filter the cost matrix to only include rows for real GT objects
         valid_cost_matrix = sample_cost[sample_valid_mask]  # Shape: (num_real_gt, n_queries)
 
-        # --- MODIFICATION START ---
         if match_highest:
             # New logic: only match the top-k most certain predictions
             k = num_real_gt
@@ -194,12 +206,10 @@ def calculate_matching(
                     f"For match_highest, num_queries ({num_queries}) must be >= num_real_gt ({k}) in sample {i}."
                 )
 
-            # Get the indices of the top k predictions based on their certainty score p[:,:,0]
-            # p[i, :, 0] has shape (num_queries,)
+            # Get the indices of the top k predictions based on their certainty score (logits) p[:,:,0]
             _, top_k_query_indices = torch.topk(p[i, :, 0], k, largest=True)
 
             # Reduce the cost matrix to only include columns for the top k predictions
-            # The new cost matrix will have shape (num_real_gt, k)
             reduced_cost_matrix = valid_cost_matrix[:, top_k_query_indices.cpu()]
 
             # Run Hungarian algorithm on the smaller (k x k) cost matrix
@@ -207,9 +217,7 @@ def calculate_matching(
                 reduced_cost_matrix.numpy()
             )
 
-            # IMPORTANT: The returned col_ind_reduced are indices into the top_k_query_indices tensor.
-            # We must map them back to the original query indices.
-            # We sort by row_ind to ensure the order of assignments matches the order of GTs.
+            # Map them back to the original query indices.
             matched_query_indices = (
                 top_k_query_indices[col_ind_reduced[np.argsort(row_ind)]].cpu().numpy()
             )
@@ -217,9 +225,7 @@ def calculate_matching(
         else:
             # Original logic: match against all predictions
             row_ind, col_ind = scipy.optimize.linear_sum_assignment(valid_cost_matrix.numpy())
-            # Here, col_ind directly corresponds to the original query indices
             matched_query_indices = col_ind[np.argsort(row_ind)]
-        # --- MODIFICATION END ---
 
         # Create a full-size result tensor for this sample
         final_col_indices = np.zeros(num_gt, dtype=int) - 1
@@ -236,14 +242,14 @@ def calculate_matching(
     return matchings
 
 
-def calculate_loss(Z, A, P, z, a, p, return_matching=False):
+def calculate_loss(Z, A, P, z, a, p, return_matching=False, P_objectness_dim=0, P_class_dim=1):
     """
     Calculates a generalized loss for object detection.
 
     Args:
         Z (torch.Tensor): (B, n_gt, C, C_feat)
         A (torch.Tensor): (B, n_gt, G, G_feat)
-        P (torch.Tensor): (B, n_gt, P_feat) - GT labels. Assumes P[:,:,0] is objectness (1=obj, 0=no-obj).
+        P (torch.Tensor): (B, n_gt, P_feat) - GT labels. Assumes P[:,:,0] is objectness.
         z (torch.Tensor): (B, n_pred, C, C_feat)
         a (torch.Tensor): (B, n_pred, G, G_feat)
         p (torch.Tensor): (B, n_pred, P_feat) - Predicted logits.
@@ -262,29 +268,38 @@ def calculate_loss(Z, A, P, z, a, p, return_matching=False):
 
     # --- Step 2: Calculate Classification Loss (p vs P) ---
     # Target p should have the same shape as predicted p: (B, n_pred, P_feat)
+    # For classification, the target should be binary {0, 1}.
+    # We initialize the target with all "no-object" labels (0.0).
     target_p = torch.zeros_like(p)
 
     # Identify which GT objects are real.
-    # Assumption: The first feature in P is the objectness label.
-    valid_gt_mask = P[:, :, 0] > 0.0  # Shape: (B, n_gt)
+    # Assumption: P[:,:,0] > 0 indicates an object.
+    valid_gt_mask = P[:, :, P_objectness_dim] > 0.0  # Shape: (B, n_gt)
 
     # Create batch indices to assign GT features to the matched predictions
     batch_idx = torch.arange(B, device=device).unsqueeze(1).expand_as(matchings)
 
     # Get the batch and prediction indices for valid matches
-    batch_idx_for_valid_matches = batch_idx[valid_gt_mask]
     pred_idx_for_valid_matches = matchings[valid_gt_mask]
 
     # If there are any valid matches, populate the target tensor
-    if batch_idx_for_valid_matches.numel() > 0:
+    if pred_idx_for_valid_matches.numel() > 0:
+        batch_idx_for_valid_matches = batch_idx[valid_gt_mask]
+        
         # Get the GT feature vectors for the valid objects
-        P_filtered = P[valid_gt_mask]  # Shape: (num_valid_objects, P_feat)
-        # Assign these GT features to the corresponding locations in the target tensor
-        target_p[batch_idx_for_valid_matches, pred_idx_for_valid_matches] = P_filtered
+        P_filtered = P[valid_gt_mask]
+        
+        # Convert GT log-likelihoods to binary {0, 1} class labels for classification loss
+        P_target_filtered = (P_filtered[:, [P_class_dim]] > 0).to(target_p.dtype)
+        
+        # Assign these binary GT labels to the corresponding locations in the target tensor.
+        # Unmatched predictions will keep their target of 0 (no-object).
+        target_p[batch_idx_for_valid_matches, pred_idx_for_valid_matches] = P_target_filtered
 
-    # Calculate the classification loss over all n_pred predictions
-    # loss_p = sigmoid_focal_loss(p, target_p, alpha=0.25, gamma=2.0, reduction='mean')
-    loss_p = torch.nn.MSELoss(reduction="mean")(p, target_p)  # Using MSE for classification loss
+    # Calculate the classification loss over all n_pred predictions.
+    # We use binary_cross_entropy_with_logits which is standard for binary classification.
+    # It expects raw logits (from `p`) and class labels {0, 1} (from `target_p`).
+    loss_p = torch.nn.functional.binary_cross_entropy_with_logits(p, target_p, reduction="mean")
 
     # --- Step 3: Calculate Attribute Losses (Z and A) on Matched Pairs ---
     num_real_gt_objects = valid_gt_mask.sum()
@@ -323,26 +338,36 @@ def _calculate_per_sample_losses(
     p: torch.Tensor,
     matchings: torch.Tensor,
     Z_weight: torch.Tensor = None,
+    P_objectness_dim: int = 0,
+    P_class_dim: int = 1,
 ):
     """Helper to compute losses for each sample in the batch."""
     n_samples, _, _, _ = z.shape
     device = z.device
 
-    # loss_fn_p = functools.partial(sigmoid_focal_loss, alpha=0.25, gamma=2.0, reduction='none')
-    # loss_fn_a = torch.nn.BCEWithLogitsLoss(reduction='none')
-    loss_fn_p = torch.nn.MSELoss(reduction="none")  # Using MSE for classification loss
-    loss_fn_a = torch.nn.MSELoss(reduction="none")  # Using BCE for attribute loss
+    # --- ADJUSTMENT START: Define loss functions ---
+    # Use BCEWithLogitsLoss for classification, with reduction='none' for per-sample calculation.
+    loss_fn_p = lambda pred, target: torch.nn.functional.binary_cross_entropy_with_logits(pred, target, reduction='none')
+    loss_fn_a = torch.nn.MSELoss(reduction="none")
+    # --- ADJUSTMENT END ---
 
     # --- 1. Classification Loss (per-sample) ---
+    # For classification, the target should be binary {0, 1}.
     target_p = torch.zeros_like(p)
-    valid_gt_mask = P[:, :, 0] > 0.0
+    valid_gt_mask = P[:, :, P_objectness_dim] > 0.0
     batch_idx = torch.arange(n_samples, device=device).unsqueeze(1).expand_as(matchings)
-    batch_idx_valid = batch_idx[valid_gt_mask]
-    pred_idx_valid = matchings[valid_gt_mask]
-
-    if batch_idx_valid.numel() > 0:
-        P_filtered = P[valid_gt_mask]
-        target_p[batch_idx_valid, pred_idx_valid] = P_filtered
+    
+    # Check if there are any valid GT objects in the batch
+    if valid_gt_mask.any():
+        batch_idx_valid = batch_idx[valid_gt_mask]
+        pred_idx_valid = matchings[valid_gt_mask]
+    
+        if batch_idx_valid.numel() > 0:
+            # --- ADJUSTMENT: Convert GT to binary labels ---
+            # Get the GT values and convert them to binary labels {0, 1}
+            P_filtered_target = (P[valid_gt_mask] > 0).float()
+            target_p[batch_idx_valid, pred_idx_valid] = P_filtered_target[..., [P_class_dim]]
+            # --- ADJUSTMENT END ---
 
     # Avg loss over query and feature dimensions for each batch sample
     per_sample_loss_p = loss_fn_p(p, target_p).mean(dim=(1, 2)).cpu().numpy()
@@ -399,6 +424,8 @@ def evaluate(
     p: torch.Tensor,
     Z_weight: torch.Tensor = None,
     pred_threshold: float = 0.0,
+    P_objectness_dim: int = 0,
+    P_class_dim: int = 1,
 ) -> pd.DataFrame:
     """
     Evaluates model predictions against ground truth and returns a detailed DataFrame.
@@ -419,7 +446,7 @@ def evaluate(
 
         # Calculate Per-Sample Losses
         per_sample_losses = _calculate_per_sample_losses(
-            Z, A, P, z, a, p, matchings, Z_weight=Z_weight
+            Z, A, P, z, a, p, matchings, Z_weight=Z_weight, P_objectness_dim=P_objectness_dim, P_class_dim=P_class_dim
         )
 
         # Get highest matching
@@ -427,14 +454,15 @@ def evaluate(
             Z, z, A, a, P, p, match_highest=True, return_cost=True
         )
         per_sample_losses_highest = _calculate_per_sample_losses(
-            Z, A, P, z, a, p, matchings_highest, Z_weight=Z_weight
+            Z, A, P, z, a, p, matchings_highest, Z_weight=Z_weight, P_objectness_dim=P_objectness_dim, P_class_dim=P_class_dim
         )
         per_sample_losses_highest = {
             k + "_highest": v for k, v in per_sample_losses_highest.items()
         }
 
         # --- Calculate Additional Metrics ---
-        n_gt_objects = (P[:, :, 0] > 0.0).sum(dim=1).cpu().numpy()
+        n_gt_objects = (P[:, :, P_objectness_dim] > 0.0).sum(dim=1).cpu().numpy()
+        n_class_objects = (P[:, :, P_class_dim] > 0.0).sum(dim=1).cpu().numpy()
 
         n_pred_objects = (p[:, :, 0] > pred_threshold).sum(dim=1).cpu().numpy()
 
@@ -442,9 +470,15 @@ def evaluate(
         df = pd.DataFrame(per_sample_losses | per_sample_losses_highest)
         df["n_gt"] = n_gt_objects
         df["n_pred"] = n_pred_objects
+        df["n_class"] = n_class_objects
 
-        df["P_ground_truth"] = list(P.cpu().numpy())
-        df["p_predicted_probs"] = list(np.round(p.cpu().numpy(), 2))
+        # --- ADJUSTMENT: Convert logits to probabilities for readability ---
+        # Store GT binary labels {0, 1}
+        df["P_ground_truth"] = list((P > 0).int().cpu().numpy())
+        # Since p contains logits, convert to probabilities using sigmoid for better interpretability
+        df["p_predicted_probs"] = list(torch.sigmoid(p).cpu().numpy().round(3))
+        # --- ADJUSTMENT END ---
+        
         df["matchings"] = list(matchings.cpu().numpy())
         df["cost"] = list(cost.cpu().numpy())
 

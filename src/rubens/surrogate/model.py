@@ -66,12 +66,13 @@ class ModelConfig:
     output_dim_col: int = 1
 
 
+
 @dataclass
 class LossWeightsConfig:
     """Configuration for the weights of different loss components."""
-    p: float = 3.0
+    p: float = 1.0
     z: float = 1.0
-    a: float = 1.0
+    a: float = 0.
 
 
 @dataclass
@@ -90,6 +91,7 @@ class TrainingConfig:
     P_scale: float = 1.0
     A_scale: float = 1.0
     Z_scale: float = 1.0
+    P_class_cutoff: float = 0.
 
 
 @dataclass

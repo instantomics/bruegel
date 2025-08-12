@@ -144,6 +144,8 @@ class ProcessConfig:
     pca_rank: int = 10
     batch_size: int = 50
     n_init: int = 5
+    log_normalize: bool = True
+    target_sum_per_1000_genes: float = 1e3
 
 
 @dataclass

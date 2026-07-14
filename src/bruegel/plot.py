@@ -261,6 +261,9 @@ def plot_spatial(
     alpha_spot=1,
     show_scale=True,
     path = rectangle,
+    vmax_q=0.999,
+    scalebar=False,
+    scalebar_text = False,
 ):
     """
     Parameters
@@ -306,6 +309,10 @@ def plot_spatial(
         Key in adata.obsm. Should point to a 2D array with x and y coordinates in pixels. If None, use "image". If provided in the image, use that.
     transparent_colors
         Colors to make transparent.
+    vmax_q
+        Quantile for vmax if norm is '0q'.
+    scalebar
+        If True, show a scale bar in the bottom right corner. Overrides show_scale.
     """
     image = adata.uns["spatial"]["images"][image_id]
 
@@ -455,6 +462,7 @@ def plot_spatial(
     )
     plotdata.index = adata.obs.index
 
+
     radius = adata.uns["spatial"]["scalefactors"]["bin_size_um"]
 
     plotdata_all = plotdata
@@ -487,7 +495,7 @@ def plot_spatial(
             norm = mpl.colors.Normalize(0, plotdata["expression"].max())
         elif norm == "0q":
             norm = mpl.colors.Normalize(
-                0, np.quantile(plotdata["expression"].values, 0.999)
+                0, np.quantile(plotdata.loc[plotdata["expression"] > 0, "expression"].values, vmax_q)
             )
         elif norm is None:
             norm = mpl.colors.Normalize()
@@ -514,7 +522,7 @@ def plot_spatial(
             # TODO: if not rotated, we could use matshow to speed things up
             facecolors = cmap(norm(plotdata["expression"]))
             if len(facecolors[0]) == 4:
-                alphas = facecolors[:, 3]
+                alphas = alpha_spot
             else:
                 alphas = np.ones(len(facecolors)) * alpha_spot
             collection = RectangleCollection(
@@ -546,17 +554,29 @@ def plot_spatial(
     ax.set_ylim(*extents[1][::-1])
 
     # size bar
-    if (extents[0, 1] - extents[0, 0]) > 1000:
+    width_um = extents[0, 1] - extents[0, 0]
+    if width_um > 1000:
         size = 1000
         label = "1000 µm"
-    elif (extents[0, 1] - extents[0, 0]) > 100:
+    elif width_um > 100:
         size = 100
         label = "100 µm"
     else:
         size = 10
         label = "10 µm"
 
-    if show_grid:
+    if scalebar:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        # Position in bottom right. Using a fraction of the total extent for padding.
+        x_start = extents[0, 1] - size - 0.05 * width_um
+        x_end = extents[0, 1] - 0.05 * width_um
+        y_pos = extents[1, 0] + 0.05 * (extents[1, 1] - extents[1, 0]) # y is inverted
+        
+        ax.plot([x_start, x_end], [y_pos, y_pos], color='black', linewidth=4)
+        ax.text((x_start + x_end) / 2, y_pos + 0.02 * (extents[1, 1] - extents[1, 0]), label, ha='center', va='bottom', color='black', fontsize=10)
+
+    elif show_grid:
         ax.grid()
         ax.set_xticks(
             np.arange(*(np.array(ax.get_xlim()) // step_grid * step_grid), step_grid)
@@ -591,7 +611,252 @@ def plot_spatial(
             }
         )
 
+    ax.set_xlim(*extents[0])
+    ax.set_ylim(*extents[1][::-1])
+
     return fig, to_add_legend
+
+
+def plot_spatial_multiple(
+    adata: sc.AnnData,
+    design: pd.DataFrame,
+    ax=None,
+    show_image: bool = True,
+    alpha_image: float = 0.4,
+    image_id="fullres",
+    extents=None,
+    center=None,
+    width=200,
+    height=None,
+    grayscale=False,
+    figsize=None,
+    panel_width=5,
+    show_locations=False,
+    show_grid=False,
+    step_grid=None,
+    spot_to_pixel=None,
+    transparent_colors=("#FFFFFF",),
+    show_scale=True,
+    show_scalebar=False,
+):
+    """
+    Plot multiple features spatially.
+    The design DataFrame should have features as index and columns for plot parameters
+    like 'color', 'cmap', 'scale_spot', 'zorder', 'norm', 'remove_zeros', 'layer',
+    'alpha_spot', 'path', 'vmax_q', 'label'.
+    """
+    # --- 1. Initial Setup (similar to plot_spatial, but done once) ---
+    image = adata.uns["spatial"]["images"][image_id]
+
+    if spot_to_pixel is None:
+        spot_to_pixel = image.get("spot_to_pixel", "image")
+    if spot_to_pixel not in adata.obsm:
+        raise ValueError(f"Could not find {spot_to_pixel} in adata.obsm")
+
+    spot_coordinates = adata.obsm[spot_to_pixel] * image["scale"] * image["microns_per_pixel"]
+
+    if extents is None:
+        if center is not None:
+            if height is None: height = width
+            extents = np.array([[center[0] - width / 2, center[0] + width / 2], [center[1] - height / 2, center[1] + height / 2]])
+        else:
+            extents = np.array([[spot_coordinates[:, 0].min(), spot_coordinates[:, 0].max()], [spot_coordinates[:, 1].min(), spot_coordinates[:, 1].max()]])
+
+    if ax is None:
+        if figsize is None:
+            ratio = (extents[0, 1] - extents[0, 0]) / (extents[1, 1] - extents[1, 0])
+            figsize = (panel_width, panel_width / ratio)
+        fig, ax = plt.subplots(figsize=figsize, dpi=100)
+    else:
+        fig = ax.get_figure()
+
+    # --- 2. Draw background image (from plot_spatial) ---
+    # This part is a simplified version of the image plotting logic in plot_spatial
+    ax.set_aspect("equal")
+    if show_image and alpha_image > 0:
+        axsize = ax.get_window_extent().transformed(fig.dpi_scale_trans.inverted()).size
+        # Simplified image reading logic. Assumes read_tiff_slide or similar is available and correct.
+        # This avoids calling the full plot_spatial.
+        img = None
+        if isinstance(image["image"], np.ndarray):
+             extents_image = (extents / image["microns_per_pixel"]).astype(int)
+             # Basic bounds check
+             if not (extents_image[0, 0] < 0 or extents_image[1, 0] < 0 or extents_image[0, 1] > image["dimensions"][1] or extents_image[1, 1] > image["dimensions"][0]):
+                img = image["image"][extents_image[1, 0]:extents_image[1, 1], extents_image[0, 0]:extents_image[0, 1]]
+        else:
+            # Fallback for complex image types
+            plot_spatial(adata, ax=ax, color=None, show_image=True, alpha_image=alpha_image, image_id=image_id, extents=extents, show_scale=False)
+
+        if img is not None and img.shape[0] > 0 and img.shape[1] > 0:
+            ax.imshow(img, extent=[*extents[0], *extents[1][::-1]], alpha=alpha_image)
+
+    ax.set_xlim(*extents[0])
+    ax.set_ylim(*extents[1][::-1])
+
+
+    # --- 3. Prepare data for all features ---
+    radius = adata.uns["spatial"]["scalefactors"]["bin_size_um"]
+    extent_filter = (spot_coordinates[:, 0] > extents[0, 0] - radius) & (spot_coordinates[:, 0] < extents[0, 1] + radius) & (spot_coordinates[:, 1] > extents[1, 0] - radius) & (spot_coordinates[:, 1] < extents[1, 1] + radius)
+    
+    adata_filtered = adata[extent_filter].copy()
+    plotdata_base = pd.DataFrame(spot_coordinates[extent_filter], columns=["x", "y"], index=adata_filtered.obs.index)
+
+    # --- Efficiently get all expression values at once ---
+    unique_features = design['feature'].unique()
+    
+    obs_features = [f for f in unique_features if f in adata_filtered.obs.columns]
+    expression_data = pd.DataFrame(index=adata_filtered.obs_names)
+    if obs_features:
+        expression_data = expression_data.join(adata_filtered.obs[obs_features])
+
+    var_features_by_layer = {}
+    symbol_map = {}
+    for feature in unique_features:
+        if feature not in adata_filtered.obs.columns:
+            # This assumes 'feature' column is in design
+            layer = design.loc[design['feature'] == feature, 'layer'].iloc[0] if 'layer' in design.columns else None
+            if layer not in var_features_by_layer:
+                var_features_by_layer[layer] = []
+            
+            if feature in adata_filtered.var.index:
+                var_features_by_layer[layer].append(feature)
+            elif "symbol" in adata_filtered.var.columns and feature in adata_filtered.var["symbol"].values:
+                 var_name = adata_filtered.var.query(f"symbol == '{feature}'").index[0]
+                 var_features_by_layer[layer].append(var_name)
+                 symbol_map[feature] = var_name
+
+    for layer, features in var_features_by_layer.items():
+        if features:
+            expression_df = sc.get.obs_df(adata_filtered, keys=features, layer=layer)
+            expression_data = expression_data.join(expression_df)
+
+    all_legends = []
+    # --- 4. Loop and plot collections ---
+    for _, row in design.iterrows():
+        feature = row['feature']
+        # Resolve symbol to var_name if needed, or use original feature name
+        feature_key = symbol_map.get(feature, feature)
+
+        if feature_key not in expression_data.columns:
+            continue
+
+        current_plotdata = plotdata_base.copy()
+        current_plotdata['expression'] = expression_data[feature_key].values
+
+        # Get parameters from design row
+        if 'color' in row and not pd.isnull(row["color"]):
+            _cmap = create_alpha_cmap(row['color'])
+        else:
+            _cmap = row.get('cmap', mpl.cm.Blues)
+        
+        _scale_spot = row.get('scale_spot', 1)
+        _zorder = row.get('zorder', 0)
+        _norm_str = row.get('norm', '0q')
+        _remove_zeros = row.get('remove_zeros', True)
+        _alpha_spot = row.get('alpha_spot', 1)
+        _path = row.get('path', rectangle)
+        _vmax_q = row.get('vmax_q', 0.99)
+
+        if _remove_zeros:
+            current_plotdata = current_plotdata.loc[(current_plotdata['expression'] > 0).values]
+
+        # Normalization
+        if _norm_str == "minmax":
+            norm = mpl.colors.Normalize(current_plotdata["expression"].min(), current_plotdata["expression"].max())
+        elif _norm_str == "0max":
+            norm = mpl.colors.Normalize(0, current_plotdata["expression"].max())
+        elif _norm_str == "0q":
+            vmax = np.quantile(current_plotdata["expression"].values, _vmax_q) if len(current_plotdata) > 0 else 1
+            norm = mpl.colors.Normalize(0, vmax)
+        elif isinstance(_norm_str, tuple):
+            norm = mpl.colors.Normalize(*_norm_str)
+        else:
+            norm = _norm_str or mpl.colors.Normalize()
+
+        rotation = image.get("rotation", adata.uns["spatial"].get("rotation", 0))
+        facecolors = _cmap(norm(current_plotdata["expression"]))
+        alphas = facecolors[:, 3] if facecolors.shape[1] == 4 else np.ones(len(facecolors)) * _alpha_spot
+
+        all_legends.append({
+            "norm": norm, "cmap": _cmap, "type": "colorbar", "label": row.get('label', feature)
+        })
+
+        if current_plotdata.empty:
+            continue
+
+        collection = RectangleCollection(
+            widths=[radius * _scale_spot * 1.01] * len(current_plotdata),
+            heights=[radius * _scale_spot * 1.01] * len(current_plotdata),
+            angles=[rotation] * len(current_plotdata),
+            facecolors=facecolors,
+            edgecolors="none",
+            units="xy",
+            offsets=current_plotdata[["x", "y"]].values,
+            transOffset=ax.transData,
+            zorder=_zorder,
+            alpha=alphas,
+            path=_path,
+        )
+        ax.add_collection(collection)
+    
+    # --- 5. Finalize plot (from plot_spatial) ---
+    if show_grid:
+        if step_grid is None:
+            # Smart step_grid calculation
+            width_um = extents[0, 1] - extents[0, 0]
+            power = 10**np.floor(np.log10(width_um))
+            options = np.array([power, power / 2, power / 5, power / 10])
+            # Choose the option that gives between 4 and 10 grid lines
+            num_lines = width_um / options
+            best_option_idx = np.argmin(np.abs(num_lines - 7))
+            step_grid = options[best_option_idx]
+
+        ax.grid(True, which='major', linestyle='--', linewidth=0.5)
+        ax.set_xticks(
+            np.arange(np.floor(extents[0, 0] / step_grid) * step_grid, np.ceil(extents[0, 1] / step_grid) * step_grid, step_grid)
+        )
+        ax.tick_params(axis="x", which="major", labelrotation=90)
+        ax.set_yticks(
+            np.arange(np.floor(extents[1, 0] / step_grid) * step_grid, np.ceil(extents[1, 1] / step_grid) * step_grid, step_grid)
+        )
+        ax.tick_params(axis="y", which="major", labelrotation=0)
+    elif show_scalebar:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        width_um = extents[0, 1] - extents[0, 0]
+        if width_um > 1000: size, label = 1000, "1000 µm"
+        elif width_um > 100: size, label = 100, "100 µm"
+        else: size, label = 10, "10 µm"
+        
+        x_start = extents[0, 1] - size - 0.05 * width_um
+        x_end = extents[0, 1] - 0.05 * width_um
+        y_pos = extents[1, 0] + 0.05 * (extents[1, 1] - extents[1, 0]) # y is inverted
+        
+        ax.plot([x_start, x_end], [y_pos, y_pos], color='black', linewidth=4)
+        # text = ax.text((x_start + x_end) / 2, y_pos + 0.02 * (extents[1, 1] - extents[1, 0]), label, ha='center', va='bottom', color='black', fontsize=6)
+        # text.set_path_effects(
+        #     [
+        #         mpl.patheffects.Stroke(linewidth=4, foreground="white"),
+        #         mpl.patheffects.Normal(),
+        #     ]
+        # )
+    elif show_scale:
+        width_um = extents[0, 1] - extents[0, 0]
+        if width_um > 1000: size, label = 1000, "1000 µm"
+        elif width_um > 100: size, label = 100, "100 µm"
+        else: size, label = 10, "10 µm"
+        ax.set_xticks([extents[0, 0], extents[0, 0] + size])
+        ax.set_xticklabels(["", ""])
+        ax.set_xticks([extents[0, 0] + size / 2], minor=True)
+        ax.set_xticklabels([f"{label}"], minor=True, fontsize=10)
+        ax.tick_params(axis="x", which="minor", length=0)
+
+        ax.set_yticks([])
+    else:
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    return fig, all_legends
 
 
 def plot_spatial_legend(ax_legends, legends_info):
@@ -755,6 +1020,16 @@ def plot_spatial_rgb(
                     axsize,
                     desired_dpi=100,
                 )
+            elif isinstance(image["image"], (str, pathlib.Path)) and (
+                str(image["image"]).endswith(".zarr")
+            ):
+                img = read_zarr_slide(
+                    image["image"],
+                    extents,
+                    image["microns_per_pixel"],
+                    axsize,
+                    desired_dpi=100,
+                )
             else:
                 raise ValueError("image should be a numpy array or tiffslide.TiffSlide")
 
@@ -888,10 +1163,11 @@ def plot_spatial_rgb(
     ax.set_ylim(*extents[1][::-1])
 
     # size bar
-    if (extents[0, 1] - extents[0, 0]) > 1000:
+    width_um = extents[0, 1] - extents[0, 0]
+    if width_um > 1000:
         size = 1000
         label = "1000 µm"
-    elif (extents[0, 1] - extents[0, 0]) > 100:
+    elif width_um > 100:
         size = 100
         label = "100 µm"
     else:
@@ -913,7 +1189,25 @@ def plot_spatial_rgb(
             )
         )
         ax.tick_params(axis="y", which="major", labelrotation=0)
-    else:
+    elif scalebar:
+        ax.set_xticks([])
+        ax.set_yticks([])
+        width_um = extents[0, 1] - extents[0, 0]
+        if width_um > 1000: size, label = 1000, "1000 µm"
+        elif width_um > 100: size, label = 100, "100 µm"
+        else: size, label = 10, "10 µm"
+        
+        x_start = extents[0, 1] - size - 0.05 * width_um
+        x_end = extents[0, 1] - 0.05 * width_um
+        y_pos = extents[1, 0] + 0.05 * (extents[1, 1] - extents[1, 0]) # y is inverted
+        
+        ax.plot([x_start, x_end], [y_pos, y_pos], color='black', linewidth=4)
+        ax.text((x_start + x_end) / 2, y_pos + 0.02 * (extents[1, 1] - extents[1, 0]), label, ha='center', va='bottom', color='black', fontsize=10)
+    elif show_scale:
+        width_um = extents[0, 1] - extents[0, 0]
+        if width_um > 1000: size, label = 1000, "1000 µm"
+        elif width_um > 100: size, label = 100, "100 µm"
+        else: size, label = 10, "10 µm"
         ax.set_xticks([extents[0, 0], extents[0, 0] + size])
         ax.set_xticklabels(["", ""])
         ax.set_xticks([extents[0, 0] + size / 2], minor=True)
@@ -925,9 +1219,36 @@ def plot_spatial_rgb(
     return fig, legends_info
 
 
-def create_alpha_cmap(color, alpha_1=1):
+def create_alpha_cmap(color, alpha_1=1, final_alpha = 1.):
     color_rgb = mpl.colors.to_rgb(color)
     cmap = mpl.colors.LinearSegmentedColormap.from_list(
-        "", [(*color_rgb, 0), *[(*color_rgb, 1) for i in range(alpha_1)], (*color_rgb, 1)]
+        "", [(*color_rgb, 0), *[(*color_rgb, final_alpha) for i in range(alpha_1)], (*color_rgb, final_alpha)]
     )
     return cmap
+
+
+
+def create_whitetab20():
+    tab20_colors = mpl.colormaps["tab20"](np.linspace(0, 1, 20))
+    tab20b_colors = mpl.colormaps["tab20b"](np.linspace(0, 1, 20))
+    new_colors = np.vstack([[1, 1, 1, 1], tab20_colors, tab20b_colors])
+    new_cmap = mpl.colors.ListedColormap(new_colors, N = 41)
+    return new_cmap
+
+def create_white_categorical(colors):
+    """
+    Create a categorical colormap with white as the first color.
+    """
+    colors = [mpl.colors.to_rgb(color) for color in colors]
+    new_colors = np.vstack([[1, 1, 1], colors])
+    new_cmap = mpl.colors.ListedColormap(new_colors, N = len(colors) + 1)
+    return new_cmap
+
+def create_categorical(colors):
+    """
+    Create a categorical colormap with white as the first color.
+    """
+    colors = [mpl.colors.to_rgb(color) for color in colors]
+    new_colors = np.vstack(colors)
+    new_cmap = mpl.colors.ListedColormap(new_colors, N = len(colors))
+    return new_cmap

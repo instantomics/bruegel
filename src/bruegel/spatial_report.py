@@ -219,8 +219,11 @@ def plot_registered_spatial_values(
         microns_per_pixel=microns_per_pixel,
     )
     if grayscale:
+        image_dtype = image.dtype
         gray = np.asarray(image[..., :3], dtype=np.float32).mean(axis=2)
         image = np.repeat(gray[..., None], 3, axis=2)
+        if np.issubdtype(image_dtype, np.integer):
+            image = np.rint(image).astype(image_dtype)
 
     fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
     ax.imshow(

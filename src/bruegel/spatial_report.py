@@ -249,6 +249,79 @@ def plot_registered_spatial_values(
     return fig
 
 
+def plot_registered_spatial_categories(
+    image_path: str | Path,
+    registered_pixel_coordinates,
+    categories,
+    *,
+    category_colors: Mapping[str, str],
+    microns_per_pixel: float,
+    bin_size: float,
+    extents,
+    title: str | None = None,
+    rotation: float = 0.0,
+    alpha_image: float = 1.0,
+    alpha_bins: float = 0.55,
+    figsize=(6.0, 6.0),
+):
+    """Overlay named categorical spatial supports on a registered TIFF region."""
+
+    if microns_per_pixel <= 0:
+        raise ValueError("microns_per_pixel must be positive")
+    pixel_coordinates = _coordinates(registered_pixel_coordinates)
+    coordinates = pixel_coordinates * microns_per_pixel
+    labels = np.asarray(categories, dtype=object)
+    if labels.shape != (len(coordinates),):
+        raise ValueError("categories must contain one value per coordinate")
+    unknown = set(labels.astype(str)).difference(category_colors)
+    if unknown:
+        raise ValueError(f"category_colors are missing labels: {sorted(unknown)}")
+    extents = _extents(extents, coordinates)
+    image, image_extents = _read_tiff_region(
+        image_path,
+        extents / microns_per_pixel,
+        microns_per_pixel=microns_per_pixel,
+    )
+
+    fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+    ax.imshow(
+        image,
+        extent=[image_extents[0, 0], image_extents[0, 1], image_extents[1, 1], image_extents[1, 0]],
+        alpha=alpha_image,
+    )
+    handles = []
+    for label, color in category_colors.items():
+        if mpl.colors.to_rgba(color)[3] == 0:
+            continue
+        selected = labels.astype(str) == label
+        selected &= (
+            (coordinates[:, 0] >= extents[0, 0] - bin_size)
+            & (coordinates[:, 0] <= extents[0, 1] + bin_size)
+            & (coordinates[:, 1] >= extents[1, 0] - bin_size)
+            & (coordinates[:, 1] <= extents[1, 1] + bin_size)
+        )
+        if not selected.any():
+            continue
+        collection = RectangleCollection(
+            widths=np.full(selected.sum(), float(bin_size) * 1.01),
+            heights=np.full(selected.sum(), float(bin_size) * 1.01),
+            angles=np.full(selected.sum(), float(rotation)),
+            facecolors=color,
+            edgecolors="none",
+            units="xy",
+            offsets=coordinates[selected],
+            transOffset=ax.transData,
+            alpha=alpha_bins,
+            rasterized=True,
+        )
+        ax.add_collection(collection)
+        handles.append(mpl.patches.Patch(facecolor=color, alpha=alpha_bins, label=label))
+    if handles:
+        ax.legend(handles=handles, frameon=False, loc="upper right")
+    _format_spatial_axis(ax, extents, title)
+    return fig
+
+
 def plot_exclusion_support(
     coordinates,
     allowed_mask,
@@ -477,6 +550,7 @@ __all__ = [
     "plot_module_grid",
     "plot_mosaic_splits",
     "plot_registered_spatial_values",
+    "plot_registered_spatial_categories",
     "plot_spatial_values",
     "select_zoom_extent",
 ]

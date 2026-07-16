@@ -79,7 +79,8 @@ def test_extract_tar_gz_is_safe_and_marks_atomic_completion(tmp_path):
     assert marker_payload["archive"]["digest"]["value"] == hashlib.md5(
         archive_path.read_bytes()
     ).hexdigest()
-    assert marker_payload["extraction"]["member_policy"].endswith("-v1")
+    assert marker_payload["schema_version"] == 3
+    assert marker_payload["extraction"]["member_policy"].endswith("-v2")
 
     with tarfile.open(archive_path, "w:gz") as archive:
         changed = b"changed\n"
@@ -99,6 +100,75 @@ def test_extract_tar_gz_is_safe_and_marks_atomic_completion(tmp_path):
         extract_tar_gz(unsafe_path, tmp_path / "unsafe")
     assert not (tmp_path / "escaped.txt").exists()
     assert not (tmp_path / "unsafe").exists()
+
+
+def test_extract_tar_gz_supports_declared_regular_file_hardlinks(tmp_path):
+    archive_path = tmp_path / "hardlink.tar.gz"
+    target_name = "square_002um/spatial/aligned_fiducials.jpg"
+    link_name = "square_008um/spatial/aligned_fiducials.jpg"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        hardlink = tarfile.TarInfo(link_name)
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = target_name
+        archive.addfile(hardlink)
+
+        content = b"jpeg payload"
+        target = tarfile.TarInfo(target_name)
+        target.size = len(content)
+        archive.addfile(target, io.BytesIO(content))
+
+    destination = tmp_path / "hardlink"
+    extract_tar_gz(archive_path, destination)
+
+    target_path = destination / target_name
+    link_path = destination / link_name
+    assert link_path.read_bytes() == b"jpeg payload"
+    assert target_path.is_file() and not target_path.is_symlink()
+    assert link_path.is_file() and not link_path.is_symlink()
+    assert target_path.stat().st_ino == link_path.stat().st_ino
+
+
+def test_extract_tar_gz_rejects_hardlink_target_traversal(tmp_path):
+    archive_path = tmp_path / "hardlink-traversal.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        hardlink = tarfile.TarInfo("safe/link.txt")
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = "../outside.txt"
+        archive.addfile(hardlink)
+
+    destination = tmp_path / "hardlink-traversal"
+    with pytest.raises(ValueError, match="Unsafe tar hard-link target path"):
+        extract_tar_gz(archive_path, destination)
+    assert not destination.exists()
+    assert not (tmp_path / "outside.txt").exists()
+
+
+def test_extract_tar_gz_rejects_undeclared_hardlink_target(tmp_path):
+    archive_path = tmp_path / "hardlink-undeclared.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        hardlink = tarfile.TarInfo("safe/link.txt")
+        hardlink.type = tarfile.LNKTYPE
+        hardlink.linkname = "safe/missing.txt"
+        archive.addfile(hardlink)
+
+    destination = tmp_path / "hardlink-undeclared"
+    with pytest.raises(ValueError, match="must name a declared regular file"):
+        extract_tar_gz(archive_path, destination)
+    assert not destination.exists()
+
+
+def test_extract_tar_gz_still_rejects_symbolic_links(tmp_path):
+    archive_path = tmp_path / "symlink.tar.gz"
+    with tarfile.open(archive_path, "w:gz") as archive:
+        symlink = tarfile.TarInfo("safe/link.txt")
+        symlink.type = tarfile.SYMTYPE
+        symlink.linkname = "safe/target.txt"
+        archive.addfile(symlink)
+
+    destination = tmp_path / "symlink"
+    with pytest.raises(ValueError, match="Unsupported tar member type"):
+        extract_tar_gz(archive_path, destination)
+    assert not destination.exists()
 
 
 @pytest.mark.parametrize("bin_size_um", [2, 8, 16])

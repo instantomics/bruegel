@@ -43,12 +43,16 @@ from bruegel import extract_tar_gz
 marker = extract_tar_gz("downloads/sample.tar.gz", "raw/sample")
 ```
 
-Extraction rejects absolute and parent-traversing paths, links, devices, and
-other non-file members. It stages the complete tree in `raw/sample.part`, writes
-an atomic, versioned marker containing the archive size, MD5, format, marker
-name, and extraction policy, and then renames the directory. A changed archive,
-changed extraction configuration, or incomplete destination is not silently
-accepted or replaced without `force=True`.
+Extraction rejects absolute and parent-traversing paths, symbolic links,
+devices, and other special members. Tar hard links are accepted only when both
+the member and target are safe relative POSIX paths and the target is a declared
+regular file in the same archive. Regular files are extracted before hard links,
+which are created with `os.link` only after the target exists as a non-symlink
+regular file in staging. It stages the complete tree in `raw/sample.part`,
+writes an atomic, versioned marker containing the archive size, MD5, format,
+marker name, and hard-link-aware extraction policy, and then renames the
+directory. A changed archive, changed extraction policy, or incomplete
+destination is not silently accepted or replaced without `force=True`.
 
 ### Visium HD
 

@@ -17,6 +17,7 @@ from .annotations import (
 )
 from .napari_annotation import (
     NapariAnnotationRuntime,
+    add_reviewed_annotation_overlay,
     launch_napari_annotation,
     load_ome_ngff_pyramid,
 )
@@ -60,6 +61,7 @@ __all__ = [
     "PolygonAnnotation",
     "QuPathAnnotation",
     "acquire_downloads",
+    "add_reviewed_annotation_overlay",
     "align_tissue_positions",
     "annotations_to_geojson",
     "collapse_gene_symbols",

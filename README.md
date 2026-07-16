@@ -130,12 +130,17 @@ Polygon or MultiPolygon geometries, including holes.
 ### Server-side napari annotation
 
 Convert a full-resolution tiled TIFF or BigTIFF to an OME-NGFF Zarr v2 pyramid
-without materializing the slide. Level 0 uses the exact full-resolution `(y, x)`
-pixel grid; lower levels use deterministic 2x chunk-wise downsampling. Conversion
-is staged in `<destination>.part` and published only after a completion marker
-keyed by source size, source MD5, and all conversion settings has been written.
-Interrupted staging stores are rebuilt cleanly. A mismatched completed store is
-rejected unless `force=True`.
+without materializing the slide. The OME-NGFF 0.4 arrays use conformant `(c, y, x)`
+axis order. Level 0 is padded with white pixels on the bottom and right until both
+dimensions are divisible by `2 ** (n_levels - 1)`. Source pixels are unchanged in
+`[0:original_height, 0:original_width]`, and every lower level is exactly half the
+height and width of its parent. Annotation coordinates always remain in the
+original full-resolution image grid; the added padding does not shift or rescale
+them. Original and padded dimensions are recorded in the root metadata and
+completion marker. Conversion is staged in `<destination>.part` and published
+only after a marker keyed by source size, source MD5, and all conversion settings
+has been written. Interrupted staging stores are rebuilt cleanly. A mismatched
+completed store is rejected unless `force=True`.
 
 ```python
 from bruegel import AnnotationField, convert_tiff_to_ome_ngff
@@ -171,7 +176,11 @@ Launch one RGB multiscale image and one polygon Shapes layer. Dask, napari, and
 magicgui are imported only by these runtime calls. `mode` and `source` are fixed,
 required properties on every feature. Drafts autosave after geometry and metadata
 changes; reviewed export includes only the configured reviewed value and rejects
-reviewed features with incomplete required metadata.
+reviewed features with incomplete required metadata. A sibling
+`<session>.lock` prevents concurrent writers and is released when the viewer
+closes or the process exits. Lock errors include owner and stale-process
+diagnostics; `force_lock=True` is an explicit override for a confirmed stale
+lock.
 
 ```python
 from bruegel import launch_napari_annotation
@@ -185,6 +194,19 @@ runtime = launch_napari_annotation(
     reviewed_path="annotations/reviewed.geojson",
 )
 ```
+
+Reviewed parent morphology can be shown in a separate labeled overlay without
+making it editable:
+
+```python
+from bruegel import add_reviewed_annotation_overlay, read_annotations_geojson
+
+parents = read_annotations_geojson("annotations/reviewed-parents.geojson")
+overlay = add_reviewed_annotation_overlay(runtime.viewer, parents)
+```
+
+Selecting any displayed ring or part and choosing delete removes the complete
+annotation ID, including all MultiPolygon parts and hole rings.
 
 The tool-neutral `PolygonAnnotation`, `read_annotations_geojson`, and
 `write_annotations_geojson` APIs store Polygon/MultiPolygon geometry in

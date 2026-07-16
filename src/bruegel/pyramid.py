@@ -16,7 +16,7 @@ from .acquisition import file_md5
 
 
 PYRAMID_MARKER = ".complete.json"
-PYRAMID_SCHEMA_VERSION = 1
+PYRAMID_SCHEMA_VERSION = 2
 
 
 def convert_tiff_to_ome_ngff(
@@ -48,9 +48,18 @@ def convert_tiff_to_ome_ngff(
         chunk_shape, min_level_size, max_levels, compression, compression_level
     )
 
+    original_height, original_width = _source_dimensions(source)
+    dimensions = _pyramid_dimensions(
+        original_height,
+        original_width,
+        min_level_size=min_level_size,
+        max_levels=max_levels,
+    )
+    padded_height, padded_width = dimensions[0]
     source_record = {
         "size_bytes": source.stat().st_size,
         "digest": {"algorithm": "md5", "value": file_md5(source)},
+        "original_shape_yx": [original_height, original_width],
     }
     config = {
         "chunk_shape_yx": [chunk_y, chunk_x],
@@ -58,8 +67,11 @@ def convert_tiff_to_ome_ngff(
         "max_levels": max_levels,
         "compression": compression,
         "compression_level": compression_level,
-        "downsample": "2x2-edge-replicated-rounded-mean-v1",
-        "output": "ome-ngff-zarr-v2-rgb-yxc-v1",
+        "padded_shape_yx": [padded_height, padded_width],
+        "n_levels": len(dimensions),
+        "padding": "bottom-right-white-v1",
+        "downsample": "2x2-rounded-mean-v2",
+        "output": "ome-ngff-0.4-zarr-v2-rgb-cyx-v2",
     }
     expected_marker = {
         "schema_version": PYRAMID_SCHEMA_VERSION,
@@ -89,7 +101,15 @@ def convert_tiff_to_ome_ngff(
     staging.mkdir()
 
     try:
-        _write_pyramid(source, staging, chunk_y=chunk_y, chunk_x=chunk_x, config=config)
+        _write_pyramid(
+            source,
+            staging,
+            chunk_y=chunk_y,
+            chunk_x=chunk_x,
+            config=config,
+            dimensions=dimensions,
+            original_shape=(original_height, original_width),
+        )
         _atomic_json_write(staging / PYRAMID_MARKER, expected_marker)
         if destination.exists():
             if destination.is_dir():
@@ -144,16 +164,11 @@ def _write_pyramid(
     chunk_y: int,
     chunk_x: int,
     config: dict[str, Any],
+    dimensions: list[tuple[int, int]],
+    original_shape: tuple[int, int],
 ) -> None:
     slide = tiffslide.TiffSlide(source)
     try:
-        width, height = (int(value) for value in slide.level_dimensions[0])
-        dimensions = _pyramid_dimensions(
-            height,
-            width,
-            min_level_size=config["min_level_size"],
-            max_levels=config["max_levels"],
-        )
         compressor = Blosc(
             cname=config["compression"],
             clevel=config["compression_level"],
@@ -164,25 +179,30 @@ def _write_pyramid(
         for level, (level_height, level_width) in enumerate(dimensions):
             array = root.create_dataset(
                 str(level),
-                shape=(level_height, level_width, 3),
-                chunks=(min(chunk_y, level_height), min(chunk_x, level_width), 3),
+                shape=(3, level_height, level_width),
+                chunks=(3, min(chunk_y, level_height), min(chunk_x, level_width)),
                 dtype="u1",
                 compressor=compressor,
+                fill_value=255,
                 overwrite=False,
                 dimension_separator="/",
             )
-            array.attrs["_ARRAY_DIMENSIONS"] = ["y", "x", "c"]
+            array.attrs["_ARRAY_DIMENSIONS"] = ["c", "y", "x"]
             if level == 0:
-                _copy_level_zero(slide, array, chunk_y=chunk_y, chunk_x=chunk_x)
-            else:
-                _downsample_level(
-                    root[str(level - 1)], array, chunk_y=chunk_y, chunk_x=chunk_x
+                _copy_level_zero(
+                    slide,
+                    array,
+                    original_shape=original_shape,
+                    chunk_y=chunk_y,
+                    chunk_x=chunk_x,
                 )
+            else:
+                _downsample_level(root[str(level - 1)], array, chunk_y=chunk_y, chunk_x=chunk_x)
             datasets.append(
                 {
                     "path": str(level),
                     "coordinateTransformations": [
-                        {"type": "scale", "scale": [2**level, 2**level, 1.0]}
+                        {"type": "scale", "scale": [1.0, 2**level, 2**level]}
                     ],
                 }
             )
@@ -192,20 +212,19 @@ def _write_pyramid(
                 "version": "0.4",
                 "name": source.stem,
                 "axes": [
-                    {"name": "y", "type": "space", "unit": "pixel"},
-                    {"name": "x", "type": "space", "unit": "pixel"},
                     {"name": "c", "type": "channel"},
+                    {"name": "y", "type": "space"},
+                    {"name": "x", "type": "space"},
                 ],
                 "datasets": datasets,
             }
         ]
-        root.attrs["omero"] = {
-            "name": source.stem,
-            "channels": [{"label": label, "color": color} for label, color in (
-                ("red", "FF0000"),
-                ("green", "00FF00"),
-                ("blue", "0000FF"),
-            )],
+        root.attrs["bruegel"] = {
+            "original_shape_yx": list(original_shape),
+            "padded_shape_yx": list(dimensions[0]),
+            "source_region_yx": [[0, original_shape[0]], [0, original_shape[1]]],
+            "padding": "white pixels on bottom and right only",
+            "annotation_coordinates": "original full-resolution image pixels",
         }
     finally:
         slide.close()
@@ -214,25 +233,34 @@ def _write_pyramid(
 def _pyramid_dimensions(
     height: int, width: int, *, min_level_size: int, max_levels: int | None
 ) -> list[tuple[int, int]]:
-    dimensions = [(height, width)]
-    while max(dimensions[-1]) > min_level_size and (
-        max_levels is None or len(dimensions) < max_levels
-    ):
-        current_height, current_width = dimensions[-1]
-        dimensions.append(((current_height + 1) // 2, (current_width + 1) // 2))
-    return dimensions
+    n_levels = 1
+    while max(
+        _ceil_div(height, 2 ** (n_levels - 1)), _ceil_div(width, 2 ** (n_levels - 1))
+    ) > min_level_size and (max_levels is None or n_levels < max_levels):
+        n_levels += 1
+    factor = 2 ** (n_levels - 1)
+    padded_height = _ceil_div(height, factor) * factor
+    padded_width = _ceil_div(width, factor) * factor
+    return [(padded_height // 2**level, padded_width // 2**level) for level in range(n_levels)]
 
 
-def _copy_level_zero(slide, destination, *, chunk_y: int, chunk_x: int) -> None:
-    height, width, _ = destination.shape
+def _copy_level_zero(
+    slide,
+    destination,
+    *,
+    original_shape: tuple[int, int],
+    chunk_y: int,
+    chunk_x: int,
+) -> None:
+    height, width = original_shape
     for y in range(0, height, chunk_y):
         tile_height = min(chunk_y, height - y)
         for x in range(0, width, chunk_x):
             tile_width = min(chunk_x, width - x)
-            tile = slide.read_region(
-                (x, y), 0, (tile_width, tile_height), as_array=True
+            tile = slide.read_region((x, y), 0, (tile_width, tile_height), as_array=True)
+            destination[:, y : y + tile_height, x : x + tile_width] = np.moveaxis(
+                _as_rgb_uint8(tile), -1, 0
             )
-            destination[y : y + tile_height, x : x + tile_width] = _as_rgb_uint8(tile)
 
 
 def _as_rgb_uint8(tile: np.ndarray) -> np.ndarray:
@@ -251,26 +279,37 @@ def _as_rgb_uint8(tile: np.ndarray) -> np.ndarray:
 
 
 def _downsample_level(source, destination, *, chunk_y: int, chunk_x: int) -> None:
-    height, width, _ = destination.shape
+    _, height, width = destination.shape
     for y in range(0, height, chunk_y):
         tile_height = min(chunk_y, height - y)
         for x in range(0, width, chunk_x):
             tile_width = min(chunk_x, width - x)
             source_tile = np.asarray(
                 source[
-                    2 * y : min(2 * (y + tile_height), source.shape[0]),
-                    2 * x : min(2 * (x + tile_width), source.shape[1]),
                     :,
+                    2 * y : 2 * (y + tile_height),
+                    2 * x : 2 * (x + tile_width),
                 ]
             )
-            if source_tile.shape[0] % 2:
-                source_tile = np.concatenate((source_tile, source_tile[-1:, :, :]), axis=0)
-            if source_tile.shape[1] % 2:
-                source_tile = np.concatenate((source_tile, source_tile[:, -1:, :]), axis=1)
-            summed = source_tile.astype(np.uint16).reshape(
-                tile_height, 2, tile_width, 2, 3
-            ).sum(axis=(1, 3))
-            destination[y : y + tile_height, x : x + tile_width] = (summed + 2) // 4
+            summed = (
+                source_tile.astype(np.uint16)
+                .reshape(3, tile_height, 2, tile_width, 2)
+                .sum(axis=(2, 4))
+            )
+            destination[:, y : y + tile_height, x : x + tile_width] = (summed + 2) // 4
+
+
+def _source_dimensions(source: Path) -> tuple[int, int]:
+    slide = tiffslide.TiffSlide(source)
+    try:
+        width, height = (int(value) for value in slide.level_dimensions[0])
+        return height, width
+    finally:
+        slide.close()
+
+
+def _ceil_div(value: int, divisor: int) -> int:
+    return (value + divisor - 1) // divisor
 
 
 def _marker_matches(path: Path, expected: dict[str, Any]) -> bool:

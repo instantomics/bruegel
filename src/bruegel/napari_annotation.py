@@ -1,6 +1,13 @@
 from __future__ import annotations
 
+import atexit
+import json
+import os
+import socket
+import uuid
 from collections import defaultdict
+from contextlib import nullcontext
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -34,6 +41,9 @@ def load_ome_ngff_pyramid(path: str | Path) -> list[Any]:
     if not isinstance(multiscales, list) or len(multiscales) != 1:
         raise ValueError("OME-NGFF store must contain exactly one multiscale image")
     datasets = multiscales[0].get("datasets", [])
+    axes = multiscales[0].get("axes", [])
+    if [axis.get("name") for axis in axes if isinstance(axis, Mapping)] != ["c", "y", "x"]:
+        raise ValueError("OME-NGFF image axes must be ordered (c, y, x)")
     if not datasets:
         raise ValueError("OME-NGFF multiscales metadata has no datasets")
     arrays = []
@@ -42,10 +52,63 @@ def load_ome_ngff_pyramid(path: str | Path) -> list[Any]:
         if not isinstance(component, str) or component not in root:
             raise ValueError("OME-NGFF multiscales metadata references a missing dataset")
         array = root[component]
-        if array.ndim != 3 or array.shape[2] != 3:
-            raise ValueError("OME-NGFF image levels must have shape (y, x, 3)")
-        arrays.append(da.from_zarr(str(path), component=component))
+        if array.ndim != 3 or array.shape[0] != 3:
+            raise ValueError("OME-NGFF image levels must have shape (3, y, x)")
+        arrays.append(da.moveaxis(da.from_zarr(str(path), component=component), 0, -1))
     return arrays
+
+
+class _AnnotationSessionLock:
+    def __init__(self, session_path: str | Path, *, force: bool = False) -> None:
+        self.path = Path(f"{Path(session_path)}.lock")
+        self.token = uuid.uuid4().hex
+        self._released = False
+        self._acquire(force=force)
+        atexit.register(self.release)
+
+    def _acquire(self, *, force: bool) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "pid": os.getpid(),
+            "hostname": socket.gethostname(),
+            "created_utc": datetime.now(timezone.utc).isoformat(),
+            "token": self.token,
+        }
+        for attempt in range(2):
+            try:
+                descriptor = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            except FileExistsError:
+                diagnostics = _lock_diagnostics(self.path)
+                if not force or attempt:
+                    raise RuntimeError(
+                        f"Annotation session is locked by {diagnostics}. "
+                        "Use force_lock=True only after confirming that writer is inactive."
+                    ) from None
+                self.path.unlink()
+                continue
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                json.dump(payload, handle, indent=2, sort_keys=True)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            return
+        raise RuntimeError(f"Could not acquire annotation session lock: {self.path}")
+
+    def release(self, *_: Any) -> None:
+        if self._released:
+            return
+        try:
+            with self.path.open(encoding="utf-8") as handle:
+                current = json.load(handle)
+            if current.get("token") == self.token:
+                self.path.unlink(missing_ok=True)
+        except (FileNotFoundError, json.JSONDecodeError, OSError):
+            pass
+        self._released = True
+        try:
+            atexit.unregister(self.release)
+        except Exception:
+            pass
 
 
 class NapariAnnotationRuntime:
@@ -62,6 +125,7 @@ class NapariAnnotationRuntime:
         reviewed_value: Any,
         image_name: str,
         layer_name: str,
+        session_lock: _AnnotationSessionLock | None = None,
     ) -> None:
         from magicgui.widgets import Container, Label, PushButton, create_widget
 
@@ -70,6 +134,7 @@ class NapariAnnotationRuntime:
         self.reviewed_path = None if reviewed_path is None else Path(reviewed_path)
         self.reviewed_field = reviewed_field
         self.reviewed_value = reviewed_value
+        self._session_lock = session_lock
         self._updating = True
         self._known_shape_count = 0
 
@@ -128,6 +193,14 @@ class NapariAnnotationRuntime:
         save_button.changed.connect(self.save)
         export_button.changed.connect(self.export_reviewed)
         self.shapes_layer.events.data.connect(self._on_geometry_change)
+        close_event = getattr(getattr(viewer, "events", None), "close", None)
+        if callable(getattr(close_event, "connect", None)):
+            close_event.connect(self.close)
+        else:
+            qt_window = getattr(getattr(viewer, "window", None), "_qt_window", None)
+            destroyed = getattr(qt_window, "destroyed", None)
+            if destroyed is not None:
+                destroyed.connect(self.close)
         self._set_new_shape_defaults()
         self._updating = False
 
@@ -170,11 +243,29 @@ class NapariAnnotationRuntime:
             self._updating = False
 
     def delete_selected(self, *_: Any) -> None:
-        if not self.shapes_layer.selected_data:
+        selected = set(self.shapes_layer.selected_data)
+        if not selected:
             self._set_status("Select one or more polygons first")
             return
-        self.shapes_layer.remove_selected()
-        self._set_status("Deleted selected polygon(s)")
+        identifiers = {
+            str(self.shapes_layer.properties["_annotation_id"][index]) for index in selected
+        }
+        all_selected = {
+            index
+            for index, identifier in enumerate(self.shapes_layer.properties["_annotation_id"])
+            if str(identifier) in identifiers
+        }
+        try:
+            self._updating = True
+            self.shapes_layer.selected_data = all_selected
+            self.shapes_layer.remove_selected()
+            self._sync_session_from_layer()
+            self._set_new_shape_defaults()
+            self._set_status(f"Deleted {len(identifiers)} annotation(s)")
+        except (TypeError, ValueError) as error:
+            self._set_status(str(error))
+        finally:
+            self._updating = False
 
     def save(self, *_: Any) -> None:
         try:
@@ -199,8 +290,8 @@ class NapariAnnotationRuntime:
         except (TypeError, ValueError) as error:
             self._set_status(str(error))
 
-    def _on_geometry_change(self, *_: Any) -> None:
-        if self._updating:
+    def _on_geometry_change(self, event: Any = None) -> None:
+        if self._updating or not _is_terminal_geometry_event(event):
             return
         try:
             self._updating = True
@@ -250,7 +341,26 @@ class NapariAnnotationRuntime:
                 for name, value in self.session.draft_defaults().items()
             },
         }
-        self.shapes_layer.current_properties = current
+        selected = set(self.shapes_layer.selected_data)
+        blocker = getattr(self.shapes_layer, "block_update_properties", None)
+        can_block = callable(blocker)
+        try:
+            context = blocker() if can_block else nullcontext()
+            with context:
+                self.shapes_layer.selected_data = set()
+                self.shapes_layer.current_properties = current
+                self.shapes_layer.selected_data = selected
+                if can_block:
+                    # Selection restoration can reload selected metadata as current.
+                    self.shapes_layer.current_properties = current
+        finally:
+            if set(self.shapes_layer.selected_data) != selected:
+                self.shapes_layer.selected_data = selected
+
+    def close(self, *_: Any) -> None:
+        if self._session_lock is not None:
+            self._session_lock.release()
+            self._session_lock = None
 
     def _set_status(self, message: str) -> None:
         self.status.value = message
@@ -270,33 +380,137 @@ def launch_napari_annotation(
     layer_name: str = "Annotations",
     viewer: Any | None = None,
     run: bool = True,
+    force_lock: bool = False,
 ) -> NapariAnnotationRuntime:
     """Launch a lazy, server-side napari polygon annotation session."""
 
     import napari
 
-    pyramid = load_ome_ngff_pyramid(pyramid_path)
-    session = AnnotationSession.load(
-        session_path,
-        fields=fields,
-        mode=mode,
-        source=source,
-        autosave=True,
-    )
-    viewer = napari.Viewer() if viewer is None else viewer
-    runtime = NapariAnnotationRuntime(
-        viewer,
-        pyramid,
-        session,
-        reviewed_path=reviewed_path,
-        reviewed_field=reviewed_field,
-        reviewed_value=reviewed_value,
-        image_name=image_name,
-        layer_name=layer_name,
-    )
+    session_lock = _AnnotationSessionLock(session_path, force=force_lock)
+    try:
+        pyramid = load_ome_ngff_pyramid(pyramid_path)
+        session = AnnotationSession.load(
+            session_path,
+            fields=fields,
+            mode=mode,
+            source=source,
+            autosave=True,
+        )
+        viewer = napari.Viewer() if viewer is None else viewer
+        runtime = NapariAnnotationRuntime(
+            viewer,
+            pyramid,
+            session,
+            reviewed_path=reviewed_path,
+            reviewed_field=reviewed_field,
+            reviewed_value=reviewed_value,
+            image_name=image_name,
+            layer_name=layer_name,
+            session_lock=session_lock,
+        )
+    except BaseException:
+        session_lock.release()
+        raise
     if run:
-        napari.run()
+        try:
+            napari.run()
+        finally:
+            runtime.close()
     return runtime
+
+
+def add_reviewed_annotation_overlay(
+    viewer: Any,
+    annotations: Sequence[PolygonAnnotation],
+    *,
+    name: str = "Reviewed annotations",
+    classification_property: str = "classification",
+    edge_color: str = "cyan",
+    face_color: str = "transparent",
+) -> Any:
+    """Add reviewed annotations as a labeled, noneditable Shapes overlay."""
+
+    annotations = tuple(annotations)
+    if any(not isinstance(annotation, PolygonAnnotation) for annotation in annotations):
+        raise TypeError("annotations must contain PolygonAnnotation objects")
+    data: list[np.ndarray] = []
+    property_names = sorted(
+        {key for annotation in annotations for key in annotation.properties}
+        - {"instance_id", "short_id", "classification", "label"}
+    )
+    properties: dict[str, list[Any]] = {
+        name: [] for name in ("instance_id", "short_id", "classification", *property_names)
+    }
+    properties["label"] = []
+    for annotation in annotations:
+        classification = annotation.properties.get(classification_property, "")
+        short_id = _short_instance_id(annotation.instance_id)
+        label = f"{short_id} {classification}".strip()
+        for exterior, holes in geometry_to_napari_yx(annotation.geometry):
+            for ring in (exterior, *holes):
+                data.append(ring)
+                properties["instance_id"].append(annotation.instance_id)
+                properties["short_id"].append(short_id)
+                properties["classification"].append(classification)
+                properties["label"].append(label)
+                for property_name in property_names:
+                    value = annotation.properties.get(property_name)
+                    properties[property_name].append(_napari_property_value(value))
+    layer = viewer.add_shapes(
+        data,
+        shape_type="polygon",
+        properties=properties,
+        text={"string": "{label}", "color": edge_color, "size": 10},
+        name=name,
+        edge_color=edge_color,
+        face_color=face_color,
+    )
+    layer.editable = False
+    return layer
+
+
+def _lock_diagnostics(path: Path) -> str:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return f"an unreadable lock file at {path} (possibly stale)"
+    pid = payload.get("pid", "unknown")
+    hostname = payload.get("hostname", "unknown")
+    created = payload.get("created_utc", "unknown time")
+    stale = "unknown"
+    if hostname == socket.gethostname() and isinstance(pid, int):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            stale = "stale: process is not running"
+        except PermissionError:
+            stale = "active or inaccessible process"
+        else:
+            stale = "active process"
+    return f"pid {pid} on {hostname}, created {created} ({stale}); lock file {path}"
+
+
+def _is_terminal_geometry_event(event: Any) -> bool:
+    if event is None:
+        return True
+    action = getattr(event, "action", None)
+    if action is None:
+        return True
+    action_name = str(getattr(action, "name", getattr(action, "value", action))).lower()
+    return not any(action_name.endswith(name) for name in ("adding", "changing", "removing"))
+
+
+def _short_instance_id(instance_id: str) -> str:
+    if len(instance_id) <= 12:
+        return instance_id
+    return instance_id[-8:]
+
+
+def _napari_property_value(value: Any) -> Any:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return value
+    return json.dumps(value, sort_keys=True)
 
 
 def _session_to_layer(session: AnnotationSession) -> tuple[list[np.ndarray], dict[str, list[Any]]]:
@@ -311,9 +525,7 @@ def _session_to_layer(session: AnnotationSession) -> tuple[list[np.ndarray], dic
         )
     }
     for annotation in session.annotations:
-        for part_index, (exterior, holes) in enumerate(
-            geometry_to_napari_yx(annotation.geometry)
-        ):
+        for part_index, (exterior, holes) in enumerate(geometry_to_napari_yx(annotation.geometry)):
             for role, ring in (("exterior", exterior), *(("hole", hole) for hole in holes)):
                 data.append(ring)
                 properties["_annotation_id"].append(annotation.instance_id)
@@ -351,14 +563,10 @@ def _layer_to_annotations(layer: Any, session: AnnotationSession) -> tuple[Polyg
             part = parts[part_index]
             if part["exterior"] is None:
                 raise ValueError(f"Annotation {identifier!r} part {part_index} has no exterior")
-            polygons.append(
-                napari_yx_to_geometry(part["exterior"], holes_yx=part["holes"])
-            )
+            polygons.append(napari_yx_to_geometry(part["exterior"], holes_yx=part["holes"]))
         geometry: Polygon | MultiPolygon
         geometry = polygons[0] if len(polygons) == 1 else MultiPolygon(polygons)
-        metadata = {
-            field.name: properties[field.name][indices[0]] for field in session.fields
-        }
+        metadata = {field.name: properties[field.name][indices[0]] for field in session.fields}
         metadata.update(session.fixed_properties)
         annotations.append(PolygonAnnotation(geometry, identifier, metadata))
     return tuple(annotations)
@@ -366,6 +574,7 @@ def _layer_to_annotations(layer: Any, session: AnnotationSession) -> tuple[Polyg
 
 __all__ = [
     "NapariAnnotationRuntime",
+    "add_reviewed_annotation_overlay",
     "launch_napari_annotation",
     "load_ome_ngff_pyramid",
 ]

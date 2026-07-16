@@ -18,12 +18,14 @@ classifiers = [
 ]
 dependencies = [
     "anndata",
+    "h5py",
     "matplotlib",
     "numpy",
     "pandas",
     "polyptich",
     "scanpy>=1.12,<1.13",
     "scipy",
+    "shapely>=2",
     "tiffslide",
     "zarr<3",
 ]

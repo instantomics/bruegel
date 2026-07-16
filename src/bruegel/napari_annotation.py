@@ -6,6 +6,7 @@ import os
 import socket
 import uuid
 from collections import defaultdict
+from collections.abc import Callable
 from contextlib import nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
@@ -125,6 +126,7 @@ class NapariAnnotationRuntime:
         reviewed_value: Any,
         image_name: str,
         layer_name: str,
+        reviewed_exporter: Callable[[AnnotationSession, Path], Path] | None = None,
         session_lock: _AnnotationSessionLock | None = None,
     ) -> None:
         from magicgui.widgets import Container, Label, PushButton, create_widget
@@ -134,6 +136,7 @@ class NapariAnnotationRuntime:
         self.reviewed_path = None if reviewed_path is None else Path(reviewed_path)
         self.reviewed_field = reviewed_field
         self.reviewed_value = reviewed_value
+        self.reviewed_exporter = reviewed_exporter
         self._session_lock = session_lock
         self._updating = True
         self._known_shape_count = 0
@@ -281,13 +284,16 @@ class NapariAnnotationRuntime:
             return
         try:
             self._sync_session_from_layer()
-            self.session.export_reviewed(
-                self.reviewed_path,
-                reviewed_field=self.reviewed_field,
-                reviewed_value=self.reviewed_value,
-            )
-            self._set_status(f"Exported reviewed annotations to {self.reviewed_path}")
-        except (TypeError, ValueError) as error:
+            if self.reviewed_exporter is None:
+                exported_path = self.session.export_reviewed(
+                    self.reviewed_path,
+                    reviewed_field=self.reviewed_field,
+                    reviewed_value=self.reviewed_value,
+                )
+            else:
+                exported_path = self.reviewed_exporter(self.session, self.reviewed_path)
+            self._set_status(f"Exported reviewed annotations to {exported_path}")
+        except Exception as error:
             self._set_status(str(error))
 
     def _on_geometry_change(self, event: Any = None) -> None:
@@ -376,6 +382,7 @@ def launch_napari_annotation(
     reviewed_path: str | Path | None = None,
     reviewed_field: str = "review_status",
     reviewed_value: Any = "reviewed",
+    reviewed_exporter: Callable[[AnnotationSession, Path], Path] | None = None,
     image_name: str = "Image",
     layer_name: str = "Annotations",
     viewer: Any | None = None,
@@ -406,6 +413,7 @@ def launch_napari_annotation(
             reviewed_value=reviewed_value,
             image_name=image_name,
             layer_name=layer_name,
+            reviewed_exporter=reviewed_exporter,
             session_lock=session_lock,
         )
     except BaseException:

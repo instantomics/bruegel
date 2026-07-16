@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 from contextlib import contextmanager
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -24,6 +25,7 @@ from bruegel import (
     napari_yx_to_geometry,
     read_annotations_geojson,
     validate_annotations_geojson,
+    write_annotations_geojson,
 )
 from bruegel.napari_annotation import (
     NapariAnnotationRuntime,
@@ -321,13 +323,14 @@ class _FakeLayer:
         self._selected_data = set()
 
 
-def _fake_runtime(session, layer, reviewed_path=None):
+def _fake_runtime(session, layer, reviewed_path=None, reviewed_exporter=None):
     runtime = NapariAnnotationRuntime.__new__(NapariAnnotationRuntime)
     runtime.session = session
     runtime.shapes_layer = layer
     runtime.reviewed_path = reviewed_path
     runtime.reviewed_field = "review_status"
     runtime.reviewed_value = "reviewed"
+    runtime.reviewed_exporter = reviewed_exporter
     runtime.widgets = {field.name: _FakeWidget(field.default) for field in session.fields}
     runtime.status = _FakeWidget("")
     runtime._updating = False
@@ -374,6 +377,55 @@ def test_apply_defaults_save_and_export_preserve_selected_metadata(tmp_path):
     assert saved.instance_id == annotation.instance_id
     assert saved.properties["classification"] == "portal"
     assert saved.properties["confidence"] == 0.95
+
+
+def test_source_reviewed_exporter_receives_synced_session_and_writes_output(tmp_path):
+    fields = [AnnotationField("classification", str, default="draft", required=True)]
+    session = AnnotationSession(
+        tmp_path / "session.geojson", fields=fields, mode="tissue", source="sample-1"
+    )
+    annotation = session.add(Polygon([(0, 0), (3, 0), (3, 3), (0, 0)]))
+    data, properties = _session_to_layer(session)
+    layer = _FakeLayer(data, properties)
+    layer.properties["classification"][0] = "validated-tissue"
+    reviewed_path = tmp_path / "reviewed.geojson"
+    calls = []
+
+    def exporter(current_session: AnnotationSession, path: Path) -> Path:
+        calls.append((current_session, path))
+        return write_annotations_geojson(current_session.annotations, path)
+
+    runtime = _fake_runtime(session, layer, reviewed_path, exporter)
+
+    runtime.export_reviewed()
+
+    assert calls == [(session, reviewed_path)]
+    exported = read_annotations_geojson(reviewed_path)
+    assert exported[0].instance_id == annotation.instance_id
+    assert exported[0].properties["classification"] == "validated-tissue"
+    assert runtime.status.value == f"Exported reviewed annotations to {reviewed_path}"
+
+
+def test_source_reviewed_exporter_error_preserves_prior_output(tmp_path):
+    fields = [AnnotationField("classification", str, default="tissue", required=True)]
+    session = AnnotationSession(
+        tmp_path / "session.geojson", fields=fields, mode="tissue", source="sample-1"
+    )
+    session.add(Polygon([(0, 0), (3, 0), (3, 3), (0, 0)]))
+    data, properties = _session_to_layer(session)
+    reviewed_path = tmp_path / "reviewed.geojson"
+    previous = b'{"previous": true}\n'
+    reviewed_path.write_bytes(previous)
+
+    def exporter(_session: AnnotationSession, _path: Path) -> Path:
+        raise RuntimeError("tissue contract failed")
+
+    runtime = _fake_runtime(session, _FakeLayer(data, properties), reviewed_path, exporter)
+
+    runtime.export_reviewed()
+
+    assert runtime.status.value == "tissue contract failed"
+    assert reviewed_path.read_bytes() == previous
 
 
 def test_delete_selected_removes_all_rings_and_parts_for_annotation(tmp_path):

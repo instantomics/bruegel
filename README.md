@@ -126,3 +126,71 @@ rotation, shear, reflection, and anisotropic scale are supported. Alternatively,
 omit centers and size and pass exact image-coordinate `bin_polygons`; polygon
 centroids define signed-distance sample points. `bin_polygons` may contain valid
 Polygon or MultiPolygon geometries, including holes.
+
+### Server-side napari annotation
+
+Convert a full-resolution tiled TIFF or BigTIFF to an OME-NGFF Zarr v2 pyramid
+without materializing the slide. Level 0 uses the exact full-resolution `(y, x)`
+pixel grid; lower levels use deterministic 2x chunk-wise downsampling. Conversion
+is staged in `<destination>.part` and published only after a completion marker
+keyed by source size, source MD5, and all conversion settings has been written.
+Interrupted staging stores are rebuilt cleanly. A mismatched completed store is
+rejected unless `force=True`.
+
+```python
+from bruegel import AnnotationField, convert_tiff_to_ome_ngff
+
+convert_tiff_to_ome_ngff(
+    "histology.btf",
+    "histology.ome.zarr",
+    chunk_shape=(1024, 1024),
+    min_level_size=512,
+)
+
+fields = [
+    AnnotationField("classification", str, required=True),
+    AnnotationField(
+        "review_status",
+        str,
+        choices=("draft", "reviewed"),
+        default="draft",
+        required=True,
+    ),
+    AnnotationField("confidence", float, required=True),
+]
+```
+
+Install the GUI runtime separately so importing Bruegel on a headless server does
+not require Qt:
+
+```bash
+uv sync --extra annotation
+```
+
+Launch one RGB multiscale image and one polygon Shapes layer. Dask, napari, and
+magicgui are imported only by these runtime calls. `mode` and `source` are fixed,
+required properties on every feature. Drafts autosave after geometry and metadata
+changes; reviewed export includes only the configured reviewed value and rejects
+reviewed features with incomplete required metadata.
+
+```python
+from bruegel import launch_napari_annotation
+
+runtime = launch_napari_annotation(
+    "histology.ome.zarr",
+    "annotations/session.geojson",
+    fields=fields,
+    mode="vessel",
+    source="sample-001",
+    reviewed_path="annotations/reviewed.geojson",
+)
+```
+
+The tool-neutral `PolygonAnnotation`, `read_annotations_geojson`, and
+`write_annotations_geojson` APIs store Polygon/MultiPolygon geometry in
+full-resolution image `(x, y)` coordinates. `napari_yx_to_geometry` and
+`geometry_to_napari_yx` perform the explicit napari `(y, x)` conversion and
+retain polygon holes. Singular `read_annotation_geojson` and
+`write_annotation_geojson` aliases are provided, while existing strict
+`QuPathAnnotation`, `read_qupath_geojson`, and rasterization APIs remain
+available unchanged.

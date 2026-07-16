@@ -1,6 +1,26 @@
 from . import plot
 from .acquisition import DownloadSpec, acquire_downloads, file_md5, verify_download
 from .archives import extract_tar_gz, safe_extract_tar_gz
+from .annotations import (
+    Annotation,
+    AnnotationField,
+    AnnotationSession,
+    PolygonAnnotation,
+    annotations_to_geojson,
+    geometry_to_napari_yx,
+    napari_yx_to_geometry,
+    read_annotation_geojson,
+    read_annotations_geojson,
+    validate_annotations_geojson,
+    write_annotation_geojson,
+    write_annotations_geojson,
+)
+from .napari_annotation import (
+    NapariAnnotationRuntime,
+    launch_napari_annotation,
+    load_ome_ngff_pyramid,
+)
+from .pyramid import PYRAMID_MARKER, convert_tiff_to_ome_ngff
 from .qupath import (
     QuPathAnnotation,
     iter_rasterized_qupath_chunks,
@@ -30,19 +50,31 @@ from .visium_hd import (
 )
 
 __all__ = [
+    "Annotation",
+    "AnnotationField",
+    "AnnotationSession",
     "HNEVeinRegions",
     "DownloadSpec",
+    "NapariAnnotationRuntime",
+    "PYRAMID_MARKER",
+    "PolygonAnnotation",
     "QuPathAnnotation",
     "acquire_downloads",
     "align_tissue_positions",
+    "annotations_to_geojson",
     "collapse_gene_symbols",
     "compute_gene_module_scores",
+    "convert_tiff_to_ome_ngff",
     "detect_hne_vein_regions",
     "extract_tar_gz",
     "file_md5",
     "load_visium_hd",
     "iter_rasterized_qupath_chunks",
     "iter_rasterized_qupath_annotations",
+    "geometry_to_napari_yx",
+    "launch_napari_annotation",
+    "load_ome_ngff_pyramid",
+    "napari_yx_to_geometry",
     "plot",
     "plot_exclusion_support",
     "plot_module_grid",
@@ -53,10 +85,15 @@ __all__ = [
     "rasterize_qupath_annotation",
     "rasterize_qupath_annotations",
     "read_10x_h5",
+    "read_annotation_geojson",
+    "read_annotations_geojson",
     "read_qupath_geojson",
     "read_tissue_positions",
     "safe_extract_tar_gz",
     "select_zoom_extent",
+    "validate_annotations_geojson",
     "validate_qupath_geojson",
     "verify_download",
+    "write_annotation_geojson",
+    "write_annotations_geojson",
 ]

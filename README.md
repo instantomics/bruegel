@@ -2,6 +2,8 @@
 
 Bruegel provides shared spatial transcriptomics utilities. The source I/O APIs
 are intentionally dataset-neutral and keep provenance checks at the boundary.
+Python 3.12 or newer is required, consistently with the supported Scanpy
+release.
 
 ### Reproducible acquisition
 
@@ -77,16 +79,17 @@ Pass `bin_size_um` explicitly when it cannot be inferred from either input path.
 ### QuPath GeoJSON
 
 ```python
-from bruegel import (
-    iter_rasterized_qupath_annotations,
-    read_qupath_geojson,
-)
+from bruegel import iter_rasterized_qupath_chunks, read_qupath_geojson
 
 annotations = read_qupath_geojson("annotations.geojson")
-for annotation_bins in iter_rasterized_qupath_annotations(
-    annotations, adata.obs, bin_size=4.0
+for annotation, chunk in iter_rasterized_qupath_chunks(
+    annotations,
+    adata.obs,
+    bin_size=4.0,
+    chunk_size=100_000,
+    include_metadata=False,
 ):
-    write_annotation(annotation_bins)
+    write_annotation_chunk(annotation.instance_id, chunk)
 ```
 
 Each feature must be a valid Polygon or MultiPolygon and include
@@ -99,7 +102,23 @@ Each feature must be a valid Polygon or MultiPolygon and include
 Rasterization computes exact polygon-square intersection fractions, including
 holes. Signed boundary distance is measured from the bin center in the input
 coordinate units: positive inside, negative outside (including holes), and zero
-on a boundary. `rasterize_qupath_annotation` returns one annotation's all-bin
-table, while `iter_rasterized_qupath_annotations` yields one such table at a
-time. The existing `rasterize_qupath_annotations` convenience function still
-returns the fully materialized long table when that is desired.
+on a boundary. `iter_rasterized_qupath_chunks` is the bounded-memory primitive:
+it yields `(annotation, chunk)` pairs in annotation-major order and never
+concatenates more than `chunk_size` bins. With `include_metadata=False`, chunks
+contain only `bin_id`, `coverage_fraction`, and `signed_boundary_distance`; the
+separately yielded annotation carries metadata once rather than repeating
+object columns millions of times.
+
+`rasterize_qupath_annotation` returns one annotation's all-bin table,
+`iter_rasterized_qupath_annotations` yields one materialized table per
+annotation, and `rasterize_qupath_annotations` returns the fully materialized
+long table. These compatibility APIs also accept `include_metadata=False`.
+
+Square-bin centers and `bin_size` must use the same coordinate system. To map
+physical square bins into image coordinates, pass `bin_to_image_affine` as a
+homogeneous 3x3 matrix or six Shapely-order values
+`(a, b, d, e, xoff, yoff)`. Coverage uses the exact transformed footprint, so
+rotation, shear, reflection, and anisotropic scale are supported. Alternatively,
+omit centers and size and pass exact image-coordinate `bin_polygons`; polygon
+centroids define signed-distance sample points. `bin_polygons` may contain valid
+Polygon or MultiPolygon geometries, including holes.

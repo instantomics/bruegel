@@ -28,6 +28,7 @@ RASTER_COLUMNS = (
     "coverage_fraction",
     "signed_boundary_distance",
 )
+RASTER_VALUE_COLUMNS = ("bin_id", "coverage_fraction", "signed_boundary_distance")
 
 
 @dataclass(frozen=True)
@@ -156,13 +157,16 @@ def validate_qupath_geojson(payload: Mapping[str, Any]) -> tuple[QuPathAnnotatio
 
 def rasterize_qupath_annotations(
     annotations: QuPathAnnotation | Sequence[QuPathAnnotation],
-    bin_centers: pd.DataFrame | np.ndarray,
+    bin_centers: pd.DataFrame | np.ndarray | None = None,
     *,
-    bin_size: float,
+    bin_size: float | None = None,
     bin_ids: Iterable[Any] | None = None,
+    bin_polygons: Sequence[Polygon | MultiPolygon] | None = None,
+    bin_to_image_affine: Sequence[float] | np.ndarray | None = None,
     x_column: str = "pxl_col_in_fullres",
     y_column: str = "pxl_row_in_fullres",
     chunk_size: int = 100_000,
+    include_metadata: bool = True,
 ) -> pd.DataFrame:
     """Rasterize annotations to exact square-bin coverage and signed distance.
 
@@ -178,25 +182,32 @@ def rasterize_qupath_annotations(
             bin_centers,
             bin_size=bin_size,
             bin_ids=bin_ids,
+            bin_polygons=bin_polygons,
+            bin_to_image_affine=bin_to_image_affine,
             x_column=x_column,
             y_column=y_column,
             chunk_size=chunk_size,
+            include_metadata=include_metadata,
         )
     )
+    columns = RASTER_COLUMNS if include_metadata else RASTER_VALUE_COLUMNS
     if not frames:
-        return pd.DataFrame(columns=RASTER_COLUMNS)
-    return pd.concat(frames, ignore_index=True).loc[:, RASTER_COLUMNS]
+        return pd.DataFrame(columns=columns)
+    return pd.concat(frames, ignore_index=True).loc[:, list(columns)]
 
 
 def rasterize_qupath_annotation(
     annotation: QuPathAnnotation,
-    bin_centers: pd.DataFrame | np.ndarray,
+    bin_centers: pd.DataFrame | np.ndarray | None = None,
     *,
-    bin_size: float,
+    bin_size: float | None = None,
     bin_ids: Iterable[Any] | None = None,
+    bin_polygons: Sequence[Polygon | MultiPolygon] | None = None,
+    bin_to_image_affine: Sequence[float] | np.ndarray | None = None,
     x_column: str = "pxl_col_in_fullres",
     y_column: str = "pxl_row_in_fullres",
     chunk_size: int = 100_000,
+    include_metadata: bool = True,
 ) -> pd.DataFrame:
     """Rasterize one annotation without constructing an annotation-by-bin table."""
 
@@ -205,55 +216,139 @@ def rasterize_qupath_annotation(
         bin_centers,
         bin_size=bin_size,
         bin_ids=bin_ids,
+        bin_polygons=bin_polygons,
+        bin_to_image_affine=bin_to_image_affine,
         x_column=x_column,
         y_column=y_column,
         chunk_size=chunk_size,
+        include_metadata=include_metadata,
     )
     return next(results)
 
 
 def iter_rasterized_qupath_annotations(
     annotations: QuPathAnnotation | Iterable[QuPathAnnotation],
-    bin_centers: pd.DataFrame | np.ndarray,
+    bin_centers: pd.DataFrame | np.ndarray | None = None,
     *,
-    bin_size: float,
+    bin_size: float | None = None,
     bin_ids: Iterable[Any] | None = None,
+    bin_polygons: Sequence[Polygon | MultiPolygon] | None = None,
+    bin_to_image_affine: Sequence[float] | np.ndarray | None = None,
     x_column: str = "pxl_col_in_fullres",
     y_column: str = "pxl_row_in_fullres",
     chunk_size: int = 100_000,
+    include_metadata: bool = True,
 ) -> Iterator[pd.DataFrame]:
-    """Yield one all-bin coverage/distance table per annotation."""
+    """Yield one materialized all-bin table per annotation for compatibility."""
+
+    current_annotation = None
+    chunks = []
+    for annotation, chunk in iter_rasterized_qupath_chunks(
+        annotations,
+        bin_centers,
+        bin_size=bin_size,
+        bin_ids=bin_ids,
+        bin_polygons=bin_polygons,
+        bin_to_image_affine=bin_to_image_affine,
+        x_column=x_column,
+        y_column=y_column,
+        chunk_size=chunk_size,
+        include_metadata=include_metadata,
+    ):
+        if current_annotation is not None and annotation is not current_annotation:
+            yield pd.concat(chunks, ignore_index=True)
+            chunks = []
+        current_annotation = annotation
+        chunks.append(chunk)
+    if current_annotation is not None:
+        yield pd.concat(chunks, ignore_index=True)
+
+
+def iter_rasterized_qupath_chunks(
+    annotations: QuPathAnnotation | Iterable[QuPathAnnotation],
+    bin_centers: pd.DataFrame | np.ndarray | None = None,
+    *,
+    bin_size: float | None = None,
+    bin_ids: Iterable[Any] | None = None,
+    bin_polygons: Sequence[Polygon | MultiPolygon] | None = None,
+    bin_to_image_affine: Sequence[float] | np.ndarray | None = None,
+    x_column: str = "pxl_col_in_fullres",
+    y_column: str = "pxl_row_in_fullres",
+    chunk_size: int = 100_000,
+    include_metadata: bool = True,
+) -> Iterator[tuple[QuPathAnnotation, pd.DataFrame]]:
+    """Yield bounded per-annotation chunks in annotation-major order.
+
+    Provide either square-bin centers and ``bin_size`` or exact image-coordinate
+    ``bin_polygons``. ``bin_to_image_affine`` maps physical square coordinates
+    to image coordinates. A six-value affine uses Shapely's
+    ``(a, b, d, e, xoff, yoff)`` convention; a homogeneous 3x3 matrix is also
+    accepted. When metadata is omitted, the yielded annotation retains the
+    chunk's identity without repeating object columns for every bin.
+    """
 
     if isinstance(annotations, QuPathAnnotation):
         annotations = (annotations,)
-    coordinates, ids = _prepare_bins(
+    coordinates, polygons, ids = _prepare_bins(
         bin_centers,
         bin_ids=bin_ids,
+        bin_polygons=bin_polygons,
         x_column=x_column,
         y_column=y_column,
     )
-    _validate_raster_config(bin_size, chunk_size)
+    affine = _validate_raster_config(
+        bin_size,
+        bin_polygons=polygons,
+        bin_to_image_affine=bin_to_image_affine,
+        chunk_size=chunk_size,
+        include_metadata=include_metadata,
+    )
     for annotation in annotations:
         if not isinstance(annotation, QuPathAnnotation):
             raise TypeError("annotations must contain QuPathAnnotation objects")
-        yield _rasterize_annotation(
-            annotation,
-            coordinates,
-            ids,
-            bin_size=float(bin_size),
-            chunk_size=chunk_size,
-        )
+        if not len(ids):
+            columns = RASTER_COLUMNS if include_metadata else RASTER_VALUE_COLUMNS
+            yield annotation, pd.DataFrame(columns=columns)
+            continue
+        for start in range(0, len(ids), chunk_size):
+            stop = min(start + chunk_size, len(ids))
+            footprints = (
+                _square_footprints(coordinates[start:stop], float(bin_size), affine)
+                if polygons is None
+                else np.asarray(polygons[start:stop], dtype=object)
+            )
+            yield annotation, _rasterize_chunk(
+                annotation,
+                footprints,
+                ids[start:stop],
+                include_metadata=include_metadata,
+            )
 
 
 def _prepare_bins(
-    bin_centers: pd.DataFrame | np.ndarray,
+    bin_centers: pd.DataFrame | np.ndarray | None,
     *,
     bin_ids: Iterable[Any] | None,
+    bin_polygons: Sequence[Polygon | MultiPolygon] | None,
     x_column: str,
     y_column: str,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray | None, Sequence[Polygon | MultiPolygon] | None, np.ndarray]:
 
-    if isinstance(bin_centers, pd.DataFrame):
+    if (bin_centers is None) == (bin_polygons is None):
+        raise ValueError("Provide exactly one of bin_centers or bin_polygons")
+    if bin_polygons is not None:
+        if not hasattr(bin_polygons, "__len__") or not hasattr(bin_polygons, "__getitem__"):
+            raise TypeError("bin_polygons must be a reusable sequence")
+        for index, polygon in enumerate(bin_polygons):
+            if not isinstance(polygon, (Polygon, MultiPolygon)):
+                raise TypeError(f"bin polygon {index} is not a Polygon or MultiPolygon")
+            if polygon.is_empty or not polygon.is_valid or polygon.area <= 0:
+                raise ValueError(f"bin polygon {index} is empty, invalid, or has zero area")
+            if not np.isfinite(np.asarray(polygon.bounds)).all():
+                raise ValueError(f"bin polygon {index} has non-finite coordinates")
+        coordinates = None
+        n_bins = len(bin_polygons)
+    elif isinstance(bin_centers, pd.DataFrame):
         missing = {x_column, y_column}.difference(bin_centers.columns)
         if missing:
             raise ValueError(f"bin_centers is missing coordinate columns: {sorted(missing)}")
@@ -262,68 +357,115 @@ def _prepare_bins(
             bin_ids = bin_centers.index.to_numpy(copy=True)
     else:
         coordinates = np.asarray(bin_centers, dtype=np.float64)
-    if coordinates.ndim != 2 or coordinates.shape[1] != 2:
-        raise ValueError("bin_centers must have shape (n_bins, 2) in (x, y) order")
-    if not np.isfinite(coordinates).all():
-        raise ValueError("bin_centers must contain finite coordinates")
+    if coordinates is not None:
+        if coordinates.ndim != 2 or coordinates.shape[1] != 2:
+            raise ValueError("bin_centers must have shape (n_bins, 2) in (x, y) order")
+        if not np.isfinite(coordinates).all():
+            raise ValueError("bin_centers must contain finite coordinates")
+        n_bins = len(coordinates)
     if bin_ids is None:
-        ids = np.arange(len(coordinates))
+        ids = np.arange(n_bins)
     else:
         ids = np.asarray(list(bin_ids), dtype=object)
-        if len(ids) != len(coordinates):
-            raise ValueError("bin_ids length must match bin_centers")
+        if len(ids) != n_bins:
+            raise ValueError("bin_ids length must match the number of bins")
     if pd.Index(ids).has_duplicates:
         raise ValueError("bin_ids must be unique")
-    return coordinates, ids
+    return coordinates, bin_polygons, ids
 
 
-def _validate_raster_config(bin_size: float, chunk_size: int) -> None:
-    if isinstance(bin_size, bool) or not isinstance(bin_size, Real):
-        raise TypeError("bin_size must be numeric")
-    if not np.isfinite(bin_size) or bin_size <= 0:
-        raise ValueError("bin_size must be finite and positive")
+def _validate_raster_config(
+    bin_size: float | None,
+    *,
+    bin_polygons: Sequence[Polygon | MultiPolygon] | None,
+    bin_to_image_affine: Sequence[float] | np.ndarray | None,
+    chunk_size: int,
+    include_metadata: bool,
+) -> np.ndarray | None:
     if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
+    if not isinstance(include_metadata, bool):
+        raise TypeError("include_metadata must be boolean")
+    if bin_polygons is not None:
+        if bin_size is not None or bin_to_image_affine is not None:
+            raise ValueError("bin_size and affine are not used with exact bin_polygons")
+        return None
+    if isinstance(bin_size, bool) or not isinstance(bin_size, Real):
+        raise TypeError("bin_size must be numeric for square bins")
+    if not np.isfinite(bin_size) or bin_size <= 0:
+        raise ValueError("bin_size must be finite and positive")
+    return _normalize_affine(bin_to_image_affine)
 
 
-def _rasterize_annotation(
+def _normalize_affine(
+    affine: Sequence[float] | np.ndarray | None,
+) -> np.ndarray | None:
+    if affine is None:
+        return None
+    values = np.asarray(affine, dtype=np.float64)
+    if values.shape == (6,):
+        a, b, d, e, xoff, yoff = values
+        matrix = np.asarray([[a, b, xoff], [d, e, yoff], [0.0, 0.0, 1.0]])
+    elif values.shape == (3, 3):
+        matrix = values.copy()
+        if not np.allclose(matrix[2], [0.0, 0.0, 1.0]):
+            raise ValueError("Affine matrix must have homogeneous final row [0, 0, 1]")
+    else:
+        raise ValueError("Affine must contain six values or have shape (3, 3)")
+    if not np.isfinite(matrix).all() or abs(np.linalg.det(matrix[:2, :2])) <= np.finfo(float).tiny:
+        raise ValueError("Affine must be finite and invertible")
+    return matrix
+
+
+def _square_footprints(
+    centers: np.ndarray,
+    bin_size: float,
+    affine: np.ndarray | None,
+) -> np.ndarray:
+    half = bin_size / 2
+    if affine is None:
+        return shapely.box(
+            centers[:, 0] - half,
+            centers[:, 1] - half,
+            centers[:, 0] + half,
+            centers[:, 1] + half,
+        )
+    offsets = np.asarray(
+        [[-half, -half], [half, -half], [half, half], [-half, half], [-half, -half]]
+    )
+    corners = centers[:, None, :] + offsets[None, :, :]
+    transformed = corners @ affine[:2, :2].T + affine[:2, 2]
+    return shapely.polygons(transformed)
+
+
+def _rasterize_chunk(
     annotation: QuPathAnnotation,
-    coordinates: np.ndarray,
+    footprints: np.ndarray,
     ids: np.ndarray,
     *,
-    bin_size: float,
-    chunk_size: int,
+    include_metadata: bool,
 ) -> pd.DataFrame:
-    pieces = []
-    half = bin_size / 2
-    for start in range(0, len(coordinates), chunk_size):
-        stop = min(start + chunk_size, len(coordinates))
-        x = coordinates[start:stop, 0]
-        y = coordinates[start:stop, 1]
-        squares = shapely.box(x - half, y - half, x + half, y + half)
-        coverage = np.asarray(
-            shapely.area(shapely.intersection(squares, annotation.geometry)), dtype=float
-        ) / (bin_size * bin_size)
-        points = shapely.points(x, y)
-        distance = np.asarray(
-            shapely.distance(points, annotation.geometry.boundary), dtype=float
+    areas = np.asarray(shapely.area(footprints), dtype=float)
+    coverage = np.asarray(
+        shapely.area(shapely.intersection(footprints, annotation.geometry)), dtype=float
+    ) / areas
+    points = shapely.centroid(footprints)
+    distance = np.asarray(shapely.distance(points, annotation.geometry.boundary), dtype=float)
+    inside = np.asarray(shapely.covers(annotation.geometry, points), dtype=bool)
+    signed_distance = np.where(inside, distance, -distance)
+    signed_distance[distance == 0] = 0.0
+    data = {
+        "bin_id": ids,
+        "coverage_fraction": np.clip(coverage, 0.0, 1.0),
+        "signed_boundary_distance": signed_distance,
+    }
+    columns = RASTER_VALUE_COLUMNS
+    if include_metadata:
+        data.update(
+            {
+                name: [value] * len(ids)
+                for name, value in annotation.metadata().items()
+            }
         )
-        inside = np.asarray(shapely.covers(annotation.geometry, points), dtype=bool)
-        signed_distance = np.where(inside, distance, -distance)
-        signed_distance[distance == 0] = 0.0
-        pieces.append(
-            pd.DataFrame(
-                {
-                    "bin_id": ids[start:stop],
-                    **{
-                        name: [value] * (stop - start)
-                        for name, value in annotation.metadata().items()
-                    },
-                    "coverage_fraction": np.clip(coverage, 0.0, 1.0),
-                    "signed_boundary_distance": signed_distance,
-                }
-            )
-        )
-    if not pieces:
-        return pd.DataFrame(columns=RASTER_COLUMNS)
-    return pd.concat(pieces, ignore_index=True).loc[:, RASTER_COLUMNS]
+        columns = RASTER_COLUMNS
+    return pd.DataFrame(data).loc[:, list(columns)]

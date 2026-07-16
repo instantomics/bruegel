@@ -3,6 +3,7 @@ from .acquisition import DownloadSpec, acquire_downloads, file_md5, verify_downl
 from .archives import extract_tar_gz, safe_extract_tar_gz
 from .qupath import (
     QuPathAnnotation,
+    iter_rasterized_qupath_chunks,
     iter_rasterized_qupath_annotations,
     rasterize_qupath_annotation,
     rasterize_qupath_annotations,
@@ -40,6 +41,7 @@ __all__ = [
     "extract_tar_gz",
     "file_md5",
     "load_visium_hd",
+    "iter_rasterized_qupath_chunks",
     "iter_rasterized_qupath_annotations",
     "plot",
     "plot_exclusion_support",

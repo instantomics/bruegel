@@ -16,12 +16,14 @@ from bruegel import (
     acquire_downloads,
     collapse_gene_symbols,
     extract_tar_gz,
+    iter_rasterized_qupath_chunks,
     iter_rasterized_qupath_annotations,
     load_visium_hd,
     rasterize_qupath_annotation,
     rasterize_qupath_annotations,
     validate_qupath_geojson,
 )
+from shapely.geometry import Polygon
 
 
 def test_acquire_downloads_is_atomic_selectable_and_reproducible(tmp_path):
@@ -280,6 +282,85 @@ def test_qupath_multipolygons_holes_metadata_coverage_and_signed_distance():
         bin_ids=["shell", "hole", "island", "between"],
     )
     pd.testing.assert_frame_equal(single, first_streamed)
+
+    chunks = list(
+        iter_rasterized_qupath_chunks(
+            annotations,
+            np.asarray([[0.5, 0.5], [2.0, 2.0], [10.5, 0.5], [11.5, 0.5]]),
+            bin_size=1,
+            bin_ids=["shell", "hole", "island", "between"],
+            chunk_size=2,
+            include_metadata=False,
+        )
+    )
+    assert len(chunks) == 4
+    assert [annotation.instance_id for annotation, _ in chunks] == [
+        "region-1",
+        "region-1",
+        "region-2",
+        "region-2",
+    ]
+    assert all(len(chunk) <= 2 for _, chunk in chunks)
+    assert all(
+        list(chunk) == ["bin_id", "coverage_fraction", "signed_boundary_distance"]
+        for _, chunk in chunks
+    )
+
+
+def test_rasterization_supports_exact_and_affine_rotated_bin_footprints():
+    angle = np.deg2rad(45)
+    cosine, sine = np.cos(angle), np.sin(angle)
+    affine = np.asarray(
+        [[cosine, -sine, 10.0], [sine, cosine, 20.0], [0.0, 0.0, 1.0]]
+    )
+    physical_corners = np.asarray(
+        [[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]], dtype=float
+    )
+    image_corners = physical_corners @ affine[:2, :2].T + affine[:2, 2]
+    annotation = validate_qupath_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                _feature(
+                    {"type": "Polygon", "coordinates": [image_corners.tolist()]},
+                    "rotated",
+                )
+            ],
+        }
+    )[0]
+
+    _, rotated = next(
+        iter_rasterized_qupath_chunks(
+            annotation,
+            np.asarray([[0.0, 0.0]]),
+            bin_size=2,
+            bin_to_image_affine=affine,
+            include_metadata=False,
+        )
+    )
+    assert rotated.loc[0, "coverage_fraction"] == pytest.approx(1.0)
+
+    triangle = Polygon([(0, 0), (2, 0), (0, 2)])
+    triangle_annotation = validate_qupath_geojson(
+        {
+            "type": "FeatureCollection",
+            "features": [
+                _feature(
+                    {
+                        "type": "Polygon",
+                        "coordinates": [[list(point) for point in triangle.exterior.coords]],
+                    },
+                    "triangle",
+                )
+            ],
+        }
+    )[0]
+    exact = rasterize_qupath_annotation(
+        triangle_annotation,
+        bin_polygons=[triangle],
+        include_metadata=False,
+    )
+    assert exact.loc[0, "coverage_fraction"] == pytest.approx(1.0)
 
 
 def test_qupath_validation_rejects_invalid_polygon_and_missing_contract_metadata():

@@ -11,7 +11,7 @@ authors = [
     {name = "Wouter Saelens", email = "wouter.saelens@gmail.com"},
 ]
 description = "Modelling (super)(sub)cellular states in spatial transcriptomics"
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 keywords = ["visualization"]
 classifiers = [
     "Programming Language :: Python :: 3",

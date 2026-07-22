@@ -17,6 +17,68 @@ class HNEVeinRegions:
     components: pd.DataFrame
     analysis_microns_per_pixel: float
     parameters: dict[str, float | int]
+    analysis_lumen_mask: np.ndarray
+    analysis_downsample: float
+
+
+def segment_hne_lumen_pixels(
+    image: str | Path | np.ndarray,
+    *,
+    microns_per_pixel: float,
+    analysis_microns_per_pixel: float = 4.0,
+    white_brightness_min: float = 0.68,
+    white_saturation_max: float = 0.22,
+    red_intensity_min: float = 0.42,
+    red_over_blue_min: float = 0.035,
+    red_over_green_min: float = 0.12,
+) -> tuple[np.ndarray, float]:
+    """Segment lumen-like H&E pixels at a bounded analysis resolution."""
+    white_pixels, red_pixels, downsample = _segment_hne_pixels(
+        image,
+        microns_per_pixel=microns_per_pixel,
+        analysis_microns_per_pixel=analysis_microns_per_pixel,
+        white_brightness_min=white_brightness_min,
+        white_saturation_max=white_saturation_max,
+        red_intensity_min=red_intensity_min,
+        red_over_blue_min=red_over_blue_min,
+        red_over_green_min=red_over_green_min,
+    )
+    return white_pixels | red_pixels, downsample
+
+
+def _segment_hne_pixels(
+    image: str | Path | np.ndarray,
+    *,
+    microns_per_pixel: float,
+    analysis_microns_per_pixel: float,
+    white_brightness_min: float,
+    white_saturation_max: float,
+    red_intensity_min: float,
+    red_over_blue_min: float,
+    red_over_green_min: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    if microns_per_pixel <= 0 or analysis_microns_per_pixel <= 0:
+        raise ValueError("microns-per-pixel values must be positive")
+    rgb, downsample = _read_analysis_image(
+        image,
+        microns_per_pixel=microns_per_pixel,
+        target_microns_per_pixel=analysis_microns_per_pixel,
+    )
+    actual_mpp = microns_per_pixel * downsample
+    sigma = max(0.5, 2.0 / actual_mpp)
+    smooth = np.stack(
+        [ndimage.gaussian_filter(rgb[..., channel], sigma=sigma) for channel in range(3)],
+        axis=-1,
+    )
+    brightness = smooth.mean(axis=2)
+    saturation = smooth.max(axis=2) - smooth.min(axis=2)
+    white_pixels = (brightness >= white_brightness_min) & (saturation <= white_saturation_max)
+    red_pixels = (
+        (smooth[..., 0] >= red_intensity_min)
+        & (smooth[..., 0] - smooth[..., 2] >= red_over_blue_min)
+        & (smooth[..., 0] - smooth[..., 1] >= red_over_green_min)
+    )
+    return white_pixels, red_pixels, float(downsample)
 
 
 def detect_hne_vein_regions(
@@ -81,28 +143,24 @@ def detect_hne_vein_regions(
     if eligible.dtype.kind != "b" or eligible.shape != (len(grid),):
         raise ValueError("eligible_mask must be Boolean with one value per coordinate")
 
-    rgb, downsample = _read_analysis_image(
+    white_pixels, red_pixels, downsample = _segment_hne_pixels(
         image,
         microns_per_pixel=microns_per_pixel,
-        target_microns_per_pixel=analysis_microns_per_pixel,
+        analysis_microns_per_pixel=analysis_microns_per_pixel,
+        white_brightness_min=white_brightness_min,
+        white_saturation_max=white_saturation_max,
+        red_intensity_min=red_intensity_min,
+        red_over_blue_min=red_over_blue_min,
+        red_over_green_min=red_over_green_min,
     )
+    lumen_pixels = white_pixels | red_pixels
     analysis_mpp = microns_per_pixel * downsample
     sampled_coordinates = np.rint(pixel_coordinates / downsample).astype(np.int64)
-    sampled_coordinates[:, 0] = np.clip(sampled_coordinates[:, 0], 0, rgb.shape[1] - 1)
-    sampled_coordinates[:, 1] = np.clip(sampled_coordinates[:, 1], 0, rgb.shape[0] - 1)
-
-    sigma = max(0.5, 2.0 / analysis_mpp)
-    smooth = np.stack(
-        [ndimage.gaussian_filter(rgb[..., channel], sigma=sigma) for channel in range(3)],
-        axis=-1,
+    sampled_coordinates[:, 0] = np.clip(
+        sampled_coordinates[:, 0], 0, lumen_pixels.shape[1] - 1
     )
-    brightness = smooth.mean(axis=2)
-    saturation = smooth.max(axis=2) - smooth.min(axis=2)
-    white_pixels = (brightness >= white_brightness_min) & (saturation <= white_saturation_max)
-    red_pixels = (
-        (smooth[..., 0] >= red_intensity_min)
-        & (smooth[..., 0] - smooth[..., 2] >= red_over_blue_min)
-        & (smooth[..., 0] - smooth[..., 1] >= red_over_green_min)
+    sampled_coordinates[:, 1] = np.clip(
+        sampled_coordinates[:, 1], 0, lumen_pixels.shape[0] - 1
     )
     patch_size = max(1, int(round(bin_size_um / analysis_mpp)))
     if patch_size % 2 == 0:
@@ -211,7 +269,14 @@ def detect_hne_vein_regions(
         "zonation_inner_radius_um": zonation_inner_radius_um,
         "zonation_outer_radius_um": zonation_outer_radius_um,
     }
-    return HNEVeinRegions(observations, components, analysis_mpp, parameters)
+    return HNEVeinRegions(
+        observations,
+        components,
+        analysis_mpp,
+        parameters,
+        lumen_pixels,
+        downsample,
+    )
 
 
 def _read_analysis_image(image, *, microns_per_pixel, target_microns_per_pixel):
@@ -258,4 +323,4 @@ def _values(values, size, name):
     return result
 
 
-__all__ = ["HNEVeinRegions", "detect_hne_vein_regions"]
+__all__ = ["HNEVeinRegions", "detect_hne_vein_regions", "segment_hne_lumen_pixels"]

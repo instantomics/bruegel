@@ -25,7 +25,11 @@ from .qupath import (
     read_qupath_geojson,
     validate_qupath_geojson,
 )
-from .spatial_histology import HNEVeinRegions, detect_hne_vein_regions
+from .spatial_histology import (
+    HNEVeinRegions,
+    detect_hne_vein_regions,
+    segment_hne_lumen_pixels,
+)
 from .spatial_report import (
     compute_gene_module_scores,
     plot_exclusion_support,
@@ -62,6 +66,7 @@ __all__ = [
     "compute_gene_module_scores",
     "convert_tiff_to_ome_ngff",
     "detect_hne_vein_regions",
+    "segment_hne_lumen_pixels",
     "extract_tar_gz",
     "file_md5",
     "load_visium_hd",

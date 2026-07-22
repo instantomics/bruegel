@@ -460,11 +460,11 @@ function Workbench({ projectId }: { projectId: string }) {
     const draftExists = document.payload.draft_exists ?? document.spec.draft_exists;
     const initialRevision = document.payload.initial_revision ?? document.spec.initial_revision;
     const importUrl = document.payload.import_initial_url ?? document.spec.import_initial_url;
-    if (!initialAvailable || draftExists || !initialRevision || !importUrl) return;
+    if (!initialAvailable || !initialRevision || !importUrl) return;
     if (
-      document.payload.origin === "reviewed" &&
+      (document.payload.origin === "reviewed" || draftExists) &&
       !window.confirm(
-        "This group currently shows reviewed annotations. Importing the generated initial draft will replace the working copy with generated annotations. Continue?"
+        "Replace the current working geometry with the latest generated H&E proposals? The current draft is archived and reviewed output is unchanged."
       )
     ) {
       return;
@@ -477,7 +477,11 @@ function Workbench({ projectId }: { projectId: string }) {
       pending: true
     });
     try {
-      await importGeneratedInitial(importUrl, initialRevision, project.csrf_token);
+      await importGeneratedInitial(
+        importUrl,
+        draftExists ? document.payload.revision : initialRevision,
+        project.csrf_token
+      );
       const reloaded = await getGroup(document.spec.url);
       mapEditorRef.current?.replaceGroup(document.spec.group_id, reloaded.geojson);
       setDocuments((existing) =>
@@ -527,7 +531,6 @@ function Workbench({ projectId }: { projectId: string }) {
   const canImportInitial = Boolean(
     activeDocument?.spec.editable &&
     (activeDocument.payload.initial_available ?? activeDocument.spec.initial_available) &&
-    !(activeDocument.payload.draft_exists ?? activeDocument.spec.draft_exists) &&
     activeDocument.payload.origin !== "generated_initial"
   );
   const showingGeneratedInitial = activeDocument?.payload.origin === "generated_initial";
@@ -784,14 +787,14 @@ function Workbench({ projectId }: { projectId: string }) {
                 <div className="import-block">
                   <div>
                     <span>Generated evidence</span>
-                    <p>Create an explicit working draft from the generated initial annotations.</p>
+                    <p>Replace the working geometry with the latest full-resolution H&E proposals.</p>
                   </div>
                   <Button
                     className="import-button"
                     disabled={activeDocument.status !== "clean" || importState?.pending === true}
                     onClick={() => void runInitialImport(activeDocument)}
                   >
-                    Import generated initial draft
+                    {activeDocument.payload.draft_exists ? "Reset to latest H&E proposals" : "Import H&E proposals"}
                   </Button>
                   {activeDocument.status !== "clean" && (
                     <small>Import is available after current changes are resolved.</small>

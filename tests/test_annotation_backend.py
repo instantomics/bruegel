@@ -482,8 +482,20 @@ def test_initial_draft_import_is_explicit_validated_and_create_only(
         import_url,
         headers={"If-Match": f'"{before["initial_revision"]}"', "X-Bruegel-CSRF": csrf},
     )
-    assert repeated.status_code == 409
-    assert repeated.json()["error"]["code"] == "annotation_draft_exists"
+    assert repeated.status_code == 412
+
+    feature["features"][0]["properties"]["confidence"] = 0.9
+    initial.write_text(json.dumps(feature))
+    reset = client.post(
+        import_url,
+        headers={"If-Match": f'"{current["revision"]}"', "X-Bruegel-CSRF": csrf},
+    )
+    assert reset.status_code == 200
+    assert reset.json()["geojson"]["features"][0]["properties"]["confidence"] == 0.9
+    archive = root / "output/annotation_projects/sample/drafts/archive"
+    assert [path.name for path in archive.iterdir()] == [
+        f'regions.{current["revision"]}.geojson'
+    ]
 
 
 def test_generated_initial_is_directly_editable_when_no_reviewed_copy_exists(

@@ -322,12 +322,6 @@ class FilesystemGroupStore:
         with self._project_lock(project):
             _assert_runtime_path(project, initial)
             _assert_runtime_path(project, destination)
-            if destination.exists():
-                raise BackendError(
-                    "annotation_draft_exists",
-                    f"Annotation group {group.config.group_id!r} already has a draft.",
-                    status_code=409,
-                )
             if not initial.is_file():
                 raise BackendError(
                     "annotation_initial_unavailable",
@@ -335,7 +329,11 @@ class FilesystemGroupStore:
                     status_code=409,
                 )
             current_revision = _sha256_file(initial)
-            if current_revision != expected_revision:
+            replacing_draft = destination.exists()
+            if replacing_draft:
+                current = self.current(project, group)
+                self._check_revision(group, expected_revision, current.revision)
+            elif current_revision != expected_revision:
                 raise BackendError(
                     "annotation_initial_revision_conflict",
                     f"Generated initial draft for {group.config.group_id!r} changed.",
@@ -368,14 +366,26 @@ class FilesystemGroupStore:
                         require_complete=True,
                         geometry_types=group.config.geometry_types,
                     )
-                    try:
-                        os.link(staging, destination)
-                    except FileExistsError as error:
-                        raise BackendError(
-                            "annotation_draft_exists",
-                            f"Annotation group {group.config.group_id!r} already has a draft.",
-                            status_code=409,
-                        ) from error
+                    if replacing_draft:
+                        archive = destination.parent / "archive" / (
+                            f"{destination.stem}.{expected_revision}{destination.suffix}"
+                        )
+                        _assert_runtime_path(project, archive)
+                        archive.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.link(destination, archive)
+                        except FileExistsError:
+                            pass
+                        os.replace(staging, destination)
+                    else:
+                        try:
+                            os.link(staging, destination)
+                        except FileExistsError as error:
+                            raise BackendError(
+                                "annotation_draft_exists",
+                                f"Annotation group {group.config.group_id!r} already has a draft.",
+                                status_code=409,
+                            ) from error
                 finally:
                     if staging.exists():
                         staging.unlink()

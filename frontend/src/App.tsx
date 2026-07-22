@@ -1,0 +1,1183 @@
+import { useEffect, useRef, useState } from "react";
+import type { FeatureCollection } from "geojson";
+import {
+  ApiError,
+  basePath,
+  exportReviewed,
+  getGroup,
+  getProject,
+  getProjects,
+  importGeneratedInitial,
+  putGroup,
+  restartServer,
+  searchExpressionFeatures,
+  waitForRestart
+} from "./api";
+import { MapEditor, type MapEditorHandle } from "./MapEditor";
+import { Badge, Button, Notice, PanelHeader } from "./ui";
+import type {
+  AnnotationField,
+  ExpressionFeature,
+  ExpressionLayerSpec,
+  ExpressionViewState,
+  ExpressionViewStates,
+  GeometryKind,
+  GroupPayload,
+  JsonPrimitive,
+  LayerSettings,
+  PolygonOperation,
+  ProjectDetail,
+  ProjectIndex,
+  SelectedAnnotation,
+  VectorGroupSpec
+} from "./types";
+
+type SaveStatus = "clean" | "dirty" | "saving" | "error" | "conflict";
+
+interface GroupDocument {
+  spec: VectorGroupSpec;
+  payload: GroupPayload;
+  status: SaveStatus;
+  version: number;
+  error?: string;
+  conflict?: GroupPayload;
+}
+
+function routeProjectId(): string | null {
+  const route = window.location.pathname.slice(basePath.length);
+  const match = route.match(/^\/annotations\/([^/]+)\/?$/);
+  return match ? decodeURIComponent(match[1]) : null;
+}
+
+function messageFrom(error: unknown): string {
+  return error instanceof Error ? error.message : "An unexpected request error occurred";
+}
+
+function RestartButton({ csrfToken, available }: { csrfToken: string; available: boolean }) {
+  const [restarting, setRestarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!available) return null;
+
+  async function restart(): Promise<void> {
+    setRestarting(true);
+    setError(null);
+    try {
+      await restartServer(csrfToken);
+      await waitForRestart();
+      window.location.reload();
+    } catch (restartError) {
+      setError(messageFrom(restartError));
+      setRestarting(false);
+    }
+  }
+
+  return (
+    <div className="restart-control">
+      <Button disabled={restarting} onClick={() => void restart()}>
+        {restarting ? "Restarting..." : "Restart server"}
+      </Button>
+      {error && <span>{error}</span>}
+    </div>
+  );
+}
+
+function initialLayerSettings(project: ProjectDetail): LayerSettings {
+  return Object.fromEntries([
+    ...project.rasters.map((layer) => [
+      `raster:${layer.raster_id}`,
+      { visible: layer.available && layer.visible, opacity: layer.opacity }
+    ]),
+    ...project.overlays.map((layer) => [
+      `overlay:${layer.overlay_id}`,
+      { visible: layer.available && layer.visible, opacity: layer.opacity }
+    ]),
+    ...project.expressions.map((layer) => [
+      `expression:${layer.expression_id}`,
+      { visible: layer.available && layer.visible, opacity: layer.opacity }
+    ]),
+    ...project.groups.map((layer) => [
+      `group:${layer.group_id}`,
+      { visible: layer.visible, opacity: layer.opacity }
+    ])
+  ]);
+}
+
+function initialExpressionViewStates(project: ProjectDetail): ExpressionViewStates {
+  return Object.fromEntries(
+    project.expressions.map((expression) => [
+      expression.expression_id,
+      { feature: null, vmin: "", vmax: "" }
+    ])
+  );
+}
+
+export function App() {
+  const projectId = routeProjectId();
+  return projectId ? <Workbench projectId={projectId} /> : <Dashboard />;
+}
+
+function Dashboard() {
+  const [index, setIndex] = useState<ProjectIndex | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    getProjects()
+      .then((result) => {
+        if (active) setIndex(result);
+      })
+      .catch((requestError) => {
+        if (active) setError(messageFrom(requestError));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  return (
+    <main className="dashboard">
+      <header className="dashboard-header">
+        <strong>Bruegel</strong>
+        <span>Image annotation</span>
+        {index && (
+          <RestartButton csrfToken={index.csrf_token} available={index.restart_available} />
+        )}
+      </header>
+
+      <section className="project-section" aria-labelledby="projects-heading">
+        <header className="project-list-header">
+          <h1 id="projects-heading">Projects</h1>
+          {index && <Badge>{index.projects.length}</Badge>}
+        </header>
+        {error && <ErrorNotice message={error} />}
+        {!index && !error && <Loading label="Reading project manifests" />}
+        {index?.projects.length === 0 && (
+          <div className="empty-state">
+            <strong>No projects discovered</strong>
+            <span>Start the server with one or more roots containing a bruegel.toml manifest.</span>
+          </div>
+        )}
+        <div className="project-list">
+          {index?.projects.map((project) => (
+            <a className="project-row" href={project.href} key={project.project_id}>
+              <div className="project-row-main">
+                <strong>{project.title}</strong>
+                <span>{project.description || "No description"}</span>
+              </div>
+              <div className="project-row-meta">
+                <code>{project.project_id}</code>
+                <Badge tone={project.raster_available ? "success" : "warning"}>
+                  {project.raster_available ? "Raster ready" : "Raster unavailable"}
+                </Badge>
+                <span>{project.group_count} {project.group_count === 1 ? "group" : "groups"}</span>
+              </div>
+              <span className="project-open">Open</span>
+            </a>
+          ))}
+        </div>
+      </section>
+    </main>
+  );
+}
+
+function Workbench({ projectId }: { projectId: string }) {
+  const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [documents, setDocuments] = useState<GroupDocument[] | null>(null);
+  const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
+  const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [drawMode, setDrawMode] = useState<GeometryKind | null>(null);
+  const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
+  const [operationError, setOperationError] = useState<string | null>(null);
+  const [selection, setSelection] = useState<SelectedAnnotation | null>(null);
+  const [coordinate, setCoordinate] = useState("x --  y --");
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
+  const [importState, setImportState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
+  const documentsRef = useRef<GroupDocument[] | null>(null);
+  const mapEditorRef = useRef<MapEditorHandle>(null);
+  documentsRef.current = documents;
+
+  useEffect(() => {
+    let active = true;
+    getProject(projectId)
+      .then(async (detail) => {
+        const groups = await Promise.all(
+          detail.groups.map(async (spec): Promise<GroupDocument> => ({
+            spec,
+            payload: await getGroup(spec.url),
+            status: "clean",
+            version: 0
+          }))
+        );
+        if (!active) return;
+        setProject(detail);
+        setDocuments(groups);
+        setLayerSettings(initialLayerSettings(detail));
+        setExpressionViewStates(initialExpressionViewStates(detail));
+        setActiveGroupId(detail.groups.find((group) => group.editable)?.group_id ?? detail.groups[0]?.group_id ?? null);
+      })
+      .catch((error) => {
+        if (active) setLoadError(messageFrom(error));
+      });
+    return () => {
+      active = false;
+    };
+  }, [projectId]);
+
+  async function loadConflict(groupId: string, reason: string): Promise<void> {
+    const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
+    if (!current) return;
+    try {
+      const remote = await getGroup(current.spec.url);
+      setDocuments((existing) =>
+        existing?.map((document) =>
+          document.spec.group_id === groupId
+            ? { ...document, status: "conflict", conflict: remote, error: reason }
+            : document
+        ) ?? null
+      );
+    } catch (error) {
+      setDocuments((existing) =>
+        existing?.map((document) =>
+          document.spec.group_id === groupId
+            ? { ...document, status: "error", error: `${reason}. Could not read server state: ${messageFrom(error)}` }
+            : document
+        ) ?? null
+      );
+    }
+  }
+
+  async function saveGroup(groupId: string): Promise<void> {
+    const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
+    if (!current || !project || current.status !== "dirty") return;
+    const savedVersion = current.version;
+    setDocuments((existing) =>
+      existing?.map((document) =>
+        document.spec.group_id === groupId && document.version === savedVersion
+          ? { ...document, status: "saving", error: undefined }
+          : document
+      ) ?? null
+    );
+    try {
+      const result = await putGroup(
+        current.spec.url,
+        current.payload.revision,
+        project.csrf_token,
+        current.payload.geojson
+      );
+      let revision = result.revision;
+      if (!revision) revision = (await getGroup(current.spec.url)).revision;
+      setDocuments((existing) =>
+        existing?.map((document) => {
+          if (document.spec.group_id !== groupId) return document;
+          const unchanged = document.version === savedVersion;
+          return {
+            ...document,
+            payload: { ...document.payload, revision: revision! },
+            status: unchanged ? "clean" : "dirty",
+            error: undefined
+          };
+        }) ?? null
+      );
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 409 || error.status === 412)) {
+        await loadConflict(groupId, error.message || "The server copy changed while this group was being edited");
+      } else {
+        setDocuments((existing) =>
+          existing?.map((document) =>
+            document.spec.group_id === groupId
+              ? { ...document, status: "error", error: messageFrom(error) }
+              : document
+          ) ?? null
+        );
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!documents) return;
+    const timers = documents
+      .filter((document) => document.status === "dirty")
+      .map((document) => window.setTimeout(() => void saveGroup(document.spec.group_id), 700));
+    return () => timers.forEach(window.clearTimeout);
+  }, [documents]);
+
+  const hasPendingChanges = Boolean(
+    documents?.some((document) => ["dirty", "saving", "error", "conflict"].includes(document.status))
+  );
+  useEffect(() => {
+    function warnBeforeUnload(event: BeforeUnloadEvent): void {
+      if (!hasPendingChanges) return;
+      event.preventDefault();
+      event.returnValue = "";
+    }
+    window.addEventListener("beforeunload", warnBeforeUnload);
+    return () => window.removeEventListener("beforeunload", warnBeforeUnload);
+  }, [hasPendingChanges]);
+
+  useEffect(() => {
+    function handleShortcut(event: KeyboardEvent): void {
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
+      const key = event.key.toLowerCase();
+      if (key === "escape") {
+        setDrawMode(null);
+        setPolygonOperation(null);
+        setOperationError(null);
+        return;
+      }
+      if (key === "v") {
+        event.preventDefault();
+        setDrawMode(null);
+        setPolygonOperation(null);
+        setOperationError(null);
+        return;
+      }
+      if (key === "l" && selection) {
+        event.preventDefault();
+        mapEditorRef.current?.zoomToSelected();
+        return;
+      }
+      if (key !== "p") return;
+      const active = documents?.find((document) => document.spec.group_id === activeGroupId);
+      if (!active?.spec.editable || active.status === "conflict") return;
+      if (!active.spec.geometry_types.includes("polygon")) return;
+      event.preventDefault();
+      setDrawMode("polygon");
+      setPolygonOperation(null);
+      setOperationError(null);
+      updateLayer(`group:${active.spec.group_id}`, { visible: true });
+    }
+    window.addEventListener("keydown", handleShortcut);
+    return () => window.removeEventListener("keydown", handleShortcut);
+  }, [activeGroupId, documents, selection]);
+
+  function updateGeojson(groupId: string, geojson: FeatureCollection): void {
+    setDocuments((existing) =>
+      existing?.map((document) =>
+        document.spec.group_id === groupId
+          ? {
+              ...document,
+              payload: {
+                ...document.payload,
+                geojson: { ...document.payload.geojson, ...geojson }
+              },
+              status: document.conflict ? "conflict" : "dirty",
+              version: document.version + 1,
+              error: document.conflict ? document.error : undefined
+            }
+          : document
+      ) ?? null
+    );
+  }
+
+  function updateLayer(key: string, change: Partial<{ visible: boolean; opacity: number }>): void {
+    setLayerSettings((existing) => ({
+      ...existing,
+      [key]: { ...existing[key], ...change }
+    }));
+  }
+
+  function updateExpression(expressionId: string, change: Partial<ExpressionViewState>): void {
+    setExpressionViewStates((existing) => ({
+      ...existing,
+      [expressionId]: { ...existing[expressionId], ...change }
+    }));
+  }
+
+  function chooseSelection(next: SelectedAnnotation | null): void {
+    setSelection(next);
+    setOperationError(null);
+    if (!next || !["Polygon", "MultiPolygon"].includes(next.geometryType)) {
+      setPolygonOperation(null);
+    }
+    if (next) {
+      setActiveGroupId(next.groupId);
+      setDrawMode(null);
+    }
+  }
+
+  function useServerVersion(document: GroupDocument): void {
+    if (!document.conflict) return;
+    mapEditorRef.current?.replaceGroup(document.spec.group_id, document.conflict.geojson);
+    setSelection(null);
+    setDocuments((existing) =>
+      existing?.map((item) =>
+        item.spec.group_id === document.spec.group_id
+          ? {
+              ...item,
+              payload: document.conflict!,
+              status: "clean",
+              conflict: undefined,
+              error: undefined,
+              version: item.version + 1
+            }
+          : item
+      ) ?? null
+    );
+  }
+
+  function keepLocalVersion(document: GroupDocument): void {
+    if (!document.conflict) return;
+    setDocuments((existing) =>
+      existing?.map((item) =>
+        item.spec.group_id === document.spec.group_id
+          ? {
+              ...item,
+              payload: { ...item.payload, revision: document.conflict!.revision },
+              status: "dirty",
+              conflict: undefined,
+              error: undefined,
+              version: item.version + 1
+            }
+          : item
+      ) ?? null
+    );
+  }
+
+  async function runExport(document: GroupDocument): Promise<void> {
+    if (!project || !document.spec.export_url || document.status !== "clean") return;
+    setExportState({ groupId: document.spec.group_id, message: "Validating reviewed annotations...", error: false });
+    try {
+      await exportReviewed(document.spec.export_url, document.payload.revision, project.csrf_token);
+      setExportState({
+        groupId: document.spec.group_id,
+        message: `Reviewed ${document.spec.label} export completed`,
+        error: false
+      });
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 409 || error.status === 412)) {
+        await loadConflict(document.spec.group_id, error.message || "The group changed before export");
+      }
+      setExportState({ groupId: document.spec.group_id, message: messageFrom(error), error: true });
+    }
+  }
+
+  async function runInitialImport(document: GroupDocument): Promise<void> {
+    if (!project || !document.spec.editable || document.status !== "clean") return;
+    const initialAvailable = document.payload.initial_available ?? document.spec.initial_available;
+    const draftExists = document.payload.draft_exists ?? document.spec.draft_exists;
+    const initialRevision = document.payload.initial_revision ?? document.spec.initial_revision;
+    const importUrl = document.payload.import_initial_url ?? document.spec.import_initial_url;
+    if (!initialAvailable || draftExists || !initialRevision || !importUrl) return;
+    if (
+      document.payload.origin === "reviewed" &&
+      !window.confirm(
+        "This group currently shows reviewed annotations. Importing the generated initial draft will replace the working copy with generated annotations. Continue?"
+      )
+    ) {
+      return;
+    }
+
+    setImportState({
+      groupId: document.spec.group_id,
+      message: "Importing generated initial draft...",
+      error: false,
+      pending: true
+    });
+    try {
+      await importGeneratedInitial(importUrl, initialRevision, project.csrf_token);
+      const reloaded = await getGroup(document.spec.url);
+      mapEditorRef.current?.replaceGroup(document.spec.group_id, reloaded.geojson);
+      setDocuments((existing) =>
+        existing?.map((item) =>
+          item.spec.group_id === document.spec.group_id
+            ? {
+                ...item,
+                payload: reloaded,
+                status: "clean",
+                conflict: undefined,
+                error: undefined,
+                version: item.version + 1
+              }
+            : item
+        ) ?? null
+      );
+      setImportState({
+        groupId: document.spec.group_id,
+        message: "Generated initial draft imported",
+        error: false,
+        pending: false
+      });
+    } catch (error) {
+      setImportState({
+        groupId: document.spec.group_id,
+        message: messageFrom(error),
+        error: true,
+        pending: false
+      });
+    }
+  }
+
+  if (loadError) {
+    return (
+      <main className="fatal-page">
+        <a href={`${basePath}/annotations/`} className="back-link">Projects</a>
+        <ErrorNotice message={loadError} />
+      </main>
+    );
+  }
+  if (!project || !documents) return <Loading label={`Opening ${projectId}`} fullPage />;
+
+  const activeDocument = documents.find((document) => document.spec.group_id === activeGroupId) ?? null;
+  const selectedDocument = documents.find((document) => document.spec.group_id === selection?.groupId) ?? null;
+  const conflicts = documents.filter((document) => document.status === "conflict");
+  const errors = documents.filter((document) => document.status === "error");
+  const canImportInitial = Boolean(
+    activeDocument?.spec.editable &&
+    (activeDocument.payload.initial_available ?? activeDocument.spec.initial_available) &&
+    !(activeDocument.payload.draft_exists ?? activeDocument.spec.draft_exists) &&
+    activeDocument.payload.origin !== "generated_initial"
+  );
+  const showingGeneratedInitial = activeDocument?.payload.origin === "generated_initial";
+  const selectedEditablePolygon = Boolean(
+    selection &&
+    selectedDocument?.spec.editable &&
+    ["Polygon", "MultiPolygon"].includes(selection.geometryType)
+  );
+
+  return (
+    <main className="workbench">
+      <header className="workbench-header">
+        <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
+          <span>Bruegel</span>
+        </a>
+        <div className="project-title">
+          <h1>{project.title}</h1>
+          <code>{project.project_id}</code>
+        </div>
+        <div className="header-actions">
+          <SaveIndicator documents={documents} />
+          <RestartButton csrfToken={project.csrf_token} available={project.restart_available} />
+        </div>
+      </header>
+
+      {(conflicts.length > 0 || errors.length > 0) && (
+        <section className="issue-strip" aria-live="assertive">
+          {conflicts.map((document) => (
+            <div className="issue conflict" key={document.spec.group_id}>
+              <div>
+                <strong>Revision conflict in {document.spec.label}</strong>
+                <span>{document.error}</span>
+              </div>
+              <div className="issue-actions">
+                <Button onClick={() => useServerVersion(document)}>Use server copy</Button>
+                <Button tone="primary" onClick={() => keepLocalVersion(document)}>Keep my edits</Button>
+              </div>
+            </div>
+          ))}
+          {errors.map((document) => (
+            <div className="issue error" key={document.spec.group_id}>
+              <div>
+                <strong>Could not save {document.spec.label}</strong>
+                <span>{document.error}</span>
+              </div>
+              <Button onClick={() => setDocuments((items) => items?.map((item) => item.spec.group_id === document.spec.group_id ? { ...item, status: "dirty" } : item) ?? null)}>
+                Retry save
+              </Button>
+            </div>
+          ))}
+        </section>
+      )}
+
+      <div className="workbench-grid">
+        <aside className="layers-panel panel">
+          <PanelHeader
+            title="Layers"
+            meta={<Badge>{project.rasters.length + project.overlays.length + project.expressions.length + project.groups.length}</Badge>}
+          />
+          <LayerSection title="Raster evidence">
+            {project.rasters.map((layer) => (
+              <LayerControl
+                key={layer.raster_id}
+                label={layer.label}
+                detail={layer.available ? `${layer.level_count} pyramid levels` : "Unavailable"}
+                color="#d49145"
+                disabled={!layer.available}
+                setting={layerSettings[`raster:${layer.raster_id}`]}
+                onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
+              />
+            ))}
+          </LayerSection>
+          <LayerSection title="Point overlays">
+            {project.overlays.map((layer) => (
+              <LayerControl
+                key={layer.overlay_id}
+                label={layer.label}
+                detail={layer.available ? (layer.n_points === undefined ? "Point tile overlay" : `${layer.n_points.toLocaleString()} points`) : "Unavailable"}
+                color="#e7c66b"
+                disabled={!layer.available}
+                setting={layerSettings[`overlay:${layer.overlay_id}`]}
+                onChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+              />
+            ))}
+          </LayerSection>
+          <LayerSection title="Gene expression">
+            {project.expressions.length === 0 && (
+              <p className="layer-empty">No expression layers configured</p>
+            )}
+            {project.expressions.map((expression) => (
+              <ExpressionControl
+                key={expression.expression_id}
+                expression={expression}
+                setting={layerSettings[`expression:${expression.expression_id}`]}
+                viewState={expressionViewStates[expression.expression_id]}
+                onLayerChange={(change) => updateLayer(`expression:${expression.expression_id}`, change)}
+                onViewStateChange={(change) => updateExpression(expression.expression_id, change)}
+              />
+            ))}
+          </LayerSection>
+          <LayerSection title="Vector groups">
+            {documents.map((document) => (
+              <LayerControl
+                key={document.spec.group_id}
+                label={document.spec.label}
+                detail={`${document.payload.geojson.features.length} features · ${document.spec.editable ? "editable" : "reference"}`}
+                color={document.spec.color}
+                active={document.spec.group_id === activeGroupId}
+                setting={layerSettings[`group:${document.spec.group_id}`]}
+                onActivate={() => {
+                  setActiveGroupId(document.spec.group_id);
+                  setDrawMode(null);
+                  setPolygonOperation(null);
+                  setOperationError(null);
+                }}
+                onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
+              />
+            ))}
+          </LayerSection>
+          <div className="project-note">
+            <span>Coordinate contract</span>
+            <p>{project.coordinate_system}</p>
+            <code>{project.width.toLocaleString()} × {project.height.toLocaleString()} px</code>
+          </div>
+        </aside>
+
+        <section className="map-column">
+          <div className="map-toolbar" aria-label="Drawing tools">
+            <div className="tool-group">
+              <Button
+                active={!drawMode && !polygonOperation}
+                aria-keyshortcuts="V"
+                title="Select and edit features (V)"
+                onClick={() => {
+                  setDrawMode(null);
+                  setPolygonOperation(null);
+                  setOperationError(null);
+                }}
+              >
+                Select
+              </Button>
+              {activeDocument?.spec.geometry_types.map((kind) => (
+                <Button
+                  key={kind}
+                  disabled={!activeDocument.spec.editable || activeDocument.status === "conflict"}
+                  active={drawMode === kind}
+                  aria-keyshortcuts={kind === "polygon" ? "P" : undefined}
+                  title={kind === "polygon" ? "Draw polygon (P); Escape cancels" : `Draw ${kind}; Escape cancels`}
+                  onClick={() => {
+                    setDrawMode(drawMode === kind ? null : kind);
+                    setPolygonOperation(null);
+                    setOperationError(null);
+                    updateLayer(`group:${activeDocument.spec.group_id}`, { visible: true });
+                  }}
+                >
+                  {kind === "path" ? "Draw path" : `Draw ${kind}`}
+                </Button>
+              ))}
+              {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
+                <Button
+                  key={operation}
+                  disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
+                  active={polygonOperation === operation}
+                  title="Select a polygon, then draw the polygon operand"
+                  onClick={() => {
+                    setPolygonOperation(polygonOperation === operation ? null : operation);
+                    setDrawMode(null);
+                    setOperationError(null);
+                  }}
+                >
+                  {operation === "intersection"
+                    ? "Intersect"
+                    : operation === "difference"
+                      ? "Subtract"
+                      : "Union"}
+                </Button>
+              ))}
+            </div>
+            <div className="tool-group secondary-tools">
+              <span className="shortcut-hint"><kbd>V</kbd> select <kbd>P</kbd> polygon <kbd>Esc</kbd> cancel</span>
+              <Button
+                disabled={!selection}
+                aria-keyshortcuts="L"
+                title="Locate selected feature (L)"
+                onClick={() => mapEditorRef.current?.zoomToSelected()}
+              >
+                Locate
+              </Button>
+              <Button
+                tone="danger"
+                disabled={!selection || !selectedDocument?.spec.editable}
+                aria-keyshortcuts="Delete Backspace"
+                title="Delete selected feature (Delete or Backspace)"
+                onClick={() => mapEditorRef.current?.deleteSelected()}
+              >
+                Delete
+              </Button>
+            </div>
+          </div>
+          {operationError && <div className="operation-error" role="alert">{operationError}</div>}
+          <div className="map-frame">
+            <MapEditor
+              ref={mapEditorRef}
+              project={project}
+              groups={documents}
+              layerSettings={layerSettings}
+              expressionViewStates={expressionViewStates}
+              activeGroupId={activeGroupId}
+              drawMode={drawMode}
+              polygonOperation={polygonOperation}
+              onGroupChange={updateGeojson}
+              onSelectionChange={chooseSelection}
+              onCoordinateChange={setCoordinate}
+              onOperationError={setOperationError}
+            />
+            <div className="coordinate-readout">{coordinate}</div>
+            <div className="map-scale-label">full-resolution x/y</div>
+          </div>
+        </section>
+
+        <aside className="inspector-panel panel">
+          <PanelHeader
+            title="Inspector"
+            meta={selection ? <Badge>{selection.geometryType}</Badge> : undefined}
+          />
+          {selection && selectedDocument ? (
+            <FeatureInspector
+              selection={selection}
+              document={selectedDocument}
+              onChange={(name, value) => mapEditorRef.current?.updateSelectedProperty(name, value)}
+            />
+          ) : (
+            <div className="inspector-empty">
+              <div className="selection-glyph" aria-hidden="true" />
+              <strong>No feature selected</strong>
+              <p>Select a vector feature to review its fields, or choose a drawing tool to add evidence.</p>
+            </div>
+          )}
+
+          {activeDocument?.spec.editable && (
+            <div className="review-actions">
+              {showingGeneratedInitial && (
+                <Notice className="generated-active">
+                  <div>
+                    <span>Automated starting geometry</span>
+                    <p>
+                      These generated candidates are directly editable. The first change creates a
+                      separate working draft.
+                    </p>
+                  </div>
+                </Notice>
+              )}
+              {canImportInitial && (
+                <div className="import-block">
+                  <div>
+                    <span>Generated evidence</span>
+                    <p>Create an explicit working draft from the generated initial annotations.</p>
+                  </div>
+                  <Button
+                    className="import-button"
+                    disabled={activeDocument.status !== "clean" || importState?.pending === true}
+                    onClick={() => void runInitialImport(activeDocument)}
+                  >
+                    Import generated initial draft
+                  </Button>
+                  {activeDocument.status !== "clean" && (
+                    <small>Import is available after current changes are resolved.</small>
+                  )}
+                  {importState?.groupId === activeDocument.spec.group_id && (
+                    <div className={importState.error ? "import-message error-text" : "import-message"} role="status">
+                      {importState.message}
+                    </div>
+                  )}
+                </div>
+              )}
+              <div className="export-block">
+                <div>
+                  <span>Reviewed output</span>
+                  <p>Validate this group and atomically replace its reviewed export.</p>
+                </div>
+                <Button
+                  tone="primary"
+                  className="export-button"
+                  disabled={activeDocument.status !== "clean"}
+                  onClick={() => void runExport(activeDocument)}
+                >
+                  Export reviewed
+                </Button>
+                {activeDocument.status !== "clean" && (
+                  <small>Export is available after the current draft is saved.</small>
+                )}
+                {exportState?.groupId === activeDocument.spec.group_id && (
+                  <div className={exportState.error ? "export-message error-text" : "export-message"} role="status">
+                    {exportState.message}
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+        </aside>
+      </div>
+    </main>
+  );
+}
+
+function ExpressionControl({
+  expression,
+  setting,
+  viewState,
+  onLayerChange,
+  onViewStateChange
+}: {
+  expression: ExpressionLayerSpec;
+  setting?: { visible: boolean; opacity: number };
+  viewState?: ExpressionViewState;
+  onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+  onViewStateChange: (change: Partial<ExpressionViewState>) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<ExpressionFeature[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const selected = viewState?.feature ?? null;
+
+  useEffect(() => {
+    const normalizedQuery = query.trim();
+    if (!expression.available || normalizedQuery === "") {
+      setResults([]);
+      setSearching(false);
+      setSearchError(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      setSearchError(null);
+      searchExpressionFeatures(expression.search_url, normalizedQuery, controller.signal)
+        .then((response) => {
+          setResults(response.features);
+          setSearching(false);
+        })
+        .catch((error) => {
+          if (controller.signal.aborted) return;
+          setResults([]);
+          setSearching(false);
+          setSearchError(messageFrom(error));
+        });
+    }, 200);
+
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [expression.available, expression.search_url, query]);
+
+  function selectFeature(feature: ExpressionFeature): void {
+    onViewStateChange({
+      feature,
+      vmin: String(feature.default_vmin),
+      vmax: String(feature.default_vmax)
+    });
+    setResults([]);
+  }
+
+  function resetRange(): void {
+    if (!selected) return;
+    onViewStateChange({
+      vmin: String(selected.default_vmin),
+      vmax: String(selected.default_vmax)
+    });
+  }
+
+  return (
+    <div className="expression-control">
+      <LayerControl
+        label={expression.label}
+        detail={
+          expression.available && expression.normalization
+            ? `log1p ${expression.normalization.layer}, target ${expression.normalization.target_sum.toLocaleString()}`
+            : "Unavailable"
+        }
+        color="#ad5f74"
+        disabled={!expression.available}
+        setting={setting}
+        onChange={onLayerChange}
+      />
+      {expression.available && (
+        <div className="expression-body">
+          {expression.diagnostics.map((diagnostic) => (
+            <p className="expression-diagnostic" key={diagnostic}>{diagnostic}</p>
+          ))}
+          <label className="expression-search">
+            <span>Find gene by stable ID or symbol</span>
+            <input
+              className="pt-input"
+              type="search"
+              value={query}
+              autoComplete="off"
+              placeholder="Search genes"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <div className="expression-search-status" role="status">
+            {searching ? "Searching..." : searchError}
+          </div>
+          {results.length > 0 && (
+            <div className="expression-results" aria-label={`${expression.label} gene search results`}>
+              {results.map((feature) => (
+                <button
+                  type="button"
+                  key={feature.feature_index}
+                  onClick={() => selectFeature(feature)}
+                >
+                  <span>{feature.feature_symbol ?? feature.feature_id}</span>
+                  <code>{feature.feature_id}</code>
+                  <small>{feature.nonzero_count.toLocaleString()} nonzero</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {selected ? (
+            <div className="selected-expression">
+              <div className="selected-expression-id">
+                <span>Selected gene</span>
+                <strong>{selected.feature_symbol ?? selected.feature_id}</strong>
+                <code>{selected.feature_id}</code>
+              </div>
+              <div className="expression-range">
+                <label>
+                  <span>vmin</span>
+                  <input
+                    className="pt-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={viewState?.vmin ?? ""}
+                    onChange={(event) => onViewStateChange({ vmin: event.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>vmax</span>
+                  <input
+                    className="pt-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={viewState?.vmax ?? ""}
+                    onChange={(event) => onViewStateChange({ vmax: event.target.value })}
+                  />
+                </label>
+                <Button onClick={resetRange}>Reset range</Button>
+              </div>
+            </div>
+          ) : (
+            <p className="expression-prompt">Select one gene to render this layer.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function LayerSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="layer-section">
+      <h3>{title}</h3>
+      <div className="layer-list">{children}</div>
+    </section>
+  );
+}
+
+function LayerControl({
+  label,
+  detail,
+  color,
+  disabled = false,
+  active = false,
+  setting,
+  onActivate,
+  onChange
+}: {
+  label: string;
+  detail: string;
+  color: string;
+  disabled?: boolean;
+  active?: boolean;
+  setting?: { visible: boolean; opacity: number };
+  onActivate?: () => void;
+  onChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+}) {
+  const visible = setting?.visible ?? false;
+  const opacity = setting?.opacity ?? 1;
+  return (
+    <div className={`layer-control ${active ? "active" : ""} ${disabled ? "disabled" : ""}`}>
+      <div className="layer-main">
+        <label className="visibility-toggle" title={visible ? "Hide layer" : "Show layer"}>
+          <input
+            type="checkbox"
+            checked={visible}
+            disabled={disabled}
+            onChange={(event) => onChange({ visible: event.target.checked })}
+          />
+          <span />
+        </label>
+        <button className="layer-identity" onClick={onActivate} disabled={!onActivate}>
+          <i style={{ backgroundColor: color }} />
+          <span><strong>{label}</strong><small>{detail}</small></span>
+        </button>
+      </div>
+      <label className="opacity-control">
+        <span>Opacity</span>
+        <input
+          type="range"
+          min="0"
+          max="1"
+          step="0.05"
+          value={opacity}
+          disabled={disabled}
+          onChange={(event) => onChange({ opacity: Number(event.target.value) })}
+        />
+        <output>{Math.round(opacity * 100)}</output>
+      </label>
+    </div>
+  );
+}
+
+function FeatureInspector({
+  selection,
+  document,
+  onChange
+}: {
+  selection: SelectedAnnotation;
+  document: GroupDocument;
+  onChange: (name: string, value: JsonPrimitive) => void;
+}) {
+  return (
+    <div className="feature-form">
+      <div className="feature-id">
+        <span>Instance</span>
+        <code title={selection.id}>{selection.id || "unidentified"}</code>
+      </div>
+      {!document.spec.editable && <div className="readonly-banner">Read-only reference group</div>}
+      {document.spec.fields.map((field) => (
+        <FieldControl
+          key={field.name}
+          field={field}
+          value={selection.properties[field.name] ?? null}
+          disabled={!document.spec.editable}
+          onChange={(value) => onChange(field.name, value)}
+        />
+      ))}
+      {Object.keys(document.spec.fixed_properties).length > 0 && (
+        <section className="fixed-properties">
+          <h3>Fixed properties</h3>
+          {Object.entries(document.spec.fixed_properties).map(([name, value]) => (
+            <div key={name}><span>{name}</span><code>{String(value)}</code></div>
+          ))}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function FieldControl({
+  field,
+  value,
+  disabled,
+  onChange
+}: {
+  field: AnnotationField;
+  value: JsonPrimitive;
+  disabled: boolean;
+  onChange: (value: JsonPrimitive) => void;
+}) {
+  const kind = field.value_type ?? field.type ?? "str";
+  const incomplete = field.required && (value === null || value === "");
+  const label = field.label ?? field.name.replaceAll("_", " ");
+
+  if (kind === "bool") {
+    return (
+      <label className={`field-control boolean-field ${incomplete ? "incomplete" : ""}`}>
+        <span><strong>{label}</strong>{field.description && <small>{field.description}</small>}</span>
+        <input
+          type="checkbox"
+          checked={value === true}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.checked)}
+        />
+      </label>
+    );
+  }
+
+  return (
+    <label className={`field-control ${incomplete ? "incomplete" : ""}`}>
+      <span className="field-label">
+        <strong>{label}{field.required && <sup>required</sup>}</strong>
+        {field.description && <small>{field.description}</small>}
+      </span>
+      {field.choices?.length ? (
+        <select
+          className="pt-input"
+          value={value === null ? "__none__" : JSON.stringify(value)}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value === "__none__" ? null : JSON.parse(event.target.value))}
+        >
+          <option value="__none__">Select a value</option>
+          {field.choices.map((choice) => (
+            <option key={JSON.stringify(choice)} value={JSON.stringify(choice)}>{String(choice)}</option>
+          ))}
+        </select>
+      ) : (
+        <input
+          className="pt-input"
+          type={kind === "int" || kind === "float" ? "number" : "text"}
+          value={value === null ? "" : String(value)}
+          min={field.minimum ?? field.min}
+          max={field.maximum ?? field.max}
+          step={field.step ?? (kind === "int" ? 1 : kind === "float" ? "any" : undefined)}
+          disabled={disabled}
+          placeholder={field.required ? "Required" : "Optional"}
+          onChange={(event) => {
+            if (event.target.value === "") onChange(null);
+            else if (kind === "int") onChange(Number.parseInt(event.target.value, 10));
+            else if (kind === "float") onChange(Number(event.target.value));
+            else onChange(event.target.value);
+          }}
+        />
+      )}
+    </label>
+  );
+}
+
+function SaveIndicator({ documents }: { documents: GroupDocument[] }) {
+  const conflicts = documents.some((document) => document.status === "conflict");
+  const errors = documents.some((document) => document.status === "error");
+  const saving = documents.some((document) => document.status === "saving");
+  const dirty = documents.some((document) => document.status === "dirty");
+  const status = conflicts ? "Conflict" : errors ? "Save failed" : saving ? "Saving draft" : dirty ? "Unsaved changes" : "All changes saved";
+  const tone = conflicts || errors ? "problem" : saving || dirty ? "working" : "saved";
+  return <div className={`save-indicator ${tone}`}><i />{status}</div>;
+}
+
+function Loading({ label, fullPage = false }: { label: string; fullPage?: boolean }) {
+  return (
+    <div className={`loading ${fullPage ? "full-page" : ""}`} role="status">
+      <span className="loading-rule" />
+      <strong>{label}</strong>
+    </div>
+  );
+}
+
+function ErrorNotice({ message }: { message: string }) {
+  return <Notice tone="danger" className="error-notice" role="alert"><strong>Could not continue</strong><span>{message}</span></Notice>;
+}

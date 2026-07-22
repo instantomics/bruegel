@@ -1,0 +1,520 @@
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .annotations import AnnotationField
+
+
+JsonScalar = str | int | float | bool | None
+_ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+
+
+class ManifestError(ValueError):
+    """A malformed or unsafe Bruegel project declaration."""
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class RasterConfig(StrictModel):
+    raster_id: str = Field(pattern=_ID_PATTERN)
+    path: str = Field(min_length=1)
+    label: str | None = None
+    channels: list[int] | None = None
+    visible: bool = True
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    @field_validator("channels")
+    @classmethod
+    def validate_channels(cls, value: list[int] | None) -> list[int] | None:
+        if value is not None and (not value or len(value) > 3 or min(value) < 0):
+            raise ValueError("channels must contain one to three non-negative channel indices")
+        return value
+
+
+class OverlayConfig(StrictModel):
+    overlay_id: str = Field(pattern=_ID_PATTERN)
+    path: str = Field(min_length=1)
+    format: Literal["parquet", "npz"]
+    label: str | None = None
+    coordinate_columns_yx: list[str] | None = None
+    coordinates_key: str | None = None
+    value_column: str | None = None
+    values_key: str | None = None
+    visible: bool = False
+    opacity: float = Field(default=0.72, ge=0.0, le=1.0)
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @model_validator(mode="after")
+    def validate_format_fields(self) -> OverlayConfig:
+        if self.minimum is not None and self.maximum is not None and self.minimum >= self.maximum:
+            raise ValueError("overlay minimum must be smaller than maximum")
+        if self.format == "parquet":
+            if self.coordinate_columns_yx is None or len(self.coordinate_columns_yx) != 2:
+                raise ValueError("Parquet overlays require two coordinate_columns_yx")
+            if not self.value_column:
+                raise ValueError("Parquet overlays require value_column")
+            if self.coordinates_key is not None or self.values_key is not None:
+                raise ValueError("Parquet overlays cannot declare NPZ keys")
+        else:
+            if not self.coordinates_key or not self.values_key:
+                raise ValueError("NPZ overlays require coordinates_key and values_key")
+            if self.coordinate_columns_yx is not None or self.value_column is not None:
+                raise ValueError("NPZ overlays cannot declare Parquet columns")
+        return self
+
+
+class ExpressionConfig(StrictModel):
+    expression_id: str = Field(pattern=_ID_PATTERN)
+    label: str = Field(min_length=1)
+    cache_path: str = Field(min_length=1)
+    visible: bool = False
+    opacity: float = Field(default=0.72, ge=0.0, le=1.0)
+
+
+class FieldConfig(StrictModel):
+    name: str = Field(pattern=_ID_PATTERN)
+    value_type: Literal["str", "int", "float", "bool"]
+    default: JsonScalar = None
+    choices: list[JsonScalar] = Field(default_factory=list)
+    required: bool = False
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+
+    @model_validator(mode="after")
+    def validate_annotation_field(self) -> FieldConfig:
+        try:
+            AnnotationField(
+                name=self.name,
+                value_type=self.value_type,
+                default=self.default,
+                choices=tuple(self.choices),
+                required=self.required,
+                minimum=self.minimum,
+                maximum=self.maximum,
+            )
+        except (TypeError, ValueError) as error:
+            raise ValueError(str(error)) from error
+        return self
+
+    def runtime_field(self) -> AnnotationField:
+        return AnnotationField(
+            name=self.name,
+            value_type=self.value_type,
+            default=self.default,
+            choices=tuple(self.choices),
+            required=self.required,
+            minimum=self.minimum,
+            maximum=self.maximum,
+        )
+
+
+class VectorGroupConfig(StrictModel):
+    group_id: str = Field(pattern=_ID_PATTERN)
+    geometry_types: list[Literal["polygon", "point", "path"]] = Field(min_length=1)
+    editable: bool
+    reviewed_path: str | None = None
+    draft_path: str | None = None
+    export_path: str | None = None
+    generated_initial_path: str | None = None
+    label: str | None = None
+    fields: list[FieldConfig] = Field(default_factory=list)
+    fixed_properties: dict[str, JsonScalar] = Field(default_factory=dict)
+    reviewed_field: str | None = None
+    reviewed_value: JsonScalar = "reviewed"
+    allow_empty_export: bool = False
+    visible: bool = True
+    opacity: float | None = Field(default=None, ge=0.0, le=1.0)
+    color: str | None = None
+
+    @model_validator(mode="after")
+    def validate_group(self) -> VectorGroupConfig:
+        if len(set(self.geometry_types)) != len(self.geometry_types):
+            raise ValueError("geometry_types must not contain duplicates")
+        field_names = [field.name for field in self.fields]
+        if len(set(field_names)) != len(field_names):
+            raise ValueError("annotation field names must be unique")
+        collisions = set(field_names).intersection(self.fixed_properties)
+        if collisions:
+            raise ValueError(f"fields cannot also be fixed properties: {sorted(collisions)}")
+        if "instance_id" in self.fixed_properties:
+            raise ValueError("instance_id is reserved")
+        if self.editable and (self.draft_path is None or self.export_path is None):
+            raise ValueError("editable groups require draft_path and export_path")
+        if not self.editable and (self.draft_path is not None or self.export_path is not None):
+            raise ValueError("read-only groups cannot declare draft_path or export_path")
+        if not self.editable and self.generated_initial_path is not None:
+            raise ValueError("read-only groups cannot declare generated_initial_path")
+        if self.reviewed_path is None and not self.editable:
+            raise ValueError("read-only groups require reviewed_path")
+        if self.reviewed_field is not None and self.reviewed_field not in field_names:
+            raise ValueError("reviewed_field must name a declared field")
+        return self
+
+
+class ProjectConfig(StrictModel):
+    project_id: str = Field(pattern=_ID_PATTERN)
+    title: str = Field(min_length=1)
+    description: str = ""
+    dataset_id: str = Field(min_length=1)
+    output_path: str = Field(min_length=1)
+    coordinate_extent: list[float] = Field(min_length=4, max_length=4)
+    axis_convention: Literal["x_y"] = "x_y"
+    units: str = Field(default="pixels", min_length=1)
+    rasters: list[RasterConfig] = Field(min_length=1)
+    overlays: list[OverlayConfig] = Field(default_factory=list)
+    expressions: list[ExpressionConfig] = Field(default_factory=list)
+    groups: list[VectorGroupConfig] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_project(self) -> ProjectConfig:
+        xmin, ymin, xmax, ymax = self.coordinate_extent
+        if xmin >= xmax or ymin >= ymax:
+            raise ValueError("coordinate_extent must be [xmin, ymin, xmax, ymax]")
+        for label, values in (
+            ("raster", [item.raster_id for item in self.rasters]),
+            ("overlay", [item.overlay_id for item in self.overlays]),
+            ("expression", [item.expression_id for item in self.expressions]),
+            ("group", [item.group_id for item in self.groups]),
+        ):
+            if len(set(values)) != len(values):
+                raise ValueError(f"duplicate {label} IDs in project {self.project_id!r}")
+        return self
+
+
+class BruegelManifest(StrictModel):
+    schema_version: Literal[1]
+    projects: list[ProjectConfig] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_project_ids(self) -> BruegelManifest:
+        identifiers = [project.project_id for project in self.projects]
+        if len(set(identifiers)) != len(identifiers):
+            raise ValueError("project IDs must be unique within a manifest")
+        return self
+
+
+@dataclass(frozen=True)
+class ResolvedRaster:
+    config: RasterConfig
+    path: Path
+
+
+@dataclass(frozen=True)
+class ResolvedOverlay:
+    config: OverlayConfig
+    path: Path
+
+
+@dataclass(frozen=True)
+class ResolvedExpression:
+    config: ExpressionConfig
+    cache_path: Path
+
+
+@dataclass(frozen=True)
+class ResolvedVectorGroup:
+    config: VectorGroupConfig
+    draft_path: Path | None
+    reviewed_path: Path | None
+    export_path: Path | None
+    generated_initial_path: Path | None
+
+    @property
+    def fields(self) -> tuple[AnnotationField, ...]:
+        return tuple(field.runtime_field() for field in self.config.fields)
+
+
+@dataclass(frozen=True)
+class AnnotationProject:
+    config: ProjectConfig
+    manifest_path: Path
+    root: Path
+    output_path: Path
+    rasters: tuple[ResolvedRaster, ...]
+    overlays: tuple[ResolvedOverlay, ...]
+    expressions: tuple[ResolvedExpression, ...]
+    groups: tuple[ResolvedVectorGroup, ...]
+
+    @property
+    def project_id(self) -> str:
+        return self.config.project_id
+
+    def group(self, group_id: str) -> ResolvedVectorGroup:
+        try:
+            return next(group for group in self.groups if group.config.group_id == group_id)
+        except StopIteration as error:
+            raise KeyError(group_id) from error
+
+    def raster(self, raster_id: str) -> ResolvedRaster:
+        try:
+            return next(raster for raster in self.rasters if raster.config.raster_id == raster_id)
+        except StopIteration as error:
+            raise KeyError(raster_id) from error
+
+    def overlay(self, overlay_id: str) -> ResolvedOverlay:
+        try:
+            return next(
+                overlay for overlay in self.overlays if overlay.config.overlay_id == overlay_id
+            )
+        except StopIteration as error:
+            raise KeyError(overlay_id) from error
+
+    def expression(self, expression_id: str) -> ResolvedExpression:
+        try:
+            return next(
+                expression
+                for expression in self.expressions
+                if expression.config.expression_id == expression_id
+            )
+        except StopIteration as error:
+            raise KeyError(expression_id) from error
+
+
+class ProjectCatalog:
+    def __init__(self, projects: list[AnnotationProject]) -> None:
+        self._projects = {project.project_id: project for project in projects}
+
+    def __iter__(self):
+        return iter(self._projects.values())
+
+    def __len__(self) -> int:
+        return len(self._projects)
+
+    def get(self, project_id: str) -> AnnotationProject:
+        try:
+            return self._projects[project_id]
+        except KeyError as error:
+            raise KeyError(project_id) from error
+
+
+def discover_annotation_projects(roots: list[str | Path]) -> ProjectCatalog:
+    """Recursively discover and fully validate Bruegel v1 manifests."""
+
+    if not roots:
+        raise ManifestError("at least one discovery root is required")
+    manifests: list[Path] = []
+    for supplied_root in roots:
+        root = Path(supplied_root)
+        if not root.is_dir():
+            raise ManifestError(f"discovery root is not a directory: {root}")
+        if root.is_symlink():
+            raise ManifestError(f"discovery root must not be a symlink: {root}")
+        resolved_root = root.resolve()
+        _reject_symlink_path(resolved_root.parent, resolved_root, "discovery root")
+        manifests.extend(sorted(resolved_root.rglob("bruegel.toml")))
+
+    projects: list[AnnotationProject] = []
+    seen_ids: dict[str, Path] = {}
+    seen_outputs: dict[Path, str] = {}
+    for manifest_path in sorted(set(manifests)):
+        if manifest_path.is_symlink():
+            raise ManifestError(f"manifest must not be a symlink: {manifest_path}")
+        manifest = load_manifest(manifest_path)
+        for config in manifest.projects:
+            previous = seen_ids.get(config.project_id)
+            if previous is not None:
+                raise ManifestError(
+                    f"duplicate project ID {config.project_id!r} in {previous} and {manifest_path}"
+                )
+            project = _resolve_project(manifest_path, config)
+            for previous_output, owner in seen_outputs.items():
+                if project.output_path.is_relative_to(
+                    previous_output
+                ) or previous_output.is_relative_to(project.output_path):
+                    raise ManifestError(
+                        f"projects {owner!r} and {config.project_id!r} have conflicting "
+                        f"output paths {previous_output} and {project.output_path}"
+                    )
+            seen_ids[config.project_id] = manifest_path
+            seen_outputs[project.output_path] = config.project_id
+            projects.append(project)
+    return ProjectCatalog(projects)
+
+
+def load_manifest(path: str | Path) -> BruegelManifest:
+    path = Path(path)
+    try:
+        with path.open("rb") as handle:
+            payload: Any = tomllib.load(handle)
+        return BruegelManifest.model_validate(payload)
+    except (OSError, tomllib.TOMLDecodeError) as error:
+        raise ManifestError(f"cannot read {path}: {error}") from error
+    except ValueError as error:
+        raise ManifestError(f"invalid {path}: {error}") from error
+
+
+def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationProject:
+    root = manifest_path.parent.resolve()
+    output_path = _resolve_confined(root, config.output_path, "output_path")
+    rasters = tuple(
+        ResolvedRaster(
+            raster,
+            _resolve_confined(root, raster.path, f"raster {raster.raster_id!r}"),
+        )
+        for raster in config.rasters
+    )
+    for raster in rasters:
+        if not raster.path.exists() and not raster.path.is_relative_to(output_path):
+            raise ManifestError(f"raster {raster.config.raster_id!r} does not exist: {raster.path}")
+        if raster.path.exists() and not raster.path.is_dir():
+            raise ManifestError(f"OME-Zarr raster is not a directory: {raster.path}")
+        if not raster.path.name.endswith(".zarr"):
+            raise ManifestError(f"OME-Zarr raster is not a .zarr directory: {raster.path}")
+
+    overlays = tuple(
+        ResolvedOverlay(
+            overlay,
+            _resolve_confined(root, overlay.path, f"overlay {overlay.overlay_id!r}"),
+        )
+        for overlay in config.overlays
+    )
+    for overlay in overlays:
+        if not overlay.path.exists() and not overlay.path.is_relative_to(output_path):
+            raise ManifestError(
+                f"overlay {overlay.config.overlay_id!r} does not exist: {overlay.path}"
+            )
+        suffix = overlay.path.suffix.lower().removeprefix(".")
+        if (
+            overlay.path.exists() and not overlay.path.is_file()
+        ) or suffix != overlay.config.format:
+            raise ManifestError(
+                f"overlay {overlay.config.overlay_id!r} must be a .{overlay.config.format} file"
+            )
+
+    expressions = tuple(
+        ResolvedExpression(
+            expression,
+            _resolve_confined(
+                root, expression.cache_path, f"expression {expression.expression_id!r}"
+            ),
+        )
+        for expression in config.expressions
+    )
+    for expression in expressions:
+        if not expression.cache_path.is_relative_to(output_path):
+            raise ManifestError(
+                f"expression {expression.config.expression_id!r} cache_path must be below output_path"
+            )
+        if expression.cache_path.exists() and not expression.cache_path.is_dir():
+            raise ManifestError(
+                f"expression {expression.config.expression_id!r} cache_path must be a directory"
+            )
+
+    groups = tuple(_resolve_group(root, output_path, group) for group in config.groups)
+    writable_paths: dict[Path, str] = {}
+    for group in groups:
+        for role, path in (
+            ("draft", group.draft_path),
+            ("export", group.export_path),
+            ("initial", group.generated_initial_path),
+        ):
+            if path is None:
+                continue
+            previous = writable_paths.get(path)
+            if previous is not None:
+                raise ManifestError(
+                    f"group write paths conflict: {previous} and {group.config.group_id}"
+                )
+            writable_paths[path] = f"{group.config.group_id}:{role}"
+    return AnnotationProject(
+        config=config,
+        manifest_path=manifest_path.resolve(),
+        root=root,
+        output_path=output_path,
+        rasters=rasters,
+        overlays=overlays,
+        expressions=expressions,
+        groups=groups,
+    )
+
+
+def _resolve_group(root: Path, output: Path, config: VectorGroupConfig) -> ResolvedVectorGroup:
+    draft = (
+        _resolve_confined(root, config.draft_path, f"group {config.group_id!r} draft_path")
+        if config.draft_path
+        else None
+    )
+    reviewed = (
+        _resolve_confined(root, config.reviewed_path, f"group {config.group_id!r} reviewed_path")
+        if config.reviewed_path
+        else None
+    )
+    export = (
+        _resolve_confined(root, config.export_path, f"group {config.group_id!r} export_path")
+        if config.export_path
+        else None
+    )
+    initial = (
+        _resolve_confined(
+            root,
+            config.generated_initial_path,
+            f"group {config.group_id!r} generated_initial_path",
+        )
+        if config.generated_initial_path
+        else None
+    )
+    if draft is not None and not draft.is_relative_to(output):
+        raise ManifestError(f"group {config.group_id!r} draft_path must be below output_path")
+    if initial is not None and not initial.is_relative_to(output):
+        raise ManifestError(
+            f"group {config.group_id!r} generated_initial_path must be below output_path"
+        )
+    for role, path in (
+        ("draft_path", draft),
+        ("reviewed_path", reviewed),
+        ("export_path", export),
+        ("generated_initial_path", initial),
+    ):
+        if path is not None and path.suffix.lower() not in {".geojson", ".json"}:
+            raise ManifestError(f"group {config.group_id!r} {role} must be GeoJSON")
+    return ResolvedVectorGroup(config, draft, reviewed, export, initial)
+
+
+def _resolve_confined(
+    root: Path,
+    value: str,
+    role: str,
+    *,
+    must_exist: bool = False,
+) -> Path:
+    candidate = Path(value)
+    if candidate.is_absolute() or ".." in candidate.parts:
+        raise ManifestError(f"{role} must be a root-relative confined path")
+    path = root.joinpath(candidate)
+    _reject_symlink_path(root, path, role)
+    resolved = path.resolve(strict=False)
+    if not resolved.is_relative_to(root):
+        raise ManifestError(f"{role} escapes the manifest root")
+    if must_exist and not resolved.exists():
+        raise ManifestError(f"{role} does not exist: {resolved}")
+    return resolved
+
+
+def _reject_symlink_path(root: Path, path: Path, role: str) -> None:
+    try:
+        relative = path.absolute().relative_to(root.absolute())
+    except ValueError as error:
+        raise ManifestError(f"{role} escapes its declared root") from error
+    current = root.absolute()
+    for part in relative.parts:
+        current /= part
+        if current.is_symlink():
+            raise ManifestError(f"{role} must not traverse a symlink: {current}")
+
+
+__all__ = [
+    "AnnotationProject",
+    "BruegelManifest",
+    "ManifestError",
+    "ProjectCatalog",
+    "discover_annotation_projects",
+    "load_manifest",
+]

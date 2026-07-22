@@ -11,3 +11,6 @@ pixi.toml
 pixi.lock
 dist/
 build/
+.venv/
+node_modules/
+*.tsbuildinfo

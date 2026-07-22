@@ -127,7 +127,7 @@ omit centers and size and pass exact image-coordinate `bin_polygons`; polygon
 centroids define signed-distance sample points. `bin_polygons` may contain valid
 Polygon or MultiPolygon geometries, including holes.
 
-### Server-side napari annotation
+### Image annotation application
 
 Convert a full-resolution tiled TIFF or BigTIFF to an OME-NGFF Zarr v2 pyramid
 without materializing the slide. The OME-NGFF 0.4 arrays use conformant `(c, y, x)`
@@ -165,54 +165,79 @@ fields = [
 ]
 ```
 
-Install the GUI runtime separately so importing Bruegel on a headless server does
-not require Qt:
+Install the browser application separately so importing Bruegel for neutral data
+operations does not start or import the web stack:
 
 ```bash
 uv sync --extra annotation
 ```
 
-Launch one RGB multiscale image and one polygon Shapes layer. Dask, napari, and
-magicgui are imported only by these runtime calls. `mode` and `source` are fixed,
-required properties on every feature. Drafts autosave after geometry and metadata
-changes; reviewed export includes only the configured reviewed value and rejects
-reviewed features with incomplete required metadata. A sibling
-`<session>.lock` prevents concurrent writers and is released when the viewer
-closes or the process exits. Lock errors include owner and stale-process
-diagnostics; `force_lock=True` is an explicit override for a confirmed stale
-lock.
+Source repositories declare one or more projects in `bruegel.toml`. Manifests
+contain only paths, layer metadata, field schemas, and validation rules; the
+server never imports source-repository Python. The example below exposes one
+OME-Zarr raster and one group that supports polygons, points, and paths:
 
-```python
-from bruegel import launch_napari_annotation
+```toml
+schema_version = 1
 
-runtime = launch_napari_annotation(
-    "histology.ome.zarr",
-    "annotations/session.geojson",
-    fields=fields,
-    mode="vessel",
-    source="sample-001",
-    reviewed_path="annotations/reviewed.geojson",
-)
+[[projects]]
+project_id = "sample-001"
+title = "Sample 001 histology"
+dataset_id = "sample-001"
+output_path = "output/annotation_projects/sample-001"
+coordinate_extent = [0.0, 0.0, 12000.0, 8000.0]
+
+[[projects.rasters]]
+raster_id = "histology"
+path = "output/annotation_projects/sample-001/histology.ome.zarr"
+
+[[projects.groups]]
+group_id = "regions"
+label = "Reviewed regions and landmarks"
+geometry_types = ["polygon", "point", "path"]
+editable = true
+draft_path = "output/annotation_projects/sample-001/drafts/regions.geojson"
+reviewed_path = "annotations/sample-001/reviewed/regions.geojson"
+export_path = "annotations/sample-001/reviewed/regions.geojson"
+reviewed_field = "review_status"
+reviewed_value = "reviewed"
+fixed_properties = { source = "sample-001" }
+
+[[projects.groups.fields]]
+name = "review_status"
+value_type = "str"
+choices = ["draft", "reviewed"]
+default = "draft"
+required = true
+
+[[projects.groups.fields]]
+name = "confidence"
+value_type = "float"
+minimum = 0.0
+maximum = 1.0
+required = true
 ```
 
-Reviewed parent morphology can be shown in a separate labeled overlay without
-making it editable:
+Start the server from any directory and supply one or more roots. Discovery is
+recursive and duplicate project IDs fail closed:
 
-```python
-from bruegel import add_reviewed_annotation_overlay, read_annotations_geojson
-
-parents = read_annotations_geojson("annotations/reviewed-parents.geojson")
-overlay = add_reviewed_annotation_overlay(runtime.viewer, parents)
+```bash
+bruegel annotations serve real_datasets
+bruegel annotations serve real_datasets --project sample-001
 ```
 
-Selecting any displayed ring or part and choosing delete removes the complete
-annotation ID, including all MultiPolygon parts and hole rings.
+The FastAPI/Uvicorn server binds to loopback by default. Writes use a single-
+writer project lock, CSRF and origin checks, and optimistic SHA256 revisions.
+Drafts fall back to reviewed GeoJSON when absent. Reviewed export is staged and
+atomically replaces its destination only after geometry, fields, numeric bounds,
+and review requirements pass.
 
-The tool-neutral `PolygonAnnotation`, `read_annotations_geojson`, and
-`write_annotations_geojson` APIs store Polygon/MultiPolygon geometry in
-full-resolution image `(x, y)` coordinates. `napari_yx_to_geometry` and
-`geometry_to_napari_yx` perform the explicit napari `(y, x)` conversion and
-retain polygon holes. Singular `read_annotation_geojson` and
-`write_annotation_geojson` aliases are provided, while existing strict
+The React/OpenLayers frontend is built from `frontend/` and packaged in the
+Python wheel. Rebuild it with `npm ci && npm run build` from that directory. The
+tool-neutral `VectorAnnotation`, `read_annotations_geojson`, and
+`write_annotations_geojson` APIs store Point/MultiPoint,
+LineString/MultiLineString, and Polygon/MultiPolygon geometry in full-resolution
+image `(x, y)` coordinates. `Annotation` and `PolygonAnnotation` remain aliases
+for source code constructing neutral annotation objects. Existing strict
 `QuPathAnnotation`, `read_qupath_geojson`, and rasterization APIs remain
 available unchanged.

@@ -1,0 +1,4 @@
+recursive-include frontend *.html *.json *.ts *.tsx *.css
+recursive-include src/bruegel/web/assets *
+prune frontend/node_modules
+global-exclude *.tsbuildinfo

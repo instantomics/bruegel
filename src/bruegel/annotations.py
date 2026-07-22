@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import uuid
 from dataclasses import dataclass
@@ -9,10 +10,25 @@ from types import MappingProxyType
 from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
-from shapely.geometry import MultiPolygon, Polygon, mapping, shape
+from shapely.geometry import (
+    LineString,
+    MultiLineString,
+    MultiPoint,
+    MultiPolygon,
+    Point,
+    Polygon,
+    mapping,
+    shape,
+)
 
 
 _FIELD_TYPES = {"str": str, "int": int, "float": float, "bool": bool}
+_GEOMETRY_TYPES = {
+    "point": (Point, MultiPoint),
+    "path": (LineString, MultiLineString),
+    "polygon": (Polygon, MultiPolygon),
+}
+VectorGeometry = Point | MultiPoint | LineString | MultiLineString | Polygon | MultiPolygon
 
 
 @dataclass(frozen=True)
@@ -24,6 +40,8 @@ class AnnotationField:
     choices: tuple[Any, ...] = ()
     default: Any = None
     required: bool = False
+    minimum: int | float | None = None
+    maximum: int | float | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -34,17 +52,32 @@ class AnnotationField:
         object.__setattr__(self, "value_type", value_type)
         choices = tuple(self.choices)
         object.__setattr__(self, "choices", choices)
+        _validate_field_bounds(self.name, value_type, self.minimum, self.maximum)
         if self.default is not None:
-            _validate_field_value(self.name, self.default, value_type, choices)
+            _validate_field_value(
+                self.name,
+                self.default,
+                value_type,
+                choices,
+                self.minimum,
+                self.maximum,
+            )
         for choice in choices:
-            _validate_field_value(self.name, choice, value_type, ())
+            _validate_field_value(
+                self.name,
+                choice,
+                value_type,
+                (),
+                self.minimum,
+                self.maximum,
+            )
 
 
 @dataclass(frozen=True)
-class PolygonAnnotation:
-    """A tool-neutral polygon feature in full-resolution image (x, y) coordinates."""
+class VectorAnnotation:
+    """A tool-neutral vector feature in full-resolution image (x, y) coordinates."""
 
-    geometry: Polygon | MultiPolygon
+    geometry: VectorGeometry
     instance_id: str
     properties: Mapping[str, Any]
 
@@ -67,8 +100,9 @@ def read_annotations_geojson(
     fields: Sequence[AnnotationField | Mapping[str, Any]] | None = None,
     fixed_properties: Mapping[str, Any] | None = None,
     require_complete: bool = True,
-) -> tuple[PolygonAnnotation, ...]:
-    """Read polygon annotations from a GeoJSON FeatureCollection."""
+    geometry_types: str | Iterable[str] | None = None,
+) -> tuple[VectorAnnotation, ...]:
+    """Read vector annotations from a GeoJSON FeatureCollection."""
 
     with Path(path).open(encoding="utf-8") as handle:
         payload = json.load(handle)
@@ -77,6 +111,7 @@ def read_annotations_geojson(
         fields=fields,
         fixed_properties=fixed_properties,
         require_complete=require_complete,
+        geometry_types=geometry_types,
     )
 
 
@@ -86,8 +121,9 @@ def validate_annotations_geojson(
     fields: Sequence[AnnotationField | Mapping[str, Any]] | None = None,
     fixed_properties: Mapping[str, Any] | None = None,
     require_complete: bool = True,
-) -> tuple[PolygonAnnotation, ...]:
-    """Validate and normalize a tool-neutral polygon FeatureCollection."""
+    geometry_types: str | Iterable[str] | None = None,
+) -> tuple[VectorAnnotation, ...]:
+    """Validate and normalize a tool-neutral vector FeatureCollection."""
 
     if not isinstance(payload, Mapping) or payload.get("type") != "FeatureCollection":
         raise ValueError("Annotation GeoJSON must be a FeatureCollection")
@@ -96,6 +132,7 @@ def validate_annotations_geojson(
         raise ValueError("GeoJSON FeatureCollection must contain a feature list")
     schema = _normalize_fields(fields or ())
     fixed = _normalize_fixed_properties(fixed_properties)
+    allowed_geometry_types = _normalize_geometry_types(geometry_types)
     annotations = []
     seen_ids: set[str] = set()
     for index, feature in enumerate(features):
@@ -116,7 +153,11 @@ def validate_annotations_geojson(
         if not isinstance(geometry_payload, Mapping):
             raise ValueError(f"GeoJSON feature {index} has no geometry object")
         geometry = shape(geometry_payload)
-        _validate_geometry(geometry, f"GeoJSON feature {index}")
+        _validate_geometry(
+            geometry,
+            f"GeoJSON feature {index}",
+            geometry_types=allowed_geometry_types,
+        )
         _validate_properties(
             properties,
             schema,
@@ -124,21 +165,23 @@ def validate_annotations_geojson(
             require_complete=require_complete,
             context=f"GeoJSON feature {index}",
         )
-        annotations.append(PolygonAnnotation(geometry, instance_id, properties))
+        annotations.append(VectorAnnotation(geometry, instance_id, properties))
     return tuple(annotations)
 
 
 def annotations_to_geojson(
-    annotations: Iterable[PolygonAnnotation],
+    annotations: Iterable[VectorAnnotation],
     *,
     fields: Sequence[AnnotationField | Mapping[str, Any]] | None = None,
     fixed_properties: Mapping[str, Any] | None = None,
     require_complete: bool = True,
+    geometry_types: str | Iterable[str] | None = None,
 ) -> dict[str, Any]:
     """Return a deterministic GeoJSON mapping sorted by annotation ID."""
 
     schema = _normalize_fields(fields or ())
     fixed = _normalize_fixed_properties(fixed_properties)
+    allowed_geometry_types = _normalize_geometry_types(geometry_types)
     normalized = tuple(annotations)
     ids = [annotation.instance_id for annotation in normalized]
     if len(ids) != len(set(ids)):
@@ -146,8 +189,13 @@ def annotations_to_geojson(
         raise ValueError(f"Duplicate annotation instance_id: {duplicate}")
     features = []
     for annotation in sorted(normalized, key=lambda item: item.instance_id):
-        if not isinstance(annotation, PolygonAnnotation):
-            raise TypeError("annotations must contain PolygonAnnotation objects")
+        if not isinstance(annotation, VectorAnnotation):
+            raise TypeError("annotations must contain VectorAnnotation objects")
+        _validate_geometry(
+            annotation.geometry,
+            f"Annotation {annotation.instance_id!r}",
+            geometry_types=allowed_geometry_types,
+        )
         properties = dict(annotation.properties)
         _validate_properties(
             properties,
@@ -172,12 +220,13 @@ def annotations_to_geojson(
 
 
 def write_annotations_geojson(
-    annotations: Iterable[PolygonAnnotation],
+    annotations: Iterable[VectorAnnotation],
     path: str | Path,
     *,
     fields: Sequence[AnnotationField | Mapping[str, Any]] | None = None,
     fixed_properties: Mapping[str, Any] | None = None,
     require_complete: bool = True,
+    geometry_types: str | Iterable[str] | None = None,
 ) -> Path:
     """Validate and atomically write deterministic annotation GeoJSON."""
 
@@ -188,6 +237,7 @@ def write_annotations_geojson(
         fields=fields,
         fixed_properties=fixed_properties,
         require_complete=require_complete,
+        geometry_types=geometry_types,
     )
     temporary = path.with_name(f"{path.name}.tmp")
     try:
@@ -203,39 +253,6 @@ def write_annotations_geojson(
     return path
 
 
-def napari_yx_to_geometry(
-    exterior_yx: np.ndarray | Sequence[Sequence[float]],
-    *,
-    holes_yx: Sequence[np.ndarray | Sequence[Sequence[float]]] = (),
-) -> Polygon:
-    """Convert one napari polygon from (y, x) arrays to an (x, y) geometry."""
-
-    exterior = _napari_ring_to_xy(exterior_yx, "exterior")
-    holes = [_napari_ring_to_xy(ring, f"hole {index}") for index, ring in enumerate(holes_yx)]
-    polygon = Polygon(exterior, holes)
-    _validate_geometry(polygon, "napari polygon")
-    return polygon
-
-
-def geometry_to_napari_yx(
-    geometry: Polygon | MultiPolygon,
-) -> tuple[tuple[np.ndarray, tuple[np.ndarray, ...]], ...]:
-    """Convert a geometry to napari (y, x) exteriors and associated hole rings."""
-
-    _validate_geometry(geometry, "annotation")
-    polygons = (geometry,) if isinstance(geometry, Polygon) else tuple(geometry.geoms)
-    return tuple(
-        (
-            np.asarray(polygon.exterior.coords, dtype=np.float64)[:, ::-1],
-            tuple(
-                np.asarray(interior.coords, dtype=np.float64)[:, ::-1]
-                for interior in polygon.interiors
-            ),
-        )
-        for polygon in polygons
-    )
-
-
 class AnnotationSession:
     """Headless annotation state with validated defaults and atomic autosaves."""
 
@@ -246,8 +263,9 @@ class AnnotationSession:
         fields: Sequence[AnnotationField | Mapping[str, Any]],
         mode: str,
         source: str,
-        annotations: Iterable[PolygonAnnotation] = (),
+        annotations: Iterable[VectorAnnotation] = (),
         autosave: bool = True,
+        geometry_types: str | Iterable[str] | None = None,
     ) -> None:
         if not isinstance(mode, str) or not mode.strip():
             raise ValueError("mode must be a non-empty string")
@@ -262,7 +280,8 @@ class AnnotationSession:
         self.mode = mode
         self.source = source
         self.autosave = bool(autosave)
-        self._annotations: dict[str, PolygonAnnotation] = {}
+        self.geometry_types = _normalize_geometry_types(geometry_types)
+        self._annotations: dict[str, VectorAnnotation] = {}
         self.replace_annotations(annotations, save=False)
 
     @classmethod
@@ -274,14 +293,20 @@ class AnnotationSession:
         mode: str,
         source: str,
         autosave: bool = True,
+        geometry_types: str | Iterable[str] | None = None,
     ) -> AnnotationSession:
         """Load an existing draft, or create empty state when no file exists."""
 
         path = Path(path)
         schema = _normalize_fields(fields)
-        annotations: Iterable[PolygonAnnotation] = ()
+        allowed_geometry_types = _normalize_geometry_types(geometry_types)
+        annotations: Iterable[VectorAnnotation] = ()
         if path.exists():
-            loaded = read_annotations_geojson(path, require_complete=False)
+            loaded = read_annotations_geojson(
+                path,
+                require_complete=False,
+                geometry_types=allowed_geometry_types,
+            )
             normalized = []
             for annotation in loaded:
                 properties = dict(annotation.properties)
@@ -290,7 +315,7 @@ class AnnotationSession:
                 properties.setdefault("mode", mode)
                 properties.setdefault("source", source)
                 normalized.append(
-                    PolygonAnnotation(annotation.geometry, annotation.instance_id, properties)
+                    VectorAnnotation(annotation.geometry, annotation.instance_id, properties)
                 )
             annotations = normalized
         return cls(
@@ -300,10 +325,11 @@ class AnnotationSession:
             source=source,
             annotations=annotations,
             autosave=autosave,
+            geometry_types=allowed_geometry_types,
         )
 
     @property
-    def annotations(self) -> tuple[PolygonAnnotation, ...]:
+    def annotations(self) -> tuple[VectorAnnotation, ...]:
         return tuple(self._annotations[key] for key in sorted(self._annotations))
 
     @property
@@ -318,35 +344,32 @@ class AnnotationSession:
 
     def add(
         self,
-        geometry: Polygon | MultiPolygon,
+        geometry: VectorGeometry,
         properties: Mapping[str, Any] | None = None,
         *,
         instance_id: str | None = None,
-    ) -> PolygonAnnotation:
+    ) -> VectorAnnotation:
         identifier = instance_id or self.new_instance_id()
         if identifier in self._annotations:
             raise ValueError(f"Duplicate annotation instance_id: {identifier}")
         values = self.draft_defaults()
         if properties:
             values.update(properties)
-        annotation = PolygonAnnotation(geometry, identifier, values)
+        annotation = VectorAnnotation(geometry, identifier, values)
         self._validate_annotation(annotation, require_complete=False)
         self._annotations[identifier] = annotation
         self._autosave()
         return annotation
 
-    def update_geometry(
-        self, instance_id: str, geometry: Polygon | MultiPolygon
-    ) -> PolygonAnnotation:
+    def update_geometry(self, instance_id: str, geometry: VectorGeometry) -> VectorAnnotation:
         current = self._get(instance_id)
-        updated = PolygonAnnotation(geometry, instance_id, current.properties)
+        updated = VectorAnnotation(geometry, instance_id, current.properties)
+        self._validate_annotation(updated, require_complete=False)
         self._annotations[instance_id] = updated
         self._autosave()
         return updated
 
-    def update_metadata(
-        self, instance_id: str, values: Mapping[str, Any]
-    ) -> PolygonAnnotation:
+    def update_metadata(self, instance_id: str, values: Mapping[str, Any]) -> VectorAnnotation:
         current = self._get(instance_id)
         unknown = set(values).difference(
             {field.name for field in self.fields} | set(self.fixed_properties)
@@ -358,7 +381,7 @@ class AnnotationSession:
                 raise ValueError(f"Property {name!r} is fixed to {expected!r}")
         properties = dict(current.properties)
         properties.update(values)
-        updated = PolygonAnnotation(current.geometry, instance_id, properties)
+        updated = VectorAnnotation(current.geometry, instance_id, properties)
         self._validate_annotation(updated, require_complete=False)
         self._annotations[instance_id] = updated
         self._autosave()
@@ -370,9 +393,9 @@ class AnnotationSession:
         self._autosave()
 
     def replace_annotations(
-        self, annotations: Iterable[PolygonAnnotation], *, save: bool | None = None
+        self, annotations: Iterable[VectorAnnotation], *, save: bool | None = None
     ) -> None:
-        replacement: dict[str, PolygonAnnotation] = {}
+        replacement: dict[str, VectorAnnotation] = {}
         for annotation in annotations:
             if annotation.instance_id in replacement:
                 raise ValueError(f"Duplicate annotation instance_id: {annotation.instance_id}")
@@ -395,6 +418,7 @@ class AnnotationSession:
             fields=self.fields,
             fixed_properties=self.fixed_properties,
             require_complete=False,
+            geometry_types=self.geometry_types,
         )
 
     def export_reviewed(
@@ -415,13 +439,17 @@ class AnnotationSession:
             fields=self.fields,
             fixed_properties=self.fixed_properties,
             require_complete=True,
+            geometry_types=self.geometry_types,
         )
 
-    def _validate_annotation(
-        self, annotation: PolygonAnnotation, *, require_complete: bool
-    ) -> None:
-        if not isinstance(annotation, PolygonAnnotation):
-            raise TypeError("annotations must contain PolygonAnnotation objects")
+    def _validate_annotation(self, annotation: VectorAnnotation, *, require_complete: bool) -> None:
+        if not isinstance(annotation, VectorAnnotation):
+            raise TypeError("annotations must contain VectorAnnotation objects")
+        _validate_geometry(
+            annotation.geometry,
+            f"Annotation {annotation.instance_id!r}",
+            geometry_types=self.geometry_types,
+        )
         _validate_properties(
             annotation.properties,
             self.fields,
@@ -430,7 +458,7 @@ class AnnotationSession:
             context=f"Annotation {annotation.instance_id!r}",
         )
 
-    def _get(self, instance_id: str) -> PolygonAnnotation:
+    def _get(self, instance_id: str) -> VectorAnnotation:
         try:
             return self._annotations[instance_id]
         except KeyError as error:
@@ -465,6 +493,23 @@ def _normalize_field_type(value_type: type | str) -> type:
     return value_type
 
 
+def _normalize_geometry_types(
+    geometry_types: str | Iterable[str] | None,
+) -> tuple[str, ...]:
+    if geometry_types is None:
+        return ("polygon",)
+    values = (geometry_types,) if isinstance(geometry_types, str) else tuple(geometry_types)
+    if not values:
+        raise ValueError("geometry_types must contain at least one geometry type")
+    unknown = set(values).difference(_GEOMETRY_TYPES)
+    if unknown:
+        raise ValueError(
+            f"Unsupported annotation geometry types: {sorted(unknown)!r}; "
+            f"expected values from {sorted(_GEOMETRY_TYPES)!r}"
+        )
+    return tuple(name for name in _GEOMETRY_TYPES if name in values)
+
+
 def _normalize_fixed_properties(values: Mapping[str, Any] | None) -> dict[str, Any]:
     fixed = {} if values is None else dict(values)
     _validate_json_object(fixed, "fixed_properties")
@@ -489,11 +534,23 @@ def _validate_properties(
             if require_complete and field.required:
                 raise ValueError(f"{context} required property {field.name!r} is incomplete")
             continue
-        _validate_field_value(field.name, value, field.value_type, field.choices)
+        _validate_field_value(
+            field.name,
+            value,
+            field.value_type,
+            field.choices,
+            field.minimum,
+            field.maximum,
+        )
 
 
 def _validate_field_value(
-    name: str, value: Any, value_type: type, choices: Sequence[Any]
+    name: str,
+    value: Any,
+    value_type: type,
+    choices: Sequence[Any],
+    minimum: int | float | None,
+    maximum: int | float | None,
 ) -> None:
     valid_type = isinstance(value, value_type)
     if value_type is int:
@@ -508,24 +565,75 @@ def _validate_field_value(
         raise ValueError(f"Annotation property {name!r} must be non-empty")
     if choices and value not in choices:
         raise ValueError(f"Annotation property {name!r} must be one of {list(choices)!r}")
+    if minimum is not None and value < minimum:
+        raise ValueError(f"Annotation property {name!r} must be at least {minimum!r}")
+    if maximum is not None and value > maximum:
+        raise ValueError(f"Annotation property {name!r} must be at most {maximum!r}")
 
 
-def _validate_geometry(geometry: Any, context: str) -> None:
-    if not isinstance(geometry, (Polygon, MultiPolygon)):
-        raise ValueError(f"{context} geometry must be a Polygon or MultiPolygon")
-    if geometry.is_empty or not geometry.is_valid or geometry.area <= 0:
-        raise ValueError(f"{context} has an empty, invalid, or zero-area geometry")
-    if not np.isfinite(np.asarray(geometry.bounds)).all():
+def _validate_field_bounds(
+    name: str,
+    value_type: type,
+    minimum: int | float | None,
+    maximum: int | float | None,
+) -> None:
+    for bound_name, bound in (("minimum", minimum), ("maximum", maximum)):
+        if bound is None:
+            continue
+        if value_type not in (int, float):
+            raise ValueError(
+                f"Annotation field {name!r} {bound_name} requires an int or float field"
+            )
+        if isinstance(bound, bool) or not isinstance(bound, (int, float)):
+            raise TypeError(f"Annotation field {name!r} {bound_name} must be numeric")
+        if isinstance(bound, float) and not math.isfinite(bound):
+            raise ValueError(f"Annotation field {name!r} {bound_name} must be finite")
+    if minimum is not None and maximum is not None and minimum > maximum:
+        raise ValueError(f"Annotation field {name!r} minimum must not exceed maximum")
+
+
+def _validate_geometry(
+    geometry: Any,
+    context: str,
+    *,
+    geometry_types: str | Iterable[str] | None = tuple(_GEOMETRY_TYPES),
+) -> None:
+    geometry_type = next(
+        (name for name, classes in _GEOMETRY_TYPES.items() if isinstance(geometry, classes)),
+        None,
+    )
+    if geometry_type is None:
+        raise ValueError(
+            f"{context} geometry must be a Point, MultiPoint, LineString, "
+            "MultiLineString, Polygon, or MultiPolygon"
+        )
+    allowed = _normalize_geometry_types(geometry_types)
+    if geometry_type not in allowed:
+        raise ValueError(
+            f"{context} geometry type {geometry_type!r} is not allowed; "
+            f"expected one of {list(allowed)!r}"
+        )
+    if geometry.is_empty:
+        raise ValueError(f"{context} has an empty geometry")
+    if not all(math.isfinite(value) for value in _coordinate_values(mapping(geometry))):
         raise ValueError(f"{context} has non-finite coordinates")
+    if not geometry.is_valid:
+        raise ValueError(f"{context} has an invalid geometry")
+    if geometry_type == "polygon" and geometry.area <= 0:
+        raise ValueError(f"{context} has a zero-area polygon geometry")
+    if geometry_type == "path" and geometry.length <= 0:
+        raise ValueError(f"{context} has a zero-length path geometry")
 
 
-def _napari_ring_to_xy(values: Any, name: str) -> np.ndarray:
-    ring = np.asarray(values, dtype=np.float64)
-    if ring.ndim != 2 or ring.shape[1] != 2 or len(ring) < 3:
-        raise ValueError(f"napari {name} must have shape (n, 2) with at least three points")
-    if not np.isfinite(ring).all():
-        raise ValueError(f"napari {name} coordinates must be finite")
-    return ring[:, ::-1]
+def _coordinate_values(geometry_mapping: Mapping[str, Any]) -> Iterable[float]:
+    values = geometry_mapping["coordinates"]
+    stack = [values]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, (int, float)):
+            yield value
+        else:
+            stack.extend(value)
 
 
 def _flatten_compatible_properties(raw: Mapping[str, Any]) -> dict[str, Any]:
@@ -551,8 +659,9 @@ def _validate_json_object(value: Mapping[str, Any], context: str) -> None:
         raise ValueError(f"{context} must contain finite JSON values") from error
 
 
-# Tool-neutral aliases; QuPath-specific compatibility APIs remain in bruegel.qupath.
-Annotation = PolygonAnnotation
+# Compatibility aliases; QuPath-specific APIs remain in bruegel.qupath.
+Annotation = VectorAnnotation
+PolygonAnnotation = VectorAnnotation
 read_annotation_geojson = read_annotations_geojson
 write_annotation_geojson = write_annotations_geojson
 
@@ -562,9 +671,8 @@ __all__ = [
     "AnnotationField",
     "AnnotationSession",
     "PolygonAnnotation",
+    "VectorAnnotation",
     "annotations_to_geojson",
-    "geometry_to_napari_yx",
-    "napari_yx_to_geometry",
     "read_annotation_geojson",
     "read_annotations_geojson",
     "validate_annotations_geojson",

@@ -23,7 +23,7 @@ dependencies = [
     "numcodecs",
     "numpy",
     "pandas",
-    "polyptich",
+    "polyptich @ https://github.com/zouter/polyptich/releases/download/v0.0.21/polyptich-0.0.21-py3-none-any.whl",
     "scanpy>=1.12,<1.13",
     "scipy",
     "shapely>=2",
@@ -42,17 +42,28 @@ readme = {file = "README.md", content-type = "text/markdown"}
 
 [project.optional-dependencies]
 annotation = [
-    "dask[array]",
-    "magicgui",
-    "napari[all]>=0.5",
+    "fastapi>=0.116",
+    "pillow>=11",
+    "pyarrow>=20",
+    "pydantic>=2.11",
+    "uvicorn>=0.35",
 ]
 dev = [
     "pytest",
 ]
 test = [
+    "fastapi>=0.116",
+    "httpx>=0.28",
+    "pillow>=11",
+    "pyarrow>=20",
+    "pydantic>=2.11",
     "pytest",
     "ruff",
+    "uvicorn>=0.35",
 ]
+
+[tool.setuptools.package-data]
+"bruegel.web" = ["assets/*"]
 
 [tool.setuptools_scm]
 
@@ -77,4 +88,5 @@ include = ['src/**/*.py']
 exclude = ['scripts/*']
 
 [project.scripts]
+bruegel = "bruegel.cli:main"
 convertor = "bruegel.render:convert"

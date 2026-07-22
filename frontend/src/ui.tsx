@@ -1,0 +1,61 @@
+import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
+
+export function Button({
+  active = false,
+  className = "",
+  tone = "default",
+  type = "button",
+  ...props
+}: ButtonHTMLAttributes<HTMLButtonElement> & {
+  active?: boolean;
+  tone?: "default" | "primary" | "danger";
+}) {
+  const classes = [
+    "pt-button",
+    tone !== "default" && `pt-button-${tone}`,
+    active && "pt-button-active",
+    className
+  ].filter(Boolean).join(" ");
+  return <button type={type} className={classes} {...props} />;
+}
+
+export function PanelHeader({ title, meta }: { title: string; meta?: ReactNode }) {
+  return (
+    <header className="pt-panel-header">
+      <h2 className="pt-panel-title">{title}</h2>
+      {meta}
+    </header>
+  );
+}
+
+export function Badge({
+  children,
+  tone = "default"
+}: {
+  children: ReactNode;
+  tone?: "default" | "success" | "warning" | "danger";
+}) {
+  return (
+    <span className={`pt-badge ${tone !== "default" ? `pt-badge-${tone}` : ""}`}>
+      {children}
+    </span>
+  );
+}
+
+export function Notice({
+  children,
+  tone = "default",
+  className = "",
+  ...props
+}: HTMLAttributes<HTMLDivElement> & {
+  tone?: "default" | "warning" | "danger";
+}) {
+  return (
+    <div
+      className={`pt-notice ${tone !== "default" ? `pt-notice-${tone}` : ""} ${className}`}
+      {...props}
+    >
+      {children}
+    </div>
+  );
+}

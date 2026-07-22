@@ -1,0 +1,1737 @@
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import io
+import json
+import math
+import os
+import secrets
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass
+from importlib.resources import files
+from pathlib import Path
+from pathlib import PurePosixPath
+from typing import Any, Callable, Iterator, Literal
+from urllib.parse import urlsplit
+
+import numpy as np
+from fastapi import FastAPI, Header, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.trustedhost import TrustedHostMiddleware
+
+from .annotations import (
+    annotations_to_geojson,
+    validate_annotations_geojson,
+    write_annotations_geojson,
+)
+from .annotation_projects import (
+    AnnotationProject,
+    ProjectCatalog,
+    ResolvedExpression,
+    ResolvedOverlay,
+    ResolvedVectorGroup,
+    discover_annotation_projects,
+)
+
+
+EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
+MAX_REQUEST_BYTES = 12 * 1024 * 1024
+TILE_SIZE = 512
+_MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
+_GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
+_OVERLAY_RENDERER_VERSION = 2
+_EXPRESSION_RENDERER_VERSION = 1
+_OVERLAY_CACHE_SIZE = 8
+_FEATURE_CACHE_SIZE = 32
+
+
+class ApiModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class ErrorBody(ApiModel):
+    code: str
+    message: str
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorResponse(ApiModel):
+    error: ErrorBody
+
+
+class ProjectSummary(ApiModel):
+    project_id: str
+    title: str
+    description: str
+    dataset_id: str
+    raster_count: int
+    overlay_count: int
+    expression_count: int
+    group_count: int
+    href: str
+
+
+class DashboardResponse(ApiModel):
+    projects: list[ProjectSummary]
+    csrf_token: str
+    restart_available: bool
+
+
+class RasterDescriptor(ApiModel):
+    raster_id: str
+    label: str
+    available: bool
+    width: int
+    height: int
+    level_count: int
+    level_shapes_cyx: list[list[int]]
+    channels: list[int]
+    visible: bool
+    opacity: float
+    tile_size: int
+    tile_url: str
+
+
+class OverlayDescriptor(ApiModel):
+    overlay_id: str
+    label: str
+    format: Literal["parquet", "npz"]
+    available: bool
+    visible: bool
+    opacity: float
+    tile_url: str
+
+
+class FieldDescriptor(ApiModel):
+    name: str
+    value_type: Literal["str", "int", "float", "bool"]
+    default: Any = None
+    choices: list[Any]
+    required: bool
+    minimum: int | float | None = None
+    maximum: int | float | None = None
+
+
+class GroupDescriptor(ApiModel):
+    group_id: str
+    label: str
+    geometry_types: list[Literal["polygon", "point", "path"]]
+    editable: bool
+    fields: list[FieldDescriptor]
+    fixed_properties: dict[str, Any]
+    reviewed_field: str | None
+    reviewed_value: Any = None
+    visible: bool
+    opacity: float
+    color: str
+    url: str
+    export_url: str | None
+    import_initial_url: str | None
+    initial_available: bool
+    initial_revision: str | None
+    draft_exists: bool
+
+
+class ExpressionNormalization(ApiModel):
+    method: Literal["log1p_library_size"] = "log1p_library_size"
+    layer: str
+    target_sum: float
+
+
+class ExpressionDescriptor(ApiModel):
+    expression_id: str
+    label: str
+    available: bool
+    diagnostics: list[str]
+    visible: bool
+    opacity: float
+    normalization: ExpressionNormalization | None
+    search_url: str
+    tile_url: str
+
+
+class ExpressionFeature(ApiModel):
+    feature_index: int
+    feature_id: str
+    feature_symbol: str | None = None
+    nonzero_count: int
+    default_vmin: float = 0.0
+    default_vmax: float
+
+
+class ExpressionSearchResponse(ApiModel):
+    expression_id: str
+    query: str
+    features: list[ExpressionFeature]
+
+
+class ProjectDescriptor(ApiModel):
+    schema_version: Literal[1] = 1
+    project_id: str
+    title: str
+    description: str
+    dataset_id: str
+    coordinate_system: str
+    coordinate_extent: list[float]
+    axis_convention: Literal["x_y"]
+    units: str
+    csrf_token: str
+    restart_available: bool
+    rasters: list[RasterDescriptor]
+    overlays: list[OverlayDescriptor]
+    expressions: list[ExpressionDescriptor]
+    groups: list[GroupDescriptor]
+
+
+class GroupPutRequest(ApiModel):
+    geojson: dict[str, Any]
+
+
+class GroupResponse(ApiModel):
+    group_id: str
+    editable: bool
+    origin: Literal["draft", "reviewed", "generated_initial", "empty"]
+    revision: str
+    initial_available: bool
+    initial_revision: str | None
+    draft_exists: bool
+    geojson: dict[str, Any]
+
+
+class GroupWriteResponse(ApiModel):
+    group_id: str
+    revision: str
+    geojson: dict[str, Any]
+
+
+class ExportResponse(ApiModel):
+    group_id: str
+    source_revision: str
+    export_revision: str
+    exported_features: int
+
+
+class BackendError(Exception):
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.status_code = status_code
+        self.details = details or {}
+
+
+@dataclass(frozen=True)
+class _CurrentGroup:
+    payload: dict[str, Any]
+    origin: Literal["draft", "reviewed", "generated_initial", "empty"]
+    revision: str
+
+
+@dataclass(frozen=True)
+class _ExpressionCache:
+    identity: str
+    completion: dict[str, Any]
+    coordinates_yx: Any
+    data: Any
+    indices: Any
+    indptr: Any
+    features: tuple[ExpressionFeature, ...]
+
+
+class FilesystemGroupStore:
+    """Bruegel-owned, optimistic and project-locked GeoJSON persistence."""
+
+    def current(self, project: AnnotationProject, group: ResolvedVectorGroup) -> _CurrentGroup:
+        for origin, path in (
+            ("draft", group.draft_path),
+            ("reviewed", group.reviewed_path),
+            ("generated_initial", group.generated_initial_path),
+        ):
+            if path is not None:
+                _assert_runtime_path(project, path)
+            if path is not None and path.is_file():
+                payload = _read_json_object(path)
+                normalized = self._normalize(group, payload, require_complete=False)
+                return _CurrentGroup(normalized, origin, canonical_revision(normalized))
+        normalized = self._normalize(group, EMPTY_GEOJSON, require_complete=False)
+        return _CurrentGroup(normalized, "empty", canonical_revision(normalized))
+
+    def save(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        payload: dict[str, Any],
+        expected_revision: str,
+    ) -> _CurrentGroup:
+        if not group.config.editable or group.draft_path is None:
+            raise BackendError(
+                "annotation_group_read_only",
+                f"Annotation group {group.config.group_id!r} is read-only.",
+                status_code=409,
+            )
+        with self._project_lock(project):
+            current = self.current(project, group)
+            self._check_revision(group, expected_revision, current.revision)
+            try:
+                annotations = validate_annotations_geojson(
+                    payload,
+                    fields=group.fields,
+                    fixed_properties=group.config.fixed_properties,
+                    require_complete=False,
+                    geometry_types=group.config.geometry_types,
+                )
+                _assert_runtime_path(project, group.draft_path)
+                write_annotations_geojson(
+                    annotations,
+                    group.draft_path,
+                    fields=group.fields,
+                    fixed_properties=group.config.fixed_properties,
+                    require_complete=False,
+                    geometry_types=group.config.geometry_types,
+                )
+            except (TypeError, ValueError, OSError) as error:
+                raise BackendError("annotation_invalid", str(error), status_code=422) from error
+            saved = self.current(project, group)
+            return _CurrentGroup(saved.payload, "draft", saved.revision)
+
+    def import_initial(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        expected_revision: str,
+    ) -> _CurrentGroup:
+        initial = group.generated_initial_path
+        destination = group.draft_path
+        if not group.config.editable or initial is None or destination is None:
+            raise BackendError(
+                "annotation_initial_unavailable",
+                f"Annotation group {group.config.group_id!r} has no generated initial draft.",
+                status_code=409,
+            )
+        with self._project_lock(project):
+            _assert_runtime_path(project, initial)
+            _assert_runtime_path(project, destination)
+            if destination.exists():
+                raise BackendError(
+                    "annotation_draft_exists",
+                    f"Annotation group {group.config.group_id!r} already has a draft.",
+                    status_code=409,
+                )
+            if not initial.is_file():
+                raise BackendError(
+                    "annotation_initial_unavailable",
+                    f"Generated initial draft is unavailable for {group.config.group_id!r}.",
+                    status_code=409,
+                )
+            current_revision = _sha256_file(initial)
+            if current_revision != expected_revision:
+                raise BackendError(
+                    "annotation_initial_revision_conflict",
+                    f"Generated initial draft for {group.config.group_id!r} changed.",
+                    status_code=412,
+                    details={
+                        "group_id": group.config.group_id,
+                        "expected_revision": expected_revision,
+                        "current_revision": current_revision,
+                    },
+                )
+            try:
+                payload = _read_json_object(initial)
+                annotations = validate_annotations_geojson(
+                    payload,
+                    fields=group.fields,
+                    fixed_properties=group.config.fixed_properties,
+                    require_complete=True,
+                    geometry_types=group.config.geometry_types,
+                )
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                staging = destination.with_name(
+                    f".{destination.name}.{secrets.token_hex(8)}.initial"
+                )
+                try:
+                    write_annotations_geojson(
+                        annotations,
+                        staging,
+                        fields=group.fields,
+                        fixed_properties=group.config.fixed_properties,
+                        require_complete=True,
+                        geometry_types=group.config.geometry_types,
+                    )
+                    try:
+                        os.link(staging, destination)
+                    except FileExistsError as error:
+                        raise BackendError(
+                            "annotation_draft_exists",
+                            f"Annotation group {group.config.group_id!r} already has a draft.",
+                            status_code=409,
+                        ) from error
+                finally:
+                    if staging.exists():
+                        staging.unlink()
+            except BackendError:
+                raise
+            except (TypeError, ValueError, OSError) as error:
+                raise BackendError(
+                    "annotation_initial_invalid", str(error), status_code=422
+                ) from error
+            return self.current(project, group)
+
+    def export(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        expected_revision: str,
+    ) -> ExportResponse:
+        if not group.config.editable or group.export_path is None:
+            raise BackendError(
+                "annotation_group_read_only",
+                f"Annotation group {group.config.group_id!r} cannot be exported.",
+                status_code=409,
+            )
+        with self._project_lock(project):
+            current = self.current(project, group)
+            self._check_revision(group, expected_revision, current.revision)
+            try:
+                annotations = validate_annotations_geojson(
+                    current.payload,
+                    fields=group.fields,
+                    fixed_properties=group.config.fixed_properties,
+                    require_complete=False,
+                    geometry_types=group.config.geometry_types,
+                )
+                if group.config.reviewed_field is not None:
+                    annotations = tuple(
+                        annotation
+                        for annotation in annotations
+                        if annotation.properties.get(group.config.reviewed_field)
+                        == group.config.reviewed_value
+                    )
+                if not annotations and not group.config.allow_empty_export:
+                    raise ValueError("reviewed export contains no accepted annotations")
+                exported = annotations_to_geojson(
+                    annotations,
+                    fields=group.fields,
+                    fixed_properties=group.config.fixed_properties,
+                    require_complete=True,
+                    geometry_types=group.config.geometry_types,
+                )
+                self._stage_export(project, group, annotations)
+            except (TypeError, ValueError, OSError) as error:
+                raise BackendError(
+                    "annotation_export_invalid", str(error), status_code=422
+                ) from error
+            return ExportResponse(
+                group_id=group.config.group_id,
+                source_revision=current.revision,
+                export_revision=canonical_revision(exported),
+                exported_features=len(exported["features"]),
+            )
+
+    def _normalize(
+        self,
+        group: ResolvedVectorGroup,
+        payload: dict[str, Any],
+        *,
+        require_complete: bool,
+    ) -> dict[str, Any]:
+        try:
+            annotations = validate_annotations_geojson(
+                payload,
+                fields=group.fields,
+                fixed_properties=group.config.fixed_properties,
+                require_complete=require_complete,
+                geometry_types=group.config.geometry_types,
+            )
+            return annotations_to_geojson(
+                annotations,
+                fields=group.fields,
+                fixed_properties=group.config.fixed_properties,
+                require_complete=require_complete,
+                geometry_types=group.config.geometry_types,
+            )
+        except (TypeError, ValueError) as error:
+            raise BackendError("annotation_invalid", str(error), status_code=422) from error
+
+    def _stage_export(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        annotations: Any,
+    ) -> None:
+        destination = group.export_path
+        assert destination is not None
+        _assert_runtime_path(project, destination)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        staging = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.staged")
+        try:
+            write_annotations_geojson(
+                annotations,
+                staging,
+                fields=group.fields,
+                fixed_properties=group.config.fixed_properties,
+                require_complete=True,
+                geometry_types=group.config.geometry_types,
+            )
+            _assert_runtime_path(project, destination)
+            os.replace(staging, destination)
+        finally:
+            if staging.exists():
+                staging.unlink()
+
+    @staticmethod
+    def _check_revision(
+        group: ResolvedVectorGroup, expected_revision: str, current_revision: str
+    ) -> None:
+        if expected_revision != current_revision:
+            raise BackendError(
+                "annotation_revision_conflict",
+                f"Annotation group {group.config.group_id!r} changed since it was loaded.",
+                status_code=412,
+                details={
+                    "group_id": group.config.group_id,
+                    "expected_revision": expected_revision,
+                    "current_revision": current_revision,
+                },
+            )
+
+    @contextmanager
+    def _project_lock(self, project: AnnotationProject) -> Iterator[None]:
+        _assert_runtime_path(project, project.output_path)
+        project.output_path.mkdir(parents=True, exist_ok=True)
+        lock_path = project.output_path / ".bruegel.lock"
+        try:
+            descriptor = os.open(
+                lock_path,
+                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                0o600,
+            )
+        except OSError as error:
+            raise BackendError(
+                "annotation_path_unsafe",
+                f"Cannot safely open project lock {lock_path}.",
+                status_code=409,
+            ) from error
+        try:
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                raise BackendError(
+                    "annotation_project_busy",
+                    f"Annotation project {project.project_id!r} is currently being written.",
+                    status_code=409,
+                ) from error
+            yield
+        finally:
+            fcntl.flock(descriptor, fcntl.LOCK_UN)
+            os.close(descriptor)
+
+
+def canonical_revision(payload: dict[str, Any]) -> str:
+    canonical = json.dumps(
+        payload,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def create_annotation_app(
+    roots: list[str | Path] | None = None,
+    *,
+    catalog: ProjectCatalog | None = None,
+    max_request_bytes: int = MAX_REQUEST_BYTES,
+    allowed_hosts: list[str] | None = None,
+    external_origin: str | None = None,
+    restart_callback: Callable[[], None] | None = None,
+    proxy_prefix: str = "",
+) -> FastAPI:
+    if catalog is None:
+        catalog = discover_annotation_projects(list(roots or []))
+    csrf_token = secrets.token_urlsafe(32)
+    store = FilesystemGroupStore()
+    overlay_cache: OrderedDict[
+        tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
+    ] = OrderedDict()
+    feature_cache: OrderedDict[
+        tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
+    ] = OrderedDict()
+    app = FastAPI(title="Bruegel annotations", version="1")
+    app.add_middleware(
+        TrustedHostMiddleware,
+        allowed_hosts=allowed_hosts or ["127.0.0.1", "localhost", "[::1]", "testserver"],
+    )
+    app.state.csrf_token = csrf_token
+    app.state.catalog = catalog
+    app.state.external_origin = _normalize_external_origin(external_origin)
+    normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
+
+    @app.middleware("http")
+    async def request_guards(request: Request, call_next):
+        length = request.headers.get("content-length")
+        if length is not None:
+            try:
+                too_large = int(length) > max_request_bytes
+            except ValueError:
+                too_large = True
+            if too_large:
+                return _secure_response(
+                    _error_response(
+                        BackendError(
+                            "request_too_large",
+                            f"Request bodies are limited to {max_request_bytes} bytes.",
+                            status_code=413,
+                        )
+                    )
+                )
+        if request.method in _MUTATING_METHODS:
+            if request.headers.get("X-Bruegel-CSRF") != csrf_token:
+                return _secure_response(
+                    _error_response(
+                        BackendError(
+                            "csrf_invalid", "Missing or invalid CSRF token.", status_code=403
+                        )
+                    )
+                )
+            origin = request.headers.get("origin")
+            if origin is not None and not _same_origin(
+                request, origin, external_origin=app.state.external_origin
+            ):
+                return _secure_response(
+                    _error_response(
+                        BackendError(
+                            "origin_invalid",
+                            "Cross-origin annotation writes are not allowed.",
+                            status_code=403,
+                        )
+                    )
+                )
+            chunks = bytearray()
+            async for chunk in request.stream():
+                chunks.extend(chunk)
+                if len(chunks) > max_request_bytes:
+                    return _secure_response(
+                        _error_response(
+                            BackendError(
+                                "request_too_large",
+                                f"Request bodies are limited to {max_request_bytes} bytes.",
+                                status_code=413,
+                            )
+                        )
+                    )
+            request._body = bytes(chunks)
+        response = await call_next(request)
+        return _secure_response(response)
+
+    @app.exception_handler(BackendError)
+    async def backend_error_handler(_request: Request, error: BackendError):
+        return _error_response(error)
+
+    @app.exception_handler(RequestValidationError)
+    async def request_validation_handler(_request: Request, error: RequestValidationError):
+        return _error_response(
+            BackendError(
+                "request_invalid",
+                "The request does not match the API schema.",
+                status_code=422,
+                details={"errors": jsonable_encoder(error.errors())},
+            )
+        )
+
+    @app.get("/healthz")
+    def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post("/api/v1/restart")
+    def restart() -> dict[str, bool]:
+        if restart_callback is None:
+            raise BackendError("restart_disabled", "Server restart is disabled.", status_code=409)
+        restart_callback()
+        return {"restarting": True}
+
+    @app.get("/api/v1/annotations", response_model=DashboardResponse)
+    def dashboard() -> DashboardResponse:
+        rows = [
+            ProjectSummary(
+                project_id=project.project_id,
+                title=project.config.title,
+                description=project.config.description,
+                dataset_id=project.config.dataset_id,
+                raster_count=len(project.rasters),
+                overlay_count=len(project.overlays),
+                expression_count=len(project.expressions),
+                group_count=len(project.groups),
+                href=f"{normalized_prefix}/annotations/{project.project_id}/",
+            )
+            for project in catalog
+        ]
+        return DashboardResponse(
+            projects=rows,
+            csrf_token=csrf_token,
+            restart_available=restart_callback is not None,
+        )
+
+    @app.get("/api/v1/annotations/{project_id}", response_model=ProjectDescriptor)
+    def project_descriptor(project_id: str, request: Request) -> Response:
+        project = _project(catalog, project_id)
+        descriptor = _describe_project(
+            project,
+            csrf_token,
+            restart_available=restart_callback is not None,
+            proxy_prefix=normalized_prefix,
+        )
+        etag = canonical_revision(descriptor.model_dump(mode="json"))
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return JSONResponse(
+            descriptor.model_dump(mode="json"),
+            headers={"ETag": f'"{etag}"', "Cache-Control": "no-store"},
+        )
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/groups/{group_id}",
+        response_model=GroupResponse,
+    )
+    def get_group(project_id: str, group_id: str, request: Request) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        current = store.current(project, group)
+        initial_revision = _initial_revision(project, group)
+        if _etag_matches(request, current.revision):
+            return Response(status_code=304, headers={"ETag": f'"{current.revision}"'})
+        payload = GroupResponse(
+            group_id=group_id,
+            editable=group.config.editable,
+            origin=current.origin,
+            revision=current.revision,
+            initial_available=initial_revision is not None,
+            initial_revision=initial_revision,
+            draft_exists=bool(group.draft_path and group.draft_path.is_file()),
+            geojson=current.payload,
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{current.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.put(
+        "/api/v1/annotations/{project_id}/groups/{group_id}",
+        response_model=GroupWriteResponse,
+    )
+    def put_group(
+        project_id: str,
+        group_id: str,
+        body: GroupPutRequest,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        saved = store.save(project, group, body.geojson, _expected_revision(if_match))
+        payload = GroupWriteResponse(
+            group_id=group_id, revision=saved.revision, geojson=saved.payload
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        "/api/v1/annotations/{project_id}/groups/{group_id}/draft/import-initial",
+        response_model=GroupWriteResponse,
+    )
+    def import_initial_group(
+        project_id: str,
+        group_id: str,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        saved = store.import_initial(project, group, _expected_revision(if_match))
+        payload = GroupWriteResponse(
+            group_id=group_id, revision=saved.revision, geojson=saved.payload
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        "/api/v1/annotations/{project_id}/groups/{group_id}/export",
+        response_model=ExportResponse,
+    )
+    def export_group(
+        project_id: str,
+        group_id: str,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        result = store.export(project, group, _expected_revision(if_match))
+        return JSONResponse(
+            result.model_dump(mode="json"),
+            headers={"ETag": f'"{result.export_revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/v1/annotations/{project_id}/rasters/{raster_id}/{z}/{x}/{y}.jpg")
+    def raster_tile(
+        project_id: str, raster_id: str, z: int, x: int, y: int, request: Request
+    ) -> Response:
+        project = _project(catalog, project_id)
+        try:
+            raster = project.raster(raster_id)
+        except KeyError as error:
+            raise BackendError(
+                "annotation_raster_not_found", "Unknown raster.", status_code=404
+            ) from error
+        _assert_runtime_path(project, raster.path)
+        if not raster.path.is_dir():
+            raise BackendError(
+                "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
+            )
+        etag = _asset_etag(
+            raster.path,
+            {
+                "renderer": "jpeg-raster-v1",
+                "tile_size": TILE_SIZE,
+                "quality": 88,
+                "channels": raster.config.channels,
+                "tile": [z, x, y],
+            },
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        tile = _read_raster_tile(raster.path, raster.config.channels, z=z, x=x, y=y)
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/jpeg",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=86400"},
+        )
+
+    @app.get("/api/v1/annotations/{project_id}/overlays/{overlay_id}/{z}/{x}/{y}.png")
+    def overlay_tile(
+        project_id: str, overlay_id: str, z: int, x: int, y: int, request: Request
+    ) -> Response:
+        project = _project(catalog, project_id)
+        try:
+            overlay = project.overlay(overlay_id)
+        except KeyError as error:
+            raise BackendError(
+                "annotation_overlay_not_found", "Unknown overlay.", status_code=404
+            ) from error
+        _assert_runtime_path(project, overlay.path)
+        if not overlay.path.is_file():
+            raise BackendError(
+                "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
+            )
+        key = _overlay_cache_key(overlay)
+        loaded = overlay_cache.get(key)
+        if loaded is None:
+            try:
+                loaded = _load_overlay(overlay)
+            except BackendError:
+                raise
+            except Exception as error:
+                raise BackendError(
+                    "annotation_overlay_invalid",
+                    f"Cannot read overlay {overlay.config.overlay_id!r}: {error}",
+                    status_code=422,
+                ) from error
+            overlay_cache[key] = loaded
+            if len(overlay_cache) > _OVERLAY_CACHE_SIZE:
+                overlay_cache.popitem(last=False)
+        else:
+            overlay_cache.move_to_end(key)
+        value_range = loaded[3]
+        etag = _asset_etag(
+            overlay.path,
+            {
+                "renderer": f"point-overlay-v{_OVERLAY_RENDERER_VERSION}",
+                "tile_size": TILE_SIZE,
+                "selectors": _overlay_selectors(overlay),
+                "configured_range": [overlay.config.minimum, overlay.config.maximum],
+                "resolved_range": list(value_range),
+                "tile": [z, x, y],
+            },
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        dimensions = _project_dimensions(project)
+        tile = _render_overlay_tile(*loaded, dimensions=dimensions, z=z, x=x, y=y)
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/png",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/features",
+        response_model=ExpressionSearchResponse,
+    )
+    def expression_search(
+        project_id: str,
+        expression_id: str,
+        q: str = Query(min_length=1, max_length=256),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> ExpressionSearchResponse:
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        query = q.casefold()
+        matches: list[tuple[int, str, int, ExpressionFeature]] = []
+        for feature in cache.features:
+            fields = [feature.feature_id]
+            if feature.feature_symbol is not None:
+                fields.append(feature.feature_symbol)
+            folded = [value.casefold() for value in fields]
+            if query in folded:
+                rank = 0
+            elif any(value.startswith(query) for value in folded):
+                rank = 1
+            elif any(query in value for value in folded):
+                rank = 2
+            else:
+                continue
+            label = (feature.feature_symbol or feature.feature_id).casefold()
+            matches.append((rank, label, feature.feature_index, feature))
+        matches.sort(key=lambda item: item[:3])
+        return ExpressionSearchResponse(
+            expression_id=expression_id,
+            query=q,
+            features=[item[3] for item in matches[:limit]],
+        )
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/features/"
+        "{feature_index}/{z}/{x}/{y}.png"
+    )
+    def expression_tile(
+        project_id: str,
+        expression_id: str,
+        feature_index: int,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        vmin: float | None = Query(default=None),
+        vmax: float | None = Query(default=None),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        if not 0 <= feature_index < len(cache.features):
+            raise BackendError(
+                "annotation_expression_feature_not_found",
+                "Unknown expression feature index.",
+                status_code=404,
+            )
+        key = (cache.identity, feature_index)
+        loaded = feature_cache.get(key)
+        if loaded is None:
+            loaded = _load_expression_column(cache, feature_index)
+            feature_cache[key] = loaded
+            if len(feature_cache) > _FEATURE_CACHE_SIZE:
+                feature_cache.popitem(last=False)
+        else:
+            feature_cache.move_to_end(key)
+        if (vmin is None) != (vmax is None):
+            raise BackendError(
+                "annotation_expression_range_invalid",
+                "Expression tiles require both vmin and vmax when either is supplied.",
+                status_code=422,
+            )
+        value_range = loaded[3]
+        if vmin is not None and vmax is not None:
+            if not np.isfinite(vmin) or not np.isfinite(vmax) or vmax <= vmin:
+                raise BackendError(
+                    "annotation_expression_range_invalid",
+                    "Expression tile vmax must be finite and greater than vmin.",
+                    status_code=422,
+                )
+            value_range = (float(vmin), float(vmax))
+        rendered = (loaded[0], loaded[1], loaded[2], value_range)
+        etag = _identity_etag(
+            {
+                "cache_identity": cache.identity,
+                "renderer": f"expression-point-v{_EXPRESSION_RENDERER_VERSION}",
+                "tile_size": TILE_SIZE,
+                "feature_index": feature_index,
+                "range": list(value_range),
+                "zero_transparent": True,
+                "tile": [z, x, y],
+            }
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        tile = _render_overlay_tile(
+            *rendered,
+            dimensions=_project_dimensions(project),
+            z=z,
+            x=x,
+            y=y,
+            zero_transparent=True,
+        )
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/png",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/")
+    @app.get("/annotations/")
+    @app.get("/annotations/{project_id}/")
+    def frontend(project_id: str = "") -> HTMLResponse:
+        if project_id:
+            _project(catalog, project_id)
+        return HTMLResponse(_frontend_html(project_id, csrf_token, normalized_prefix))
+
+    @app.get("/assets/{asset_path:path}")
+    def frontend_asset(asset_path: str) -> FileResponse:
+        relative = PurePosixPath(asset_path)
+        if (
+            not asset_path
+            or relative.is_absolute()
+            or any(part in {"", ".", ".."} for part in relative.parts)
+            or "\\" in asset_path
+        ):
+            raise BackendError("asset_not_found", "Unknown asset.", status_code=404)
+        if relative == PurePosixPath("polyptich-ui.css"):
+            resource = files("polyptich.www").joinpath("static", "polyptich-ui.css")
+        else:
+            resource = files("bruegel.web").joinpath("assets", *relative.parts)
+        if not resource.is_file():
+            raise BackendError("asset_not_found", "Unknown asset.", status_code=404)
+        return FileResponse(str(resource))
+
+    return app
+
+
+def _describe_project(
+    project: AnnotationProject,
+    csrf_token: str,
+    *,
+    restart_available: bool = False,
+    proxy_prefix: str = "",
+) -> ProjectDescriptor:
+    api_root = f"{proxy_prefix}/api/v1/annotations/{project.project_id}"
+    rasters = []
+    for raster in project.rasters:
+        _assert_runtime_path(project, raster.path)
+        available = raster.path.is_dir()
+        height, width, shapes = (0, 0, [])
+        channels = list(raster.config.channels or [])
+        if available:
+            height, width, shapes = _raster_dimensions(raster.path)
+            channel_count = shapes[0][0]
+            channels = raster.config.channels or list(range(min(channel_count, 3)))
+            if max(channels) >= channel_count:
+                raise BackendError(
+                    "annotation_raster_invalid",
+                    f"Raster {raster.config.raster_id!r} selects a missing channel.",
+                    status_code=422,
+                )
+        rasters.append(
+            RasterDescriptor(
+                raster_id=raster.config.raster_id,
+                label=raster.config.label or raster.config.raster_id.replace("_", " ").title(),
+                available=available,
+                width=width,
+                height=height,
+                level_count=len(shapes),
+                level_shapes_cyx=shapes,
+                channels=channels,
+                visible=raster.config.visible,
+                opacity=raster.config.opacity,
+                tile_size=TILE_SIZE,
+                tile_url=(
+                    f"{api_root}/rasters/"
+                    f"{raster.config.raster_id}/{{z}}/{{x}}/{{y}}.jpg"
+                ),
+            )
+        )
+    overlays = []
+    for overlay in project.overlays:
+        _assert_runtime_path(project, overlay.path)
+        overlays.append(
+            OverlayDescriptor(
+                overlay_id=overlay.config.overlay_id,
+                label=overlay.config.label or overlay.config.overlay_id.replace("_", " ").title(),
+                format=overlay.config.format,
+                available=overlay.path.is_file(),
+                visible=overlay.config.visible,
+                opacity=overlay.config.opacity,
+                tile_url=(
+                    f"{api_root}/overlays/"
+                    f"{overlay.config.overlay_id}/{{z}}/{{x}}/{{y}}.png"
+                ),
+            )
+        )
+    expressions = []
+    for expression in project.expressions:
+        available, diagnostics, normalization = _expression_status(project, expression)
+        config = expression.config
+        expressions.append(
+            ExpressionDescriptor(
+                expression_id=config.expression_id,
+                label=config.label,
+                available=available,
+                diagnostics=diagnostics,
+                visible=config.visible,
+                opacity=config.opacity,
+                normalization=normalization,
+                search_url=(
+                    f"{api_root}/expressions/"
+                    f"{config.expression_id}/features"
+                ),
+                tile_url=(
+                    f"{api_root}/expressions/"
+                    f"{config.expression_id}/features/{{feature_index}}/{{z}}/{{x}}/{{y}}.png"
+                ),
+            )
+        )
+    groups = []
+    for index, group in enumerate(project.groups):
+        config = group.config
+        initial_revision = _initial_revision(project, group)
+        groups.append(
+            GroupDescriptor(
+                group_id=config.group_id,
+                label=config.label or config.group_id.replace("_", " ").title(),
+                geometry_types=list(config.geometry_types),
+                editable=config.editable,
+                fields=[
+                    FieldDescriptor(
+                        name=field.name,
+                        value_type=field.value_type,
+                        default=field.default,
+                        choices=list(field.choices),
+                        required=field.required,
+                        minimum=field.minimum,
+                        maximum=field.maximum,
+                    )
+                    for field in config.fields
+                ],
+                fixed_properties=dict(config.fixed_properties),
+                reviewed_field=config.reviewed_field,
+                reviewed_value=config.reviewed_value,
+                visible=config.visible,
+                opacity=config.opacity
+                if config.opacity is not None
+                else (0.72 if config.editable else 0.42),
+                color=config.color or _GROUP_COLORS[index % len(_GROUP_COLORS)],
+                url=f"{api_root}/groups/{config.group_id}",
+                export_url=(
+                    f"{api_root}/groups/{config.group_id}/export"
+                    if config.editable
+                    else None
+                ),
+                import_initial_url=(
+                    f"{api_root}/groups/{config.group_id}/"
+                    "draft/import-initial"
+                    if config.editable and group.generated_initial_path is not None
+                    else None
+                ),
+                initial_available=initial_revision is not None,
+                initial_revision=initial_revision,
+                draft_exists=bool(group.draft_path and group.draft_path.is_file()),
+            )
+        )
+    config = project.config
+    return ProjectDescriptor(
+        project_id=config.project_id,
+        title=config.title,
+        description=config.description,
+        dataset_id=config.dataset_id,
+        coordinate_system=f"full-resolution {config.units} (x, y)",
+        coordinate_extent=list(config.coordinate_extent),
+        axis_convention=config.axis_convention,
+        units=config.units,
+        csrf_token=csrf_token,
+        restart_available=restart_available,
+        rasters=rasters,
+        overlays=overlays,
+        expressions=expressions,
+        groups=groups,
+    )
+
+
+def _project(catalog: ProjectCatalog, project_id: str) -> AnnotationProject:
+    try:
+        return catalog.get(project_id)
+    except KeyError as error:
+        raise BackendError(
+            "annotation_project_not_found", f"Unknown project {project_id!r}.", status_code=404
+        ) from error
+
+
+def _group(project: AnnotationProject, group_id: str) -> ResolvedVectorGroup:
+    try:
+        return project.group(group_id)
+    except KeyError as error:
+        raise BackendError(
+            "annotation_group_not_found", f"Unknown group {group_id!r}.", status_code=404
+        ) from error
+
+
+def _expression(project: AnnotationProject, expression_id: str) -> ResolvedExpression:
+    try:
+        return project.expression(expression_id)
+    except KeyError as error:
+        raise BackendError(
+            "annotation_expression_not_found", "Unknown expression layer.", status_code=404
+        ) from error
+
+
+def _expected_revision(value: str | None) -> str:
+    if value is None:
+        raise BackendError(
+            "annotation_revision_required", "Annotation writes require If-Match.", status_code=428
+        )
+    revision = value.strip()
+    if revision.startswith("W/") or revision == "*":
+        raise BackendError(
+            "annotation_revision_invalid",
+            "If-Match must contain one strong revision.",
+            status_code=400,
+        )
+    revision = revision.removeprefix('"').removesuffix('"')
+    if len(revision) != 64 or any(character not in "0123456789abcdef" for character in revision):
+        raise BackendError(
+            "annotation_revision_invalid", "If-Match is not a SHA256 revision.", status_code=400
+        )
+    return revision
+
+
+def _same_origin(request: Request, origin: str, *, external_origin: str | None) -> bool:
+    parsed = urlsplit(origin)
+    expected = urlsplit(external_origin or str(request.base_url))
+    return (
+        parsed.scheme in {"http", "https"}
+        and parsed.path in {"", "/"}
+        and not parsed.query
+        and not parsed.fragment
+        and parsed.scheme == expected.scheme
+        and parsed.netloc == expected.netloc
+    )
+
+
+def _normalize_external_origin(value: str | None) -> str | None:
+    if value is None:
+        return None
+    parsed = urlsplit(value.rstrip("/"))
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.netloc
+        or parsed.path not in {"", "/"}
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("external_origin must be an http(s) origin without a path")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _error_response(error: BackendError) -> JSONResponse:
+    payload = ErrorResponse(
+        error=ErrorBody(code=error.code, message=str(error), details=error.details)
+    )
+    return JSONResponse(payload.model_dump(mode="json"), status_code=error.status_code)
+
+
+def _secure_response(response: Response) -> Response:
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
+        "script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+        "frame-ancestors 'none'",
+    )
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+    return response
+
+
+def _etag_matches(request: Request, revision: str) -> bool:
+    return request.headers.get("if-none-match") == f'"{revision}"'
+
+
+def _read_json_object(path: Path) -> dict[str, Any]:
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise BackendError(
+            "annotation_invalid", f"Cannot read {path}: {error}", status_code=422
+        ) from error
+    if not isinstance(payload, dict):
+        raise BackendError(
+            "annotation_invalid", f"GeoJSON must be an object: {path}", status_code=422
+        )
+    return payload
+
+
+def _assert_runtime_path(project: AnnotationProject, path: Path) -> None:
+    root = project.root.resolve()
+    if not path.resolve(strict=False).is_relative_to(root):
+        raise BackendError(
+            "annotation_path_unsafe", "Annotation path escaped its root.", status_code=409
+        )
+    current = root
+    for part in path.relative_to(root).parts:
+        current /= part
+        if current.is_symlink():
+            raise BackendError(
+                "annotation_path_unsafe",
+                "Annotation paths must not traverse symlinks.",
+                status_code=409,
+            )
+
+
+def _initial_revision(project: AnnotationProject, group: ResolvedVectorGroup) -> str | None:
+    path = group.generated_initial_path
+    if path is None:
+        return None
+    _assert_runtime_path(project, path)
+    return _sha256_file(path) if path.is_file() else None
+
+
+def _expression_status(
+    project: AnnotationProject, expression: ResolvedExpression
+) -> tuple[bool, list[str], ExpressionNormalization | None]:
+    try:
+        cache = _load_expression_cache(project, expression)
+    except BackendError as error:
+        return False, [str(error)], None
+    parameters = cache.completion["parameters"]
+    return (
+        True,
+        [],
+        ExpressionNormalization(
+            layer=parameters["layer"], target_sum=float(parameters["target_sum"])
+        ),
+    )
+
+
+def _load_expression_cache(
+    project: AnnotationProject, expression: ResolvedExpression
+) -> _ExpressionCache:
+    import pyarrow.parquet as pq
+    import zarr
+
+    path = expression.cache_path
+    _assert_runtime_path(project, path)
+    completion_path = path / ".complete.json"
+    if not completion_path.is_file():
+        raise BackendError(
+            "annotation_expression_unavailable",
+            f"Expression cache {expression.config.expression_id!r} is missing or incomplete.",
+            status_code=404,
+        )
+    try:
+        completion_bytes = completion_path.read_bytes()
+        completion = json.loads(completion_bytes)
+        if not isinstance(completion, dict) or completion.get("schema_version") != 2:
+            raise ValueError("unsupported completion schema")
+        parameters = completion["parameters"]
+        dimensions = completion["dimensions"]
+        observation_count = int(dimensions["observations"])
+        feature_count = int(dimensions["features"])
+        if (
+            parameters.get("normalization") != "log1p(count / library_size * target_sum)"
+            or not isinstance(parameters.get("layer"), str)
+            or float(parameters.get("target_sum")) <= 0
+            or observation_count < 0
+            or feature_count < 0
+        ):
+            raise ValueError("invalid completion metadata")
+        root = zarr.open_group(str(path), mode="r")
+        coordinates = root["coordinates_yx"]
+        data = root["data"]
+        indices = root["indices"]
+        indptr = root["indptr"]
+        if coordinates.shape != (observation_count, 2):
+            raise ValueError("coordinate dimensions do not match completion metadata")
+        if len(data) != len(indices) or len(indptr) != feature_count + 1:
+            raise ValueError("CSC array dimensions do not match completion metadata")
+        table = pq.read_table(path / "features.parquet")
+        required = {
+            "feature_index",
+            "feature_id",
+            "nonzero_count",
+            "positive_q99",
+            "maximum",
+        }
+        if not required.issubset(table.column_names) or table.num_rows != feature_count:
+            raise ValueError("feature table does not match completion metadata")
+        feature_indices = table["feature_index"].to_numpy(zero_copy_only=False)
+        if not np.array_equal(feature_indices, np.arange(feature_count)):
+            raise ValueError("feature indices must be ordered and contiguous")
+        feature_ids = table["feature_id"].to_pylist()
+        feature_symbols = (
+            table["feature_symbol"].to_pylist()
+            if "feature_symbol" in table.column_names
+            else [None] * feature_count
+        )
+        nonzero_counts = table["nonzero_count"].to_numpy(zero_copy_only=False)
+        positive_q99 = table["positive_q99"].to_numpy(zero_copy_only=False)
+        maxima = table["maximum"].to_numpy(zero_copy_only=False)
+        if any(not isinstance(value, str) or not value for value in feature_ids):
+            raise ValueError("feature IDs must be non-empty strings")
+        if any(value is not None and not isinstance(value, str) for value in feature_symbols):
+            raise ValueError("feature symbols must be strings or null")
+        if (
+            np.any(nonzero_counts < 0)
+            or not np.isfinite(positive_q99).all()
+            or np.any(positive_q99 <= 0)
+            or not np.isfinite(maxima).all()
+            or np.any(maxima < 0)
+        ):
+            raise ValueError("feature display statistics are invalid")
+        features = tuple(
+            ExpressionFeature(
+                feature_index=index,
+                feature_id=feature_ids[index],
+                feature_symbol=feature_symbols[index],
+                nonzero_count=int(nonzero_counts[index]),
+                default_vmax=float(positive_q99[index]),
+            )
+            for index in range(feature_count)
+        )
+    except BackendError:
+        raise
+    except Exception as error:
+        raise BackendError(
+            "annotation_expression_invalid",
+            f"Expression cache {expression.config.expression_id!r} is invalid: {error}",
+            status_code=422,
+        ) from error
+    return _ExpressionCache(
+        identity=hashlib.sha256(completion_bytes).hexdigest(),
+        completion=completion,
+        coordinates_yx=coordinates,
+        data=data,
+        indices=indices,
+        indptr=indptr,
+        features=features,
+    )
+
+
+def _load_expression_column(
+    cache: _ExpressionCache, feature_index: int
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
+    start = int(cache.indptr[feature_index])
+    end = int(cache.indptr[feature_index + 1])
+    rows = np.asarray(cache.indices[start:end], dtype=np.int64)
+    values = np.asarray(cache.data[start:end], dtype=np.float32)
+    coordinates = np.asarray(cache.coordinates_yx[rows], dtype=np.float64)
+    positive = np.isfinite(values) & (values > 0)
+    values = values[positive]
+    coordinates = coordinates[positive]
+    ys = coordinates[:, 0] if len(coordinates) else np.empty(0, dtype=np.float64)
+    xs = coordinates[:, 1] if len(coordinates) else np.empty(0, dtype=np.float64)
+    order = np.argsort(xs, kind="stable")
+    xs, ys, values = xs[order], ys[order], values[order]
+    high = float(np.quantile(values, 0.99)) if len(values) else 1.0
+    if not np.isfinite(high) or high <= 0:
+        high = 1.0
+    return xs, ys, values, (0.0, high)
+
+
+def _open_ngff(path: Path):
+    import zarr
+
+    try:
+        root = zarr.open_group(str(path), mode="r")
+        multiscale = root.attrs["multiscales"][0]
+        axes = [axis["name"] if isinstance(axis, dict) else axis for axis in multiscale["axes"]]
+        datasets = multiscale["datasets"]
+        arrays = [root[item["path"]] for item in datasets]
+    except Exception as error:
+        raise BackendError(
+            "annotation_raster_invalid", f"Invalid OME-NGFF metadata in {path}.", status_code=422
+        ) from error
+    if axes != ["c", "y", "x"] or not datasets:
+        raise BackendError(
+            "annotation_raster_invalid", "Raster axes must be exactly c, y, x.", status_code=422
+        )
+    if any(len(array.shape) != 3 for array in arrays):
+        raise BackendError(
+            "annotation_raster_invalid", "Raster levels must be three-dimensional.", status_code=422
+        )
+    return root, arrays
+
+
+def _raster_dimensions(path: Path) -> tuple[int, int, list[list[int]]]:
+    root, arrays = _open_ngff(path)
+    shapes = [[int(value) for value in array.shape] for array in arrays]
+    original = root.attrs.get("bruegel", {}).get("original_shape_yx")
+    if original is None:
+        height, width = shapes[0][1:]
+    else:
+        height, width = (int(value) for value in original)
+    return height, width, shapes
+
+
+def _project_dimensions(project: AnnotationProject) -> tuple[int, int, list[list[int]]]:
+    for raster in project.rasters:
+        _assert_runtime_path(project, raster.path)
+        if raster.path.is_dir():
+            return _raster_dimensions(raster.path)
+    xmin, ymin, xmax, ymax = project.config.coordinate_extent
+    height = max(1, math.ceil(ymax - min(0.0, ymin)))
+    width = max(1, math.ceil(xmax - min(0.0, xmin)))
+    return height, width, [[1, height, width]]
+
+
+def _read_raster_tile(
+    path: Path, channels: list[int] | None, *, z: int, x: int, y: int
+) -> bytes | None:
+    from PIL import Image
+
+    _, arrays = _open_ngff(path)
+    max_zoom = len(arrays) - 1
+    if not 0 <= z <= max_zoom or x < 0 or y < 0:
+        return None
+    array = arrays[max_zoom - z]
+    selected = channels or list(range(min(int(array.shape[0]), 3)))
+    if not selected or max(selected) >= array.shape[0]:
+        raise BackendError(
+            "annotation_raster_invalid", "Raster channel selection is invalid.", status_code=422
+        )
+    x0, y0 = x * TILE_SIZE, y * TILE_SIZE
+    if x0 >= array.shape[2] or y0 >= array.shape[1]:
+        return None
+    x1, y1 = min(x0 + TILE_SIZE, array.shape[2]), min(y0 + TILE_SIZE, array.shape[1])
+    pixels = np.asarray(array[selected, y0:y1, x0:x1])
+    pixels = _as_rgb_uint8(pixels)
+    canvas = np.full((TILE_SIZE, TILE_SIZE, 3), 255, dtype=np.uint8)
+    canvas[: pixels.shape[0], : pixels.shape[1]] = pixels
+    output = io.BytesIO()
+    Image.fromarray(canvas, mode="RGB").save(output, format="JPEG", quality=88, optimize=True)
+    return output.getvalue()
+
+
+def _as_rgb_uint8(values: np.ndarray) -> np.ndarray:
+    values = np.asarray(values)
+    if values.dtype != np.uint8:
+        finite = values[np.isfinite(values)]
+        if not len(finite):
+            values = np.zeros(values.shape, dtype=np.uint8)
+        else:
+            low, high = np.quantile(finite, [0.01, 0.99])
+            high = high if high > low else low + 1
+            values = (np.clip((values - low) / (high - low), 0, 1) * 255).astype(np.uint8)
+    if values.shape[0] == 1:
+        values = np.repeat(values, 3, axis=0)
+    elif values.shape[0] == 2:
+        values = np.concatenate([values, values[:1]], axis=0)
+    return np.moveaxis(values[:3], 0, -1)
+
+
+def _load_overlay(
+    overlay: ResolvedOverlay,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
+    config = overlay.config
+    if config.format == "parquet":
+        import pyarrow.parquet as pq
+
+        assert config.coordinate_columns_yx is not None and config.value_column is not None
+        y_column, x_column = config.coordinate_columns_yx
+        table = pq.read_table(overlay.path, columns=[y_column, x_column, config.value_column])
+        ys = table[y_column].to_numpy(zero_copy_only=False)
+        xs = table[x_column].to_numpy(zero_copy_only=False)
+        values = table[config.value_column].to_numpy(zero_copy_only=False)
+    else:
+        assert config.coordinates_key is not None and config.values_key is not None
+        with np.load(overlay.path, allow_pickle=False) as cache:
+            coordinates = np.asarray(cache[config.coordinates_key], dtype=np.float64)
+            if coordinates.ndim != 2 or coordinates.shape[1] != 2:
+                raise BackendError(
+                    "annotation_overlay_invalid",
+                    "NPZ overlay coordinates must have shape (n, 2) in y, x order.",
+                    status_code=422,
+                )
+            ys, xs = coordinates[:, 0], coordinates[:, 1]
+            values = np.asarray(cache[config.values_key])
+    xs = np.asarray(xs, dtype=np.float64)
+    ys = np.asarray(ys, dtype=np.float64)
+    values = np.asarray(values, dtype=np.float64)
+    if xs.shape != ys.shape or xs.shape != values.shape or xs.ndim != 1:
+        raise BackendError(
+            "annotation_overlay_invalid",
+            "Overlay coordinate and value lengths differ.",
+            status_code=422,
+        )
+    finite_rows = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(values)
+    xs, ys, values = xs[finite_rows], ys[finite_rows], values[finite_rows]
+    order = np.argsort(xs, kind="stable")
+    xs, ys, values = xs[order], ys[order], values[order]
+    if len(values):
+        low, high = (float(value) for value in np.quantile(values, [0.02, 0.98]))
+    else:
+        low, high = 0.0, 1.0
+    low = config.minimum if config.minimum is not None else low
+    high = config.maximum if config.maximum is not None else high
+    if high <= low:
+        if config.maximum is not None and config.minimum is None:
+            low = high - 1.0
+        else:
+            high = low + 1.0
+    value_range = (low, high)
+    return xs, ys, values, value_range
+
+
+def _render_overlay_tile(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    values: np.ndarray,
+    value_range: tuple[float, float],
+    *,
+    dimensions: tuple[int, int, list[list[int]]],
+    z: int,
+    x: int,
+    y: int,
+    zero_transparent: bool = False,
+) -> bytes | None:
+    from PIL import Image, ImageDraw
+
+    _, _, shapes = dimensions
+    max_zoom = len(shapes) - 1
+    if not 0 <= z <= max_zoom or x < 0 or y < 0:
+        return None
+    level_shape = shapes[max_zoom - z]
+    if x * TILE_SIZE >= level_shape[2] or y * TILE_SIZE >= level_shape[1]:
+        return None
+    canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
+    if z >= max(0, max_zoom - 5):
+        scale = 2 ** (max_zoom - z)
+        xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
+        ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
+        left, right = np.searchsorted(xs, [xmin, xmax])
+        selected = np.flatnonzero((ys[left:right] >= ymin) & (ys[left:right] < ymax)) + left
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        radius = max(1.0, min(5.0, 4.0 / scale))
+        low, high = value_range
+        for index in selected:
+            if zero_transparent and values[index] <= 0:
+                continue
+            px = (float(xs[index]) - xmin) / scale
+            py = (float(ys[index]) - ymin) / scale
+            fraction = max(0.0, min(1.0, (float(values[index]) - low) / (high - low)))
+            color = _magma(fraction)
+            draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(*color, 185))
+    output = io.BytesIO()
+    canvas.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def _magma(value: float) -> tuple[int, int, int]:
+    stops = (
+        (0, 0, 4),
+        (59, 15, 112),
+        (140, 41, 129),
+        (221, 73, 104),
+        (253, 159, 108),
+        (252, 253, 191),
+    )
+    position = value * (len(stops) - 1)
+    index = min(int(math.floor(position)), len(stops) - 2)
+    fraction = position - index
+    return tuple(
+        round(stops[index][channel] * (1 - fraction) + stops[index + 1][channel] * fraction)
+        for channel in range(3)
+    )
+
+
+def _overlay_selectors(overlay: ResolvedOverlay) -> dict[str, Any]:
+    config = overlay.config
+    return {
+        "format": config.format,
+        "coordinate_columns_yx": config.coordinate_columns_yx,
+        "coordinates_key": config.coordinates_key,
+        "value_column": config.value_column,
+        "values_key": config.values_key,
+    }
+
+
+def _overlay_cache_key(overlay: ResolvedOverlay) -> tuple[Any, ...]:
+    stat = overlay.path.stat()
+    config = overlay.config
+    return (
+        str(overlay.path),
+        stat.st_mtime_ns,
+        stat.st_size,
+        config.format,
+        tuple(config.coordinate_columns_yx or ()),
+        config.coordinates_key,
+        config.value_column,
+        config.values_key,
+        config.minimum,
+        config.maximum,
+    )
+
+
+def _asset_etag(path: Path, rendering: dict[str, Any]) -> str:
+    stat = path.stat()
+    return _identity_etag(
+        {
+            "path": str(path),
+            "mtime_ns": stat.st_mtime_ns,
+            "size": stat.st_size,
+            "rendering": rendering,
+        }
+    )
+
+
+def _identity_etag(identity: dict[str, Any]) -> str:
+    encoded = json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _frontend_html(project_id: str, csrf_token: str, proxy_prefix: str = "") -> str:
+    asset_root = files("bruegel.web").joinpath("assets")
+    for name in ("index.html", "workbench.html"):
+        resource = asset_root.joinpath(name)
+        if resource.is_file():
+            html = (
+                resource.read_text(encoding="utf-8")
+                .replace("__PROJECT_ID__", project_id)
+                .replace("__SOURCE_ID__", project_id)
+                .replace("__CSRF_TOKEN__", csrf_token)
+                .replace("__BASE_PATH__", proxy_prefix)
+            )
+            if proxy_prefix:
+                html = html.replace('"/assets/', f'"{proxy_prefix}/assets/')
+            return html
+    return """<!doctype html><html><head><meta charset="utf-8"><title>Bruegel</title></head>
+<body><main><h1>Bruegel annotations</h1><p>The packaged frontend has not been built.</p></main></body></html>"""
+
+
+__all__ = [
+    "FilesystemGroupStore",
+    "MAX_REQUEST_BYTES",
+    "canonical_revision",
+    "create_annotation_app",
+]

@@ -1,0 +1,325 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import secrets
+import shutil
+from pathlib import Path
+from typing import Any, Literal
+
+import numpy as np
+
+
+_CACHE_SCHEMA_VERSION = 2
+
+
+def build_expression_cache(
+    source_h5ad: str | Path,
+    destination: str | Path,
+    *,
+    layer: str = "counts",
+    coordinates_obsm: str,
+    coordinate_order: Literal["x_y", "y_x"] = "x_y",
+    feature_id_column: str | None = None,
+    feature_symbol_column: str | None = None,
+    target_sum: float = 10_000,
+    force: bool = False,
+) -> Path:
+    """Build an immutable, runtime-safe sparse expression cache from an H5AD file."""
+
+    source = Path(source_h5ad).resolve(strict=True)
+    destination = Path(destination).resolve(strict=False)
+    if not source.is_file():
+        raise ValueError(f"source_h5ad is not a file: {source}")
+    if not layer:
+        raise ValueError("layer must be non-empty")
+    if not coordinates_obsm:
+        raise ValueError("coordinates_obsm must be non-empty")
+    if coordinate_order not in {"x_y", "y_x"}:
+        raise ValueError("coordinate_order must be 'x_y' or 'y_x'")
+    if not np.isfinite(target_sum) or target_sum <= 0:
+        raise ValueError("target_sum must be finite and positive")
+
+    parameters = {
+        "layer": layer,
+        "coordinates_obsm": coordinates_obsm,
+        "coordinate_order": coordinate_order,
+        "feature_id_column": feature_id_column,
+        "feature_symbol_column": feature_symbol_column,
+        "target_sum": float(target_sum),
+        "normalization": "log1p(count / library_size * target_sum)",
+    }
+    source_sha256 = _sha256_file(source)
+    existing = _read_completion(destination)
+    if existing is not None:
+        same_input = (
+            existing.get("schema_version") == _CACHE_SCHEMA_VERSION
+            and existing.get("source_sha256") == source_sha256
+            and existing.get("parameters") == parameters
+            and _cache_files_exist(destination)
+        )
+        if same_input:
+            return destination
+        if not force:
+            raise ValueError(
+                f"expression cache already exists with a different identity: {destination}"
+            )
+    elif destination.exists() and not force:
+        raise ValueError(f"expression cache destination is incomplete: {destination}")
+
+    matrix, coordinates_yx, feature_ids, feature_symbols, obs_names, var_names = _read_h5ad(
+        source,
+        layer=layer,
+        coordinates_obsm=coordinates_obsm,
+        coordinate_order=coordinate_order,
+        feature_id_column=feature_id_column,
+        feature_symbol_column=feature_symbol_column,
+        target_sum=float(target_sum),
+    )
+    if _sha256_file(source) != source_sha256:
+        raise RuntimeError(f"source_h5ad changed while the cache was being built: {source}")
+
+    completion = {
+        "schema_version": _CACHE_SCHEMA_VERSION,
+        "source_sha256": source_sha256,
+        "ordered_observation_hash": _ordered_string_hash(obs_names),
+        "ordered_feature_hash": _ordered_string_hash(var_names),
+        "parameters": parameters,
+        "dimensions": {
+            "observations": int(matrix.shape[0]),
+            "features": int(matrix.shape[1]),
+            "nonzero": int(matrix.nnz),
+        },
+        "output_metadata": {
+            "format": "bruegel-expression-cache",
+            "zarr_format": 2,
+            "coordinates_yx": {"shape": list(coordinates_yx.shape), "dtype": "float32"},
+            "matrix": {
+                "format": "csc",
+                "data_dtype": "float32",
+                "index_dtype": str(matrix.indices.dtype),
+                "indptr_dtype": str(matrix.indptr.dtype),
+            },
+            "features_columns": [
+                "feature_index",
+                "feature_id",
+                *(["feature_symbol"] if feature_symbols is not None else []),
+                "nonzero_count",
+                "positive_q99",
+                "maximum",
+            ],
+        },
+    }
+
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.staged")
+    backup = destination.with_name(f".{destination.name}.{secrets.token_hex(8)}.replaced")
+    try:
+        _write_cache(
+            staging,
+            matrix=matrix,
+            coordinates_yx=coordinates_yx,
+            feature_ids=feature_ids,
+            feature_symbols=feature_symbols,
+            completion=completion,
+        )
+        if destination.exists():
+            os.replace(destination, backup)
+        try:
+            os.replace(staging, destination)
+        except BaseException:
+            if backup.exists() and not destination.exists():
+                os.replace(backup, destination)
+            raise
+        if backup.exists():
+            _remove_path(backup)
+    finally:
+        if staging.exists():
+            _remove_path(staging)
+        if backup.exists() and destination.exists():
+            _remove_path(backup)
+    return destination
+
+
+def _read_h5ad(
+    source: Path,
+    *,
+    layer: str,
+    coordinates_obsm: str,
+    coordinate_order: str,
+    feature_id_column: str | None,
+    feature_symbol_column: str | None,
+    target_sum: float,
+) -> tuple[Any, np.ndarray, list[str], list[str] | None, list[str], list[str]]:
+    import anndata
+    from scipy import sparse
+
+    adata = anndata.read_h5ad(source, backed="r")
+    try:
+        if layer not in adata.layers:
+            raise ValueError(f"H5AD has no layer {layer!r}")
+        if coordinates_obsm not in adata.obsm:
+            raise ValueError(f"H5AD has no obsm entry {coordinates_obsm!r}")
+        raw_matrix = adata.layers[layer]
+        if not sparse.issparse(raw_matrix) and hasattr(raw_matrix, "__getitem__"):
+            raw_matrix = raw_matrix[:]
+        matrix = sparse.csr_matrix(raw_matrix, dtype=np.float32)
+        if matrix.shape != adata.shape:
+            raise ValueError("expression layer dimensions do not match the H5AD dimensions")
+        if matrix.data.size and (not np.all(np.isfinite(matrix.data)) or np.any(matrix.data < 0)):
+            raise ValueError("expression counts must be finite and non-negative")
+        library_sizes = np.asarray(matrix.sum(axis=1)).reshape(-1)
+        factors = np.divide(
+            target_sum,
+            library_sizes,
+            out=np.zeros_like(library_sizes, dtype=np.float64),
+            where=library_sizes > 0,
+        )
+        matrix = matrix.multiply(factors[:, None]).tocsr()
+        np.log1p(matrix.data, out=matrix.data)
+        matrix = matrix.astype(np.float32).tocsc()
+        matrix.sort_indices()
+
+        coordinates = np.asarray(adata.obsm[coordinates_obsm], dtype=np.float32)
+        if coordinates.shape != (adata.n_obs, 2):
+            raise ValueError("expression coordinates must have shape (observations, 2)")
+        if not np.all(np.isfinite(coordinates)):
+            raise ValueError("expression coordinates must be finite")
+        coordinates_yx = coordinates[:, ::-1] if coordinate_order == "x_y" else coordinates.copy()
+
+        feature_ids = _feature_values(adata.var, adata.var_names, feature_id_column, "feature ID")
+        feature_symbols = (
+            _feature_values(adata.var, adata.var_names, feature_symbol_column, "feature symbol")
+            if feature_symbol_column is not None
+            else None
+        )
+        obs_names = [str(value) for value in adata.obs_names]
+        var_names = [str(value) for value in adata.var_names]
+    finally:
+        adata.file.close()
+    return matrix, coordinates_yx, feature_ids, feature_symbols, obs_names, var_names
+
+
+def _feature_values(frame: Any, index: Any, column: str | None, role: str) -> list[str]:
+    values = index if column is None else frame[column] if column in frame.columns else None
+    if values is None:
+        raise ValueError(f"H5AD var has no {role} column {column!r}")
+    result = [str(value) for value in values]
+    if any(not value for value in result):
+        raise ValueError(f"{role}s must be non-empty")
+    return result
+
+
+def _write_cache(
+    path: Path,
+    *,
+    matrix: Any,
+    coordinates_yx: np.ndarray,
+    feature_ids: list[str],
+    feature_symbols: list[str] | None,
+    completion: dict[str, Any],
+) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import zarr
+
+    root = zarr.open_group(str(path), mode="w", zarr_version=2)
+    root.create_dataset(
+        "coordinates_yx",
+        data=coordinates_yx,
+        shape=coordinates_yx.shape,
+        chunks=(min(max(len(coordinates_yx), 1), 65_536), 2),
+        dtype="f4",
+    )
+    for name, values in (
+        ("data", matrix.data),
+        ("indices", matrix.indices),
+        ("indptr", matrix.indptr),
+    ):
+        values = np.asarray(values)
+        root.create_dataset(
+            name,
+            data=values,
+            shape=values.shape,
+            chunks=(min(max(len(values), 1), 262_144),),
+            dtype=values.dtype,
+        )
+    columns: dict[str, Any] = {
+        "feature_index": pa.array(np.arange(len(feature_ids), dtype=np.int64)),
+        "feature_id": pa.array(feature_ids, type=pa.string()),
+    }
+    if feature_symbols is not None:
+        columns["feature_symbol"] = pa.array(feature_symbols, type=pa.string())
+    nonzero_count = np.diff(matrix.indptr).astype(np.int64, copy=False)
+    positive_q99 = np.ones(len(feature_ids), dtype=np.float32)
+    maximum = np.zeros(len(feature_ids), dtype=np.float32)
+    for feature_index in range(len(feature_ids)):
+        start = int(matrix.indptr[feature_index])
+        end = int(matrix.indptr[feature_index + 1])
+        values = np.asarray(matrix.data[start:end], dtype=np.float32)
+        if len(values):
+            positive_q99[feature_index] = max(
+                float(np.quantile(values, 0.99)), np.finfo(np.float32).eps
+            )
+            maximum[feature_index] = float(values.max())
+    columns["nonzero_count"] = pa.array(nonzero_count)
+    columns["positive_q99"] = pa.array(positive_q99)
+    columns["maximum"] = pa.array(maximum)
+    pq.write_table(pa.table(columns), path / "features.parquet")
+    (path / ".complete.json").write_text(
+        json.dumps(completion, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+
+def _read_completion(path: Path) -> dict[str, Any] | None:
+    completion = path / ".complete.json"
+    if not completion.is_file():
+        return None
+    try:
+        payload = json.loads(completion.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _cache_files_exist(path: Path) -> bool:
+    return all(
+        (path / name).exists()
+        for name in (
+            ".complete.json",
+            ".zgroup",
+            "coordinates_yx",
+            "data",
+            "indices",
+            "indptr",
+            "features.parquet",
+        )
+    )
+
+
+def _remove_path(path: Path) -> None:
+    if path.is_dir() and not path.is_symlink():
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _ordered_string_hash(values: list[str]) -> str:
+    digest = hashlib.sha256()
+    for value in values:
+        encoded = value.encode("utf-8")
+        digest.update(len(encoded).to_bytes(8, "big"))
+        digest.update(encoded)
+    return digest.hexdigest()
+
+
+__all__ = ["build_expression_cache"]

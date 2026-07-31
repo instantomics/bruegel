@@ -1,6 +1,5 @@
 from . import plot
 from .acquisition import DownloadSpec, acquire_downloads, file_md5, verify_download
-from .archives import extract_tar_gz, safe_extract_tar_gz
 from .annotations import (
     Annotation,
     AnnotationField,
@@ -14,12 +13,13 @@ from .annotations import (
     write_annotation_geojson,
     write_annotations_geojson,
 )
+from .archives import extract_tar_gz, safe_extract_tar_gz
 from .expression_cache import build_expression_cache
 from .pyramid import PYRAMID_MARKER, convert_tiff_to_ome_ngff
 from .qupath import (
     QuPathAnnotation,
-    iter_rasterized_qupath_chunks,
     iter_rasterized_qupath_annotations,
+    iter_rasterized_qupath_chunks,
     rasterize_qupath_annotation,
     rasterize_qupath_annotations,
     read_qupath_geojson,
@@ -30,6 +30,7 @@ from .spatial_histology import (
     detect_hne_vein_regions,
     segment_hne_lumen_pixels,
 )
+from .spatial_mosaic import SpatialMosaic, assign_spatial_mosaic, summarize_mosaic_tiles
 from .spatial_report import (
     compute_gene_module_scores,
     plot_exclusion_support,
@@ -49,29 +50,30 @@ from .visium_hd import (
 )
 
 __all__ = [
+    "PYRAMID_MARKER",
     "Annotation",
     "AnnotationField",
     "AnnotationSession",
-    "HNEVeinRegions",
     "DownloadSpec",
-    "PYRAMID_MARKER",
+    "HNEVeinRegions",
     "PolygonAnnotation",
     "QuPathAnnotation",
+    "SpatialMosaic",
     "VectorAnnotation",
     "acquire_downloads",
     "align_tissue_positions",
     "annotations_to_geojson",
+    "assign_spatial_mosaic",
     "build_expression_cache",
     "collapse_gene_symbols",
     "compute_gene_module_scores",
     "convert_tiff_to_ome_ngff",
     "detect_hne_vein_regions",
-    "segment_hne_lumen_pixels",
     "extract_tar_gz",
     "file_md5",
-    "load_visium_hd",
-    "iter_rasterized_qupath_chunks",
     "iter_rasterized_qupath_annotations",
+    "iter_rasterized_qupath_chunks",
+    "load_visium_hd",
     "plot",
     "plot_exclusion_support",
     "plot_module_grid",
@@ -87,7 +89,9 @@ __all__ = [
     "read_qupath_geojson",
     "read_tissue_positions",
     "safe_extract_tar_gz",
+    "segment_hne_lumen_pixels",
     "select_zoom_extent",
+    "summarize_mosaic_tiles",
     "validate_annotations_geojson",
     "validate_qupath_geojson",
     "verify_download",

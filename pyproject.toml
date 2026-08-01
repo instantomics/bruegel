@@ -62,8 +62,11 @@ test = [
     "uvicorn>=0.35",
 ]
 
+[dependency-groups]
+dev = ["polyptich"]
+
 [tool.uv.sources]
-polyptich = { git = "ssh://git@github.com/instantomics/polyptich.git" }
+polyptich = { git = "ssh://git@github.com/instantomics/polyptich.git", group = "dev" }
 
 [tool.setuptools.package-data]
 "bruegel.web" = ["assets/*"]

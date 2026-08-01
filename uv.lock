@@ -118,6 +118,11 @@ test = [
     { name = "uvicorn" },
 ]
 
+[package.dev-dependencies]
+dev = [
+    { name = "polyptich" },
+]
+
 [package.metadata]
 requires-dist = [
     { name = "anndata" },
@@ -131,7 +136,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "pillow", marker = "extra == 'annotation'", specifier = ">=11" },
     { name = "pillow", marker = "extra == 'test'", specifier = ">=11" },
-    { name = "polyptich", git = "ssh://git@github.com/instantomics/polyptich.git" },
+    { name = "polyptich", specifier = ">=0.0.22" },
     { name = "pyarrow", marker = "extra == 'annotation'", specifier = ">=20" },
     { name = "pyarrow", marker = "extra == 'test'", specifier = ">=20" },
     { name = "pydantic", marker = "extra == 'annotation'", specifier = ">=2.11" },
@@ -148,6 +153,9 @@ requires-dist = [
     { name = "zarr", specifier = "<3" },
 ]
 provides-extras = ["annotation", "dev", "test"]
+
+[package.metadata.requires-dev]
+dev = [{ name = "polyptich", git = "ssh://git@github.com/instantomics/polyptich.git" }]
 
 [[package]]
 name = "certifi"

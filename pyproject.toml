@@ -23,7 +23,7 @@ dependencies = [
     "numcodecs",
     "numpy",
     "pandas",
-    "polyptich @ https://github.com/zouter/polyptich/releases/download/v0.0.21/polyptich-0.0.21-py3-none-any.whl",
+    "polyptich>=0.0.22",
     "scanpy>=1.12,<1.13",
     "scipy",
     "shapely>=2",
@@ -34,8 +34,8 @@ dynamic = ["version", "readme"]
 license = {text = "MIT"}
 
 [project.urls]
-"Homepage" = "https://github.com/probabilistic-cell/bruegel"
-"Bug Tracker" = "https://github.com/probabilistic-cell/bruegel/issues"
+"Homepage" = "https://github.com/instantomics/bruegel"
+"Bug Tracker" = "https://github.com/instantomics/bruegel/issues"
 
 [tool.setuptools.dynamic]
 readme = {file = "README.md", content-type = "text/markdown"}
@@ -61,6 +61,9 @@ test = [
     "ruff",
     "uvicorn>=0.35",
 ]
+
+[tool.uv.sources]
+polyptich = { git = "ssh://git@github.com/instantomics/polyptich.git" }
 
 [tool.setuptools.package-data]
 "bruegel.web" = ["assets/*"]

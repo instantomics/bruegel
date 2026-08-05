@@ -2,6 +2,7 @@ import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 import type {
   ExpressionSearchResponse,
   GroupPayload,
+  OverlayCategorySearchResponse,
   ProjectDetail,
   ProjectIndex
 } from "./types";
@@ -67,19 +68,30 @@ export function getProject(projectId: string): Promise<ProjectDetail> {
     headers: { Accept: "application/json" }
   })
     .then(readResponse<ProjectDetail>)
-    .then((project) => {
-      if (project.width !== undefined && project.height !== undefined) {
-        return { ...project, expressions: project.expressions ?? [] };
-      }
-      const extent = project.coordinate_extent;
-      if (!extent) throw new Error("Project descriptor has no image width, height, or coordinate extent");
-      return {
-        ...project,
-        expressions: project.expressions ?? [],
-        width: extent[2] - extent[0],
-        height: extent[3] - extent[1]
-      };
-    });
+    .then(normalizeProject);
+}
+
+export function getDirectView(descriptor: string): Promise<ProjectDetail> {
+  const query = new URLSearchParams({ descriptor });
+  return fetch(publicUrl(`/api/v1/view?${query}`), {
+    headers: { Accept: "application/json" }
+  })
+    .then(readResponse<ProjectDetail>)
+    .then(normalizeProject);
+}
+
+function normalizeProject(project: ProjectDetail): ProjectDetail {
+  if (project.width !== undefined && project.height !== undefined) {
+    return { ...project, expressions: project.expressions ?? [] };
+  }
+  const extent = project.coordinate_extent;
+  if (!extent) throw new Error("Project descriptor has no image width, height, or coordinate extent");
+  return {
+    ...project,
+    expressions: project.expressions ?? [],
+    width: extent[2] - extent[0],
+    height: extent[3] - extent[1]
+  };
 }
 
 export function getGroup(url: string): Promise<GroupPayload> {
@@ -99,6 +111,19 @@ export function searchExpressionFeatures(
     headers: { Accept: "application/json" },
     signal
   }).then(readResponse<ExpressionSearchResponse>);
+}
+
+export function searchOverlayCategories(
+  url: string,
+  query: string,
+  signal: AbortSignal
+): Promise<OverlayCategorySearchResponse> {
+  const requestUrl = new URL(url, window.location.href);
+  requestUrl.searchParams.set("q", query);
+  return fetch(requestUrl, {
+    headers: { Accept: "application/json" },
+    signal
+  }).then(readResponse<OverlayCategorySearchResponse>);
 }
 
 export async function importGeneratedInitial(

@@ -7,10 +7,9 @@ import subprocess
 import sys
 import threading
 import webbrowser
+from collections.abc import Sequence
 from pathlib import Path
-from typing import Sequence
 from urllib.parse import urlsplit
-
 
 RESTART_CHILD_ENV = "BRUEGEL_RESTART_CHILD"
 RESTART_GENERATION_ENV = "BRUEGEL_RESTART_GENERATION"
@@ -33,6 +32,11 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--external-origin")
     serve.add_argument("--proxy-prefix", default="")
     serve.add_argument("--no-restart", action="store_true")
+    serve.add_argument(
+        "--direct-only",
+        action="store_true",
+        help="Serve stateless direct views without discovering annotation projects",
+    )
     return parser
 
 
@@ -66,14 +70,20 @@ def _serve_annotations(arguments: argparse.Namespace) -> int:
     except ImportError as error:
         raise SystemExit("Install Bruegel's web dependencies to serve annotations") from error
 
-    from .annotation_projects import ManifestError, discover_annotation_projects
+    from .annotation_projects import ManifestError, ProjectCatalog, discover_annotation_projects
     from .annotation_server import create_annotation_app
 
     try:
-        catalog = discover_annotation_projects(arguments.roots)
+        catalog = (
+            ProjectCatalog([])
+            if arguments.direct_only
+            else discover_annotation_projects(arguments.roots)
+        )
     except ManifestError as error:
         raise SystemExit(str(error)) from error
     if arguments.project is not None:
+        if arguments.direct_only:
+            raise SystemExit("--project cannot be combined with --direct-only")
         try:
             catalog.get(arguments.project)
         except KeyError as error:
@@ -88,14 +98,17 @@ def _serve_annotations(arguments: argparse.Namespace) -> int:
             allowed_hosts.append(external_host)
     restart_callback = None
     if not arguments.no_restart:
+
         def restart_callback() -> None:
             threading.Timer(0.2, os._exit, args=(RESTART_EXIT_CODE,)).start()
+
     app = create_annotation_app(
         catalog=catalog,
         allowed_hosts=sorted(set(allowed_hosts)),
         external_origin=arguments.external_origin,
         restart_callback=restart_callback,
         proxy_prefix=arguments.proxy_prefix,
+        view_roots=arguments.roots,
     )
     if not arguments.no_open and os.environ.get(RESTART_GENERATION_ENV, "1") == "1":
         browser_host = {

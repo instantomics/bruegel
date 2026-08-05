@@ -322,6 +322,116 @@ def plot_registered_spatial_categories(
     return fig
 
 
+def plot_registered_transcript_categories(
+    image,
+    transcript_coordinates,
+    transcript_categories,
+    *,
+    category_colors: Mapping[str, str],
+    image_origin_um: Sequence[float],
+    pixel_size_um: Sequence[float],
+    extents=None,
+    point_sizes: float | Mapping[str, float] = 5.0,
+    title: str | None = None,
+    alpha_image: float = 0.9,
+    alpha_points: float = 0.8,
+    figsize=(6.0, 6.0),
+    ax=None,
+):
+    """Plot selected transcript categories on a registered microscopy image."""
+
+    coordinates = _coordinates(transcript_coordinates)
+    categories = np.asarray(transcript_categories, dtype=object).astype(str)
+    if categories.shape != (len(coordinates),):
+        raise ValueError("transcript_categories must contain one value per coordinate")
+    if not category_colors:
+        raise ValueError("category_colors must contain at least one category")
+    colors = {str(category): color for category, color in category_colors.items()}
+    for color in colors.values():
+        mpl.colors.to_rgba(color)
+    if isinstance(point_sizes, Mapping):
+        sizes = {str(category): float(size) for category, size in point_sizes.items()}
+        if set(colors).difference(sizes):
+            raise ValueError("point_sizes are missing selected categories")
+    else:
+        sizes = {category: float(point_sizes) for category in colors}
+    if any(not np.isfinite(size) or size <= 0 for size in sizes.values()):
+        raise ValueError("point sizes must be positive and finite")
+
+    image = np.asarray(image)
+    if image.ndim == 3 and image.shape[0] in {1, 2, 3, 4}:
+        image = np.moveaxis(image, 0, -1)
+    if image.ndim not in {2, 3} or image.shape[0] == 0 or image.shape[1] == 0:
+        raise ValueError("image must have non-empty y, x dimensions")
+    origin = np.asarray(image_origin_um, dtype=np.float64)
+    pixel_size = np.asarray(pixel_size_um, dtype=np.float64)
+    if origin.shape != (2,) or pixel_size.shape != (2,) or np.any(pixel_size <= 0):
+        raise ValueError("image origin and pixel size must contain valid x, y values")
+    image_extents = np.asarray(
+        [
+            [origin[0], origin[0] + image.shape[1] * pixel_size[0]],
+            [origin[1], origin[1] + image.shape[0] * pixel_size[1]],
+        ]
+    )
+    extents = _extents(image_extents if extents is None else extents, coordinates)
+
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+    else:
+        fig = ax.figure
+    finite = image[np.isfinite(image)]
+    if image.ndim == 2 and len(finite):
+        low, high = np.quantile(finite, [0.01, 0.995])
+        high = high if high > low else low + 1.0
+        ax.imshow(
+            image,
+            cmap="gray",
+            vmin=low,
+            vmax=high,
+            extent=[
+                image_extents[0, 0],
+                image_extents[0, 1],
+                image_extents[1, 1],
+                image_extents[1, 0],
+            ],
+            alpha=alpha_image,
+        )
+    else:
+        ax.imshow(
+            image,
+            extent=[
+                image_extents[0, 0],
+                image_extents[0, 1],
+                image_extents[1, 1],
+                image_extents[1, 0],
+            ],
+            alpha=alpha_image,
+        )
+    for category, color in colors.items():
+        selected = categories == category
+        selected &= (
+            (coordinates[:, 0] >= extents[0, 0])
+            & (coordinates[:, 0] <= extents[0, 1])
+            & (coordinates[:, 1] >= extents[1, 0])
+            & (coordinates[:, 1] <= extents[1, 1])
+        )
+        if selected.any():
+            ax.scatter(
+                coordinates[selected, 0],
+                coordinates[selected, 1],
+                s=sizes[category],
+                color=color,
+                label=category,
+                linewidths=0,
+                alpha=alpha_points,
+                rasterized=True,
+            )
+    if ax.collections:
+        ax.legend(frameon=False, loc="upper right", markerscale=1.6)
+    _format_spatial_axis(ax, extents, title)
+    return fig
+
+
 def plot_exclusion_support(
     coordinates,
     allowed_mask,
@@ -372,10 +482,7 @@ def plot_mosaic_splits(
     if included.shape != (len(coordinates),):
         raise ValueError("included_mask must contain one value per coordinate")
     ordered_labels = tuple(dict.fromkeys(str(value) for value in labels))
-    colors = dict(
-        split_colors
-        or {"train": "#4477aa", "validation": "#ee6677", "test": "#228833"}
-    )
+    colors = dict(split_colors or {"train": "#4477aa", "validation": "#ee6677", "test": "#228833"})
     fig, axes = plt.subplots(
         1,
         2 if support_mask is not None else 1,
@@ -526,10 +633,16 @@ def _values(values, size: int) -> np.ndarray:
 
 def _extents(values, coordinates, padding=0.0) -> np.ndarray:
     if values is None:
-        result = np.column_stack((coordinates.min(axis=0) - padding, coordinates.max(axis=0) + padding))
+        result = np.column_stack(
+            (coordinates.min(axis=0) - padding, coordinates.max(axis=0) + padding)
+        )
     else:
         result = np.asarray(values, dtype=np.float64)
-    if result.shape != (2, 2) or not np.isfinite(result).all() or np.any(result[:, 1] <= result[:, 0]):
+    if (
+        result.shape != (2, 2)
+        or not np.isfinite(result).all()
+        or np.any(result[:, 1] <= result[:, 0])
+    ):
         raise ValueError("extents must have shape [2, 2] with increasing finite bounds")
     return result
 
@@ -549,8 +662,9 @@ __all__ = [
     "plot_exclusion_support",
     "plot_module_grid",
     "plot_mosaic_splits",
-    "plot_registered_spatial_values",
     "plot_registered_spatial_categories",
+    "plot_registered_spatial_values",
+    "plot_registered_transcript_categories",
     "plot_spatial_values",
     "select_zoom_extent",
 ]

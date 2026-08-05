@@ -4,6 +4,7 @@ import {
   ApiError,
   basePath,
   exportReviewed,
+  getDirectView,
   getGroup,
   getProject,
   getProjects,
@@ -11,6 +12,7 @@ import {
   putGroup,
   restartServer,
   searchExpressionFeatures,
+  searchOverlayCategories,
   waitForRestart
 } from "./api";
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
@@ -25,6 +27,10 @@ import type {
   GroupPayload,
   JsonPrimitive,
   LayerSettings,
+  OverlayCategory,
+  OverlayLayerSpec,
+  OverlayViewState,
+  OverlayViewStates,
   PolygonOperation,
   ProjectDetail,
   ProjectIndex,
@@ -47,6 +53,12 @@ function routeProjectId(): string | null {
   const route = window.location.pathname.slice(basePath.length);
   const match = route.match(/^\/annotations\/([^/]+)\/?$/);
   return match ? decodeURIComponent(match[1]) : null;
+}
+
+function routeDirectDescriptor(): string | null {
+  const route = window.location.pathname.slice(basePath.length);
+  if (!/^\/view\/?$/.test(route)) return null;
+  return new URLSearchParams(window.location.search).get("descriptor");
 }
 
 function messageFrom(error: unknown): string {
@@ -111,8 +123,16 @@ function initialExpressionViewStates(project: ProjectDetail): ExpressionViewStat
   );
 }
 
+function initialOverlayViewStates(project: ProjectDetail): OverlayViewStates {
+  return Object.fromEntries(
+    project.overlays.map((overlay) => [overlay.overlay_id, { categories: [] }])
+  );
+}
+
 export function App() {
   const projectId = routeProjectId();
+  const descriptor = routeDirectDescriptor();
+  if (descriptor) return <Workbench projectId="direct-view" descriptor={descriptor} />;
   return projectId ? <Workbench projectId={projectId} /> : <Dashboard />;
 }
 
@@ -180,11 +200,12 @@ function Dashboard() {
   );
 }
 
-function Workbench({ projectId }: { projectId: string }) {
+function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: string }) {
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [documents, setDocuments] = useState<GroupDocument[] | null>(null);
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
+  const [overlayViewStates, setOverlayViewStates] = useState<OverlayViewStates>({});
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [drawMode, setDrawMode] = useState<GeometryKind | null>(null);
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
@@ -200,7 +221,7 @@ function Workbench({ projectId }: { projectId: string }) {
 
   useEffect(() => {
     let active = true;
-    getProject(projectId)
+    (descriptor ? getDirectView(descriptor) : getProject(projectId))
       .then(async (detail) => {
         const groups = await Promise.all(
           detail.groups.map(async (spec): Promise<GroupDocument> => ({
@@ -215,6 +236,7 @@ function Workbench({ projectId }: { projectId: string }) {
         setDocuments(groups);
         setLayerSettings(initialLayerSettings(detail));
         setExpressionViewStates(initialExpressionViewStates(detail));
+        setOverlayViewStates(initialOverlayViewStates(detail));
         setActiveGroupId(detail.groups.find((group) => group.editable)?.group_id ?? detail.groups[0]?.group_id ?? null);
       })
       .catch((error) => {
@@ -223,7 +245,7 @@ function Workbench({ projectId }: { projectId: string }) {
     return () => {
       active = false;
     };
-  }, [projectId]);
+  }, [descriptor, projectId]);
 
   async function loadConflict(groupId: string, reason: string): Promise<void> {
     const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
@@ -383,6 +405,13 @@ function Workbench({ projectId }: { projectId: string }) {
     setExpressionViewStates((existing) => ({
       ...existing,
       [expressionId]: { ...existing[expressionId], ...change }
+    }));
+  }
+
+  function updateOverlay(overlayId: string, change: Partial<OverlayViewState>): void {
+    setOverlayViewStates((existing) => ({
+      ...existing,
+      [overlayId]: { ...existing[overlayId], ...change }
     }));
   }
 
@@ -605,14 +634,13 @@ function Workbench({ projectId }: { projectId: string }) {
           </LayerSection>
           <LayerSection title="Point overlays">
             {project.overlays.map((layer) => (
-              <LayerControl
+              <OverlayControl
                 key={layer.overlay_id}
-                label={layer.label}
-                detail={layer.available ? (layer.n_points === undefined ? "Point tile overlay" : `${layer.n_points.toLocaleString()} points`) : "Unavailable"}
-                color="#e7c66b"
-                disabled={!layer.available}
+                overlay={layer}
                 setting={layerSettings[`overlay:${layer.overlay_id}`]}
-                onChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                viewState={overlayViewStates[layer.overlay_id]}
+                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
               />
             ))}
           </LayerSection>
@@ -738,6 +766,7 @@ function Workbench({ projectId }: { projectId: string }) {
               groups={documents}
               layerSettings={layerSettings}
               expressionViewStates={expressionViewStates}
+              overlayViewStates={overlayViewStates}
               activeGroupId={activeGroupId}
               drawMode={drawMode}
               polygonOperation={polygonOperation}
@@ -833,6 +862,192 @@ function Workbench({ projectId }: { projectId: string }) {
         </aside>
       </div>
     </main>
+  );
+}
+
+const OVERLAY_COLORS = [
+  "#e15759",
+  "#4e79a7",
+  "#59a14f",
+  "#f28e2b",
+  "#b07aa1",
+  "#76b7b2",
+  "#edc949",
+  "#ff9da7"
+];
+
+function OverlayControl({
+  overlay,
+  setting,
+  viewState,
+  onLayerChange,
+  onViewStateChange
+}: {
+  overlay: OverlayLayerSpec;
+  setting?: { visible: boolean; opacity: number };
+  viewState?: OverlayViewState;
+  onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+  onViewStateChange: (change: Partial<OverlayViewState>) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [results, setResults] = useState<OverlayCategory[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const selected = viewState?.categories ?? [];
+  const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
+
+  useEffect(() => {
+    const normalizedQuery = query.trim();
+    if (!overlay.available || !overlay.category_search_url || normalizedQuery === "") {
+      setResults([]);
+      setSearching(false);
+      setSearchError(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      setSearchError(null);
+      searchOverlayCategories(overlay.category_search_url!, normalizedQuery, controller.signal)
+        .then((response) => {
+          setResults(
+            response.categories.filter(
+              (category) => !selected.some((item) => item.name === category.name)
+            )
+          );
+          setSearching(false);
+        })
+        .catch((error) => {
+          if (controller.signal.aborted) return;
+          setResults([]);
+          setSearching(false);
+          setSearchError(messageFrom(error));
+        });
+    }, 200);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [overlay.available, overlay.category_search_url, query, selected]);
+
+  function selectCategory(category: OverlayCategory): void {
+    if (selected.length >= OVERLAY_COLORS.length) return;
+    onViewStateChange({
+      categories: [
+        ...selected,
+        { ...category, color: OVERLAY_COLORS[selected.length], size: 4 }
+      ]
+    });
+    onLayerChange({ visible: true });
+    setQuery("");
+    setResults([]);
+  }
+
+  return (
+    <div className={supportsCategories ? "expression-control overlay-category-control" : ""}>
+      <LayerControl
+        label={overlay.label}
+        detail={
+          overlay.available
+            ? overlay.n_points === undefined
+              ? "Point tile overlay"
+              : `${overlay.n_points.toLocaleString()} points`
+            : "Unavailable"
+        }
+        color="#e7c66b"
+        disabled={!overlay.available}
+        setting={setting}
+        onChange={onLayerChange}
+      />
+      {overlay.available && supportsCategories && (
+        <div className="expression-body">
+          <label className="expression-search">
+            <span>Find transcripts by gene</span>
+            <input
+              className="pt-input"
+              type="search"
+              value={query}
+              autoComplete="off"
+              disabled={selected.length >= OVERLAY_COLORS.length}
+              placeholder={
+                selected.length >= OVERLAY_COLORS.length ? "8 gene maximum" : "Search genes"
+              }
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <div className="expression-search-status" role="status">
+            {searching ? "Searching..." : searchError}
+          </div>
+          {results.length > 0 && (
+            <div className="expression-results" aria-label={`${overlay.label} gene search results`}>
+              {results.map((category) => (
+                <button type="button" key={category.name} onClick={() => selectCategory(category)}>
+                  <span>{category.name}</span>
+                  <small>{category.count.toLocaleString()} transcripts</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {selected.length > 0 ? (
+            <div className="selected-overlay-categories">
+              {selected.map((category) => (
+                <div className="selected-overlay-category" key={category.name}>
+                  <input
+                    type="color"
+                    value={category.color}
+                    aria-label={`Color for ${category.name}`}
+                    onChange={(event) =>
+                      onViewStateChange({
+                        categories: selected.map((item) =>
+                          item.name === category.name
+                            ? { ...item, color: event.target.value }
+                            : item
+                        )
+                      })
+                    }
+                  />
+                  <span><strong>{category.name}</strong><small>{category.count.toLocaleString()}</small></span>
+                  <label className="overlay-dot-size">
+                    <span>Size</span>
+                    <input
+                      type="range"
+                      min="1"
+                      max="10"
+                      step="0.5"
+                      value={category.size}
+                      aria-label={`Dot size for ${category.name}`}
+                      onChange={(event) =>
+                        onViewStateChange({
+                          categories: selected.map((item) =>
+                            item.name === category.name
+                              ? { ...item, size: Number(event.target.value) }
+                              : item
+                          )
+                        })
+                      }
+                    />
+                    <output>{category.size}</output>
+                  </label>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${category.name}`}
+                    onClick={() =>
+                      onViewStateChange({
+                        categories: selected.filter((item) => item.name !== category.name)
+                      })
+                    }
+                  >
+                    Remove
+                  </button>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="expression-prompt">Showing all transcripts colored by QV.</p>
+          )}
+        </div>
+      )}
+    </div>
   );
 }
 

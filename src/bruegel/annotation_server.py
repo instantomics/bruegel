@@ -6,15 +6,16 @@ import io
 import json
 import math
 import os
+import re
 import secrets
 from collections import OrderedDict
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from importlib.resources import files
-from pathlib import Path
-from pathlib import PurePosixPath
-from typing import Any, Callable, Iterator, Literal
-from urllib.parse import urlsplit
+from pathlib import Path, PurePosixPath
+from typing import Annotated, Any, Literal
+from urllib.parse import quote, urlsplit
 
 import numpy as np
 from fastapi import FastAPI, Header, Query, Request
@@ -24,11 +25,6 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from .annotations import (
-    annotations_to_geojson,
-    validate_annotations_geojson,
-    write_annotations_geojson,
-)
 from .annotation_projects import (
     AnnotationProject,
     ProjectCatalog,
@@ -37,7 +33,12 @@ from .annotation_projects import (
     ResolvedVectorGroup,
     discover_annotation_projects,
 )
-
+from .annotations import (
+    annotations_to_geojson,
+    validate_annotations_geojson,
+    write_annotations_geojson,
+)
+from .direct_view import DirectViewError, resolve_direct_view
 
 EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
@@ -47,7 +48,11 @@ _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185
 _OVERLAY_RENDERER_VERSION = 2
 _EXPRESSION_RENDERER_VERSION = 1
 _OVERLAY_CACHE_SIZE = 8
+_CATEGORY_INDEX_CACHE_SIZE = 8
+_CATEGORY_SELECTION_CACHE_SIZE = 16
 _FEATURE_CACHE_SIZE = 32
+_MAX_SELECTED_CATEGORIES = 8
+_HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
 class ApiModel(BaseModel):
@@ -105,6 +110,20 @@ class OverlayDescriptor(ApiModel):
     visible: bool
     opacity: float
     tile_url: str
+    category_column: str | None = None
+    category_search_url: str | None = None
+    category_tile_url: str | None = None
+
+
+class OverlayCategory(ApiModel):
+    name: str
+    count: int
+
+
+class OverlayCategorySearchResponse(ApiModel):
+    overlay_id: str
+    query: str
+    categories: list[OverlayCategory]
 
 
 class FieldDescriptor(ApiModel):
@@ -367,8 +386,10 @@ class FilesystemGroupStore:
                         geometry_types=group.config.geometry_types,
                     )
                     if replacing_draft:
-                        archive = destination.parent / "archive" / (
-                            f"{destination.stem}.{expected_revision}{destination.suffix}"
+                        archive = (
+                            destination.parent
+                            / "archive"
+                            / (f"{destination.stem}.{expected_revision}{destination.suffix}")
                         )
                         _assert_runtime_path(project, archive)
                         archive.parent.mkdir(parents=True, exist_ok=True)
@@ -567,6 +588,7 @@ def create_annotation_app(
     external_origin: str | None = None,
     restart_callback: Callable[[], None] | None = None,
     proxy_prefix: str = "",
+    view_roots: list[str | Path] | None = None,
 ) -> FastAPI:
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
@@ -574,6 +596,10 @@ def create_annotation_app(
     store = FilesystemGroupStore()
     overlay_cache: OrderedDict[
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
+    ] = OrderedDict()
+    category_index_cache: OrderedDict[tuple[Any, ...], tuple[OverlayCategory, ...]] = OrderedDict()
+    category_selection_cache: OrderedDict[
+        tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]
     ] = OrderedDict()
     feature_cache: OrderedDict[
         tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
@@ -586,6 +612,7 @@ def create_annotation_app(
     app.state.csrf_token = csrf_token
     app.state.catalog = catalog
     app.state.external_origin = _normalize_external_origin(external_origin)
+    app.state.view_roots = tuple(Path(root).resolve() for root in (view_roots or roots or []))
     normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
 
     @app.middleware("http")
@@ -710,6 +737,26 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "no-store"},
         )
 
+    @app.get("/api/v1/view", response_model=ProjectDescriptor)
+    def direct_view_descriptor(descriptor: str, request: Request) -> Response:
+        project = _direct_project(descriptor, app.state.view_roots)
+        query = f"?descriptor={quote(descriptor, safe='')}"
+        payload = _describe_project(
+            project,
+            csrf_token,
+            restart_available=False,
+            proxy_prefix=normalized_prefix,
+            api_root=f"{normalized_prefix}/api/v1/view",
+            query_suffix=query,
+        )
+        etag = canonical_revision(payload.model_dump(mode="json"))
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{etag}"', "Cache-Control": "no-store"},
+        )
+
     @app.get(
         "/api/v1/annotations/{project_id}/groups/{group_id}",
         response_model=GroupResponse,
@@ -831,6 +878,44 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=86400"},
         )
 
+    @app.get("/api/v1/view/rasters/{raster_id}/{z}/{x}/{y}.jpg")
+    def direct_raster_tile(
+        raster_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        descriptor: str,
+    ) -> Response:
+        project = _direct_project(descriptor, app.state.view_roots)
+        try:
+            raster = project.raster(raster_id)
+        except KeyError as error:
+            raise BackendError(
+                "annotation_raster_not_found", "Unknown raster.", status_code=404
+            ) from error
+        _assert_runtime_path(project, raster.path)
+        etag = _asset_etag(
+            raster.path,
+            {
+                "renderer": "jpeg-raster-v1",
+                "tile_size": TILE_SIZE,
+                "quality": 88,
+                "channels": raster.config.channels,
+                "tile": [z, x, y],
+            },
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        tile = _read_raster_tile(raster.path, raster.config.channels, z=z, x=x, y=y)
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/jpeg",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=86400"},
+        )
+
     @app.get("/api/v1/annotations/{project_id}/overlays/{overlay_id}/{z}/{x}/{y}.png")
     def overlay_tile(
         project_id: str, overlay_id: str, z: int, x: int, y: int, request: Request
@@ -887,6 +972,215 @@ def create_annotation_app(
             tile,
             media_type="image/png",
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/api/v1/view/overlays/{overlay_id}/{z}/{x}/{y}.png")
+    def direct_overlay_tile(
+        overlay_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        descriptor: str,
+    ) -> Response:
+        project = _direct_project(descriptor, app.state.view_roots)
+        try:
+            overlay = project.overlay(overlay_id)
+        except KeyError as error:
+            raise BackendError(
+                "annotation_overlay_not_found", "Unknown overlay.", status_code=404
+            ) from error
+        _assert_runtime_path(project, overlay.path)
+        key = _overlay_cache_key(overlay)
+        loaded = overlay_cache.get(key)
+        if loaded is None:
+            loaded = _load_overlay(overlay)
+            overlay_cache[key] = loaded
+            if len(overlay_cache) > _OVERLAY_CACHE_SIZE:
+                overlay_cache.popitem(last=False)
+        else:
+            overlay_cache.move_to_end(key)
+        etag = _asset_etag(
+            overlay.path,
+            {
+                "renderer": f"point-overlay-v{_OVERLAY_RENDERER_VERSION}",
+                "tile_size": TILE_SIZE,
+                "selectors": _overlay_selectors(overlay),
+                "resolved_range": list(loaded[3]),
+                "tile": [z, x, y],
+            },
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        tile = _render_overlay_tile(*loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y)
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/png",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
+    def category_search_payload(
+        project: AnnotationProject,
+        overlay_id: str,
+        query: str,
+        limit: int,
+    ) -> OverlayCategorySearchResponse:
+        overlay = _categorical_overlay(project, overlay_id)
+        key = (*_overlay_cache_key(overlay), "category-index", overlay.config.category_column)
+        categories = category_index_cache.get(key)
+        if categories is None:
+            categories = _load_overlay_category_index(overlay)
+            category_index_cache[key] = categories
+            if len(category_index_cache) > _CATEGORY_INDEX_CACHE_SIZE:
+                category_index_cache.popitem(last=False)
+        else:
+            category_index_cache.move_to_end(key)
+        folded_query = query.casefold()
+
+        def rank(item: OverlayCategory) -> tuple[int, int, str]:
+            folded = item.name.casefold()
+            if folded == folded_query:
+                match_rank = 0
+            elif folded.startswith(folded_query):
+                match_rank = 1
+            else:
+                match_rank = 2
+            return match_rank, -item.count, folded
+
+        matches = [item for item in categories if folded_query in item.name.casefold()]
+        matches.sort(key=rank)
+        return OverlayCategorySearchResponse(
+            overlay_id=overlay_id,
+            query=query,
+            categories=matches[:limit],
+        )
+
+    def category_tile_response(
+        project: AnnotationProject,
+        overlay_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        genes: list[str],
+        colors: list[str],
+        sizes: list[float],
+    ) -> Response:
+        overlay = _categorical_overlay(project, overlay_id)
+        selection = _category_selection(genes, colors, sizes)
+        selected_genes = tuple(item[0] for item in selection)
+        key = (*_overlay_cache_key(overlay), "category-selection", selected_genes)
+        loaded = category_selection_cache.get(key)
+        if loaded is None:
+            loaded = _load_categorical_overlay(overlay, selected_genes)
+            category_selection_cache[key] = loaded
+            if len(category_selection_cache) > _CATEGORY_SELECTION_CACHE_SIZE:
+                category_selection_cache.popitem(last=False)
+        else:
+            category_selection_cache.move_to_end(key)
+        etag = _asset_etag(
+            overlay.path,
+            {
+                "renderer": "categorical-point-overlay-v1",
+                "tile_size": TILE_SIZE,
+                "selectors": _overlay_selectors(overlay),
+                "selection": selection,
+                "tile": [z, x, y],
+            },
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        tile = _render_categorical_overlay_tile(
+            *loaded,
+            colors={gene: color for gene, color, _ in selection},
+            sizes={gene: size for gene, _, size in selection},
+            dimensions=_project_dimensions(project),
+            z=z,
+            x=x,
+            y=y,
+        )
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/png",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/overlays/{overlay_id}/categories",
+        response_model=OverlayCategorySearchResponse,
+    )
+    def overlay_category_search(
+        project_id: str,
+        overlay_id: str,
+        q: str = Query(min_length=1, max_length=256),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> OverlayCategorySearchResponse:
+        return category_search_payload(_project(catalog, project_id), overlay_id, q, limit)
+
+    @app.get(
+        "/api/v1/view/overlays/{overlay_id}/categories",
+        response_model=OverlayCategorySearchResponse,
+    )
+    def direct_overlay_category_search(
+        overlay_id: str,
+        descriptor: str,
+        q: str = Query(min_length=1, max_length=256),
+        limit: int = Query(default=20, ge=1, le=100),
+    ) -> OverlayCategorySearchResponse:
+        return category_search_payload(
+            _direct_project(descriptor, app.state.view_roots), overlay_id, q, limit
+        )
+
+    @app.get("/api/v1/annotations/{project_id}/overlays/{overlay_id}/categories/{z}/{x}/{y}.png")
+    def overlay_category_tile(
+        project_id: str,
+        overlay_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        gene: Annotated[list[str] | None, Query()] = None,
+        color: Annotated[list[str] | None, Query()] = None,
+        size: Annotated[list[float] | None, Query()] = None,
+    ) -> Response:
+        return category_tile_response(
+            _project(catalog, project_id),
+            overlay_id,
+            z,
+            x,
+            y,
+            request,
+            gene or [],
+            color or [],
+            size or [],
+        )
+
+    @app.get("/api/v1/view/overlays/{overlay_id}/categories/{z}/{x}/{y}.png")
+    def direct_overlay_category_tile(
+        overlay_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        descriptor: str,
+        gene: Annotated[list[str] | None, Query()] = None,
+        color: Annotated[list[str] | None, Query()] = None,
+        size: Annotated[list[float] | None, Query()] = None,
+    ) -> Response:
+        return category_tile_response(
+            _direct_project(descriptor, app.state.view_roots),
+            overlay_id,
+            z,
+            x,
+            y,
+            request,
+            gene or [],
+            color or [],
+            size or [],
         )
 
     @app.get(
@@ -1007,6 +1301,7 @@ def create_annotation_app(
     @app.get("/")
     @app.get("/annotations/")
     @app.get("/annotations/{project_id}/")
+    @app.get("/view/")
     def frontend(project_id: str = "") -> HTMLResponse:
         if project_id:
             _project(catalog, project_id)
@@ -1039,8 +1334,10 @@ def _describe_project(
     *,
     restart_available: bool = False,
     proxy_prefix: str = "",
+    api_root: str | None = None,
+    query_suffix: str = "",
 ) -> ProjectDescriptor:
-    api_root = f"{proxy_prefix}/api/v1/annotations/{project.project_id}"
+    api_root = api_root or f"{proxy_prefix}/api/v1/annotations/{project.project_id}"
     rasters = []
     for raster in project.rasters:
         _assert_runtime_path(project, raster.path)
@@ -1072,7 +1369,7 @@ def _describe_project(
                 tile_size=TILE_SIZE,
                 tile_url=(
                     f"{api_root}/rasters/"
-                    f"{raster.config.raster_id}/{{z}}/{{x}}/{{y}}.jpg"
+                    f"{raster.config.raster_id}/{{z}}/{{x}}/{{y}}.jpg{query_suffix}"
                 ),
             )
         )
@@ -1089,7 +1386,19 @@ def _describe_project(
                 opacity=overlay.config.opacity,
                 tile_url=(
                     f"{api_root}/overlays/"
-                    f"{overlay.config.overlay_id}/{{z}}/{{x}}/{{y}}.png"
+                    f"{overlay.config.overlay_id}/{{z}}/{{x}}/{{y}}.png{query_suffix}"
+                ),
+                category_column=overlay.config.category_column,
+                category_search_url=(
+                    f"{api_root}/overlays/{overlay.config.overlay_id}/categories{query_suffix}"
+                    if overlay.config.category_column is not None
+                    else None
+                ),
+                category_tile_url=(
+                    f"{api_root}/overlays/{overlay.config.overlay_id}/categories/"
+                    f"{{z}}/{{x}}/{{y}}.png{query_suffix}"
+                    if overlay.config.category_column is not None
+                    else None
                 ),
             )
         )
@@ -1106,10 +1415,7 @@ def _describe_project(
                 visible=config.visible,
                 opacity=config.opacity,
                 normalization=normalization,
-                search_url=(
-                    f"{api_root}/expressions/"
-                    f"{config.expression_id}/features"
-                ),
+                search_url=(f"{api_root}/expressions/{config.expression_id}/features"),
                 tile_url=(
                     f"{api_root}/expressions/"
                     f"{config.expression_id}/features/{{feature_index}}/{{z}}/{{x}}/{{y}}.png"
@@ -1148,13 +1454,10 @@ def _describe_project(
                 color=config.color or _GROUP_COLORS[index % len(_GROUP_COLORS)],
                 url=f"{api_root}/groups/{config.group_id}",
                 export_url=(
-                    f"{api_root}/groups/{config.group_id}/export"
-                    if config.editable
-                    else None
+                    f"{api_root}/groups/{config.group_id}/export" if config.editable else None
                 ),
                 import_initial_url=(
-                    f"{api_root}/groups/{config.group_id}/"
-                    "draft/import-initial"
+                    f"{api_root}/groups/{config.group_id}/draft/import-initial"
                     if config.editable and group.generated_initial_path is not None
                     else None
                 ),
@@ -1189,6 +1492,38 @@ def _project(catalog: ProjectCatalog, project_id: str) -> AnnotationProject:
         raise BackendError(
             "annotation_project_not_found", f"Unknown project {project_id!r}.", status_code=404
         ) from error
+
+
+def _categorical_overlay(project: AnnotationProject, overlay_id: str) -> ResolvedOverlay:
+    try:
+        overlay = project.overlay(overlay_id)
+    except KeyError as error:
+        raise BackendError(
+            "annotation_overlay_not_found", "Unknown overlay.", status_code=404
+        ) from error
+    _assert_runtime_path(project, overlay.path)
+    if not overlay.path.is_file():
+        raise BackendError(
+            "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
+        )
+    if overlay.config.format != "parquet" or overlay.config.category_column is None:
+        raise BackendError(
+            "annotation_overlay_categories_unavailable",
+            "This overlay does not provide categories.",
+            status_code=404,
+        )
+    return overlay
+
+
+def _direct_project(descriptor: str, roots: tuple[Path, ...]) -> AnnotationProject:
+    if not roots:
+        raise BackendError(
+            "direct_view_disabled", "Direct spatial views are not configured.", status_code=404
+        )
+    try:
+        return resolve_direct_view(descriptor, roots)
+    except DirectViewError as error:
+        raise BackendError("direct_view_invalid", str(error), status_code=422) from error
 
 
 def _group(project: AnnotationProject, group_id: str) -> ResolvedVectorGroup:
@@ -1474,20 +1809,33 @@ def _open_ngff(path: Path):
         raise BackendError(
             "annotation_raster_invalid", f"Invalid OME-NGFF metadata in {path}.", status_code=422
         ) from error
-    if axes != ["c", "y", "x"] or not datasets:
+    expected_dimensions = {("y", "x"): 2, ("c", "y", "x"): 3}
+    dimensions = expected_dimensions.get(tuple(axes))
+    if dimensions is None or not datasets:
         raise BackendError(
-            "annotation_raster_invalid", "Raster axes must be exactly c, y, x.", status_code=422
+            "annotation_raster_invalid",
+            "Raster axes must be y, x or c, y, x.",
+            status_code=422,
         )
-    if any(len(array.shape) != 3 for array in arrays):
+    if any(len(array.shape) != dimensions for array in arrays):
         raise BackendError(
-            "annotation_raster_invalid", "Raster levels must be three-dimensional.", status_code=422
+            "annotation_raster_invalid",
+            "Raster level dimensions do not match their axes.",
+            status_code=422,
         )
     return root, arrays
 
 
 def _raster_dimensions(path: Path) -> tuple[int, int, list[list[int]]]:
     root, arrays = _open_ngff(path)
-    shapes = [[int(value) for value in array.shape] for array in arrays]
+    shapes = [
+        (
+            [1, *[int(value) for value in array.shape]]
+            if len(array.shape) == 2
+            else [int(value) for value in array.shape]
+        )
+        for array in arrays
+    ]
     original = root.attrs.get("bruegel", {}).get("original_shape_yx")
     if original is None:
         height, width = shapes[0][1:]
@@ -1517,16 +1865,22 @@ def _read_raster_tile(
     if not 0 <= z <= max_zoom or x < 0 or y < 0:
         return None
     array = arrays[max_zoom - z]
-    selected = channels or list(range(min(int(array.shape[0]), 3)))
-    if not selected or max(selected) >= array.shape[0]:
+    channel_count = 1 if len(array.shape) == 2 else int(array.shape[0])
+    selected = channels or list(range(min(channel_count, 3)))
+    if not selected or max(selected) >= channel_count:
         raise BackendError(
             "annotation_raster_invalid", "Raster channel selection is invalid.", status_code=422
         )
     x0, y0 = x * TILE_SIZE, y * TILE_SIZE
-    if x0 >= array.shape[2] or y0 >= array.shape[1]:
+    height, width = array.shape[-2:]
+    if x0 >= width or y0 >= height:
         return None
-    x1, y1 = min(x0 + TILE_SIZE, array.shape[2]), min(y0 + TILE_SIZE, array.shape[1])
-    pixels = np.asarray(array[selected, y0:y1, x0:x1])
+    x1, y1 = min(x0 + TILE_SIZE, width), min(y0 + TILE_SIZE, height)
+    pixels = (
+        np.asarray(array[y0:y1, x0:x1])[None, :, :]
+        if len(array.shape) == 2
+        else np.asarray(array[selected, y0:y1, x0:x1])
+    )
     pixels = _as_rgb_uint8(pixels)
     canvas = np.full((TILE_SIZE, TILE_SIZE, 3), 255, dtype=np.uint8)
     canvas[: pixels.shape[0], : pixels.shape[1]] = pixels
@@ -1579,6 +1933,10 @@ def _load_overlay(
             values = np.asarray(cache[config.values_key])
     xs = np.asarray(xs, dtype=np.float64)
     ys = np.asarray(ys, dtype=np.float64)
+    if config.coordinate_transform_xy is not None:
+        x_scale, y_scale, x_offset, y_offset = config.coordinate_transform_xy
+        xs = xs * x_scale + x_offset
+        ys = ys * y_scale + y_offset
     values = np.asarray(values, dtype=np.float64)
     if xs.shape != ys.shape or xs.shape != values.shape or xs.ndim != 1:
         raise BackendError(
@@ -1603,6 +1961,113 @@ def _load_overlay(
             high = low + 1.0
     value_range = (low, high)
     return xs, ys, values, value_range
+
+
+def _load_overlay_category_index(overlay: ResolvedOverlay) -> tuple[OverlayCategory, ...]:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    category_column = overlay.config.category_column
+    assert category_column is not None
+    values = pq.read_table(overlay.path, columns=[category_column])[
+        category_column
+    ].combine_chunks()
+    if pa.types.is_binary(values.type) or pa.types.is_large_binary(values.type):
+        values = pc.cast(values, pa.string())
+    elif not (pa.types.is_string(values.type) or pa.types.is_large_string(values.type)):
+        raise BackendError(
+            "annotation_overlay_invalid",
+            "Overlay categories must be strings or UTF-8 bytes.",
+            status_code=422,
+        )
+    counts = pc.value_counts(values)
+    categories = [
+        OverlayCategory(name=str(item["values"]), count=int(item["counts"]))
+        for item in counts.to_pylist()
+        if item["values"] is not None
+    ]
+    categories.sort(key=lambda item: (-item.count, item.name.casefold()))
+    return tuple(categories)
+
+
+def _load_categorical_overlay(
+    overlay: ResolvedOverlay, categories: tuple[str, ...]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if not categories:
+        empty = np.asarray([], dtype=np.float64)
+        return empty, empty.copy(), np.asarray([], dtype=object)
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    config = overlay.config
+    assert config.coordinate_columns_yx is not None and config.category_column is not None
+    y_column, x_column = config.coordinate_columns_yx
+    category_type = pq.read_schema(overlay.path).field(config.category_column).type
+    if pa.types.is_binary(category_type) or pa.types.is_large_binary(category_type):
+        filter_categories: list[str | bytes] = [category.encode("utf-8") for category in categories]
+    elif pa.types.is_string(category_type) or pa.types.is_large_string(category_type):
+        filter_categories = list(categories)
+    else:
+        raise BackendError(
+            "annotation_overlay_invalid",
+            "Overlay categories must be strings or UTF-8 bytes.",
+            status_code=422,
+        )
+    table = pq.read_table(
+        overlay.path,
+        columns=[y_column, x_column, config.category_column],
+        filters=[(config.category_column, "in", filter_categories)],
+    )
+    ys = np.asarray(table[y_column].to_numpy(zero_copy_only=False), dtype=np.float64)
+    xs = np.asarray(table[x_column].to_numpy(zero_copy_only=False), dtype=np.float64)
+    category_values = table[config.category_column].combine_chunks()
+    if pa.types.is_binary(category_values.type) or pa.types.is_large_binary(category_values.type):
+        category_values = pc.cast(category_values, pa.string())
+    values = np.asarray(category_values.to_numpy(zero_copy_only=False), dtype=object)
+    if config.coordinate_transform_xy is not None:
+        x_scale, y_scale, x_offset, y_offset = config.coordinate_transform_xy
+        xs = xs * x_scale + x_offset
+        ys = ys * y_scale + y_offset
+    if xs.shape != ys.shape or xs.shape != values.shape or xs.ndim != 1:
+        raise BackendError(
+            "annotation_overlay_invalid",
+            "Overlay coordinate and category lengths differ.",
+            status_code=422,
+        )
+    finite_rows = np.isfinite(xs) & np.isfinite(ys)
+    xs, ys, values = xs[finite_rows], ys[finite_rows], values[finite_rows]
+    order = np.argsort(xs, kind="stable")
+    return xs[order], ys[order], values[order]
+
+
+def _category_selection(
+    genes: list[str], colors: list[str], sizes: list[float]
+) -> tuple[tuple[str, str, float], ...]:
+    if not genes or len(genes) != len(colors) or len(genes) != len(sizes):
+        raise BackendError(
+            "annotation_overlay_selection_invalid",
+            "Provide one color and dot size for each selected gene.",
+            status_code=422,
+        )
+    if len(genes) > _MAX_SELECTED_CATEGORIES or len(set(genes)) != len(genes):
+        raise BackendError(
+            "annotation_overlay_selection_invalid",
+            f"Select between 1 and {_MAX_SELECTED_CATEGORIES} distinct genes.",
+            status_code=422,
+        )
+    if (
+        any(not gene or len(gene) > 256 for gene in genes)
+        or any(_HEX_COLOR.fullmatch(color) is None for color in colors)
+        or any(not math.isfinite(size) or not 1 <= size <= 10 for size in sizes)
+    ):
+        raise BackendError(
+            "annotation_overlay_selection_invalid",
+            "Gene names, colors, or dot sizes are invalid.",
+            status_code=422,
+        )
+    return tuple(zip(genes, (color.lower() for color in colors), sizes, strict=True))
 
 
 def _render_overlay_tile(
@@ -1649,6 +2114,48 @@ def _render_overlay_tile(
     return output.getvalue()
 
 
+def _render_categorical_overlay_tile(
+    xs: np.ndarray,
+    ys: np.ndarray,
+    values: np.ndarray,
+    *,
+    colors: dict[str, str],
+    sizes: dict[str, float],
+    dimensions: tuple[int, int, list[list[int]]],
+    z: int,
+    x: int,
+    y: int,
+) -> bytes | None:
+    from PIL import Image, ImageColor, ImageDraw
+
+    _, _, shapes = dimensions
+    max_zoom = len(shapes) - 1
+    if not 0 <= z <= max_zoom or x < 0 or y < 0:
+        return None
+    level_shape = shapes[max_zoom - z]
+    if x * TILE_SIZE >= level_shape[2] or y * TILE_SIZE >= level_shape[1]:
+        return None
+    canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
+    if z >= max(0, max_zoom - 5):
+        scale = 2 ** (max_zoom - z)
+        xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
+        ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
+        left, right = np.searchsorted(xs, [xmin, xmax])
+        selected = np.flatnonzero((ys[left:right] >= ymin) & (ys[left:right] < ymax)) + left
+        draw = ImageDraw.Draw(canvas, "RGBA")
+        rgb_colors = {name: ImageColor.getrgb(color) for name, color in colors.items()}
+        for index in selected:
+            px = (float(xs[index]) - xmin) / scale
+            py = (float(ys[index]) - ymin) / scale
+            category = str(values[index])
+            color = rgb_colors[category]
+            radius = max(0.5, sizes[category] / scale)
+            draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(*color, 210))
+    output = io.BytesIO()
+    canvas.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
 def _magma(value: float) -> tuple[int, int, int]:
     stops = (
         (0, 0, 4),
@@ -1659,7 +2166,7 @@ def _magma(value: float) -> tuple[int, int, int]:
         (252, 253, 191),
     )
     position = value * (len(stops) - 1)
-    index = min(int(math.floor(position)), len(stops) - 2)
+    index = min(math.floor(position), len(stops) - 2)
     fraction = position - index
     return tuple(
         round(stops[index][channel] * (1 - fraction) + stops[index + 1][channel] * fraction)
@@ -1674,7 +2181,9 @@ def _overlay_selectors(overlay: ResolvedOverlay) -> dict[str, Any]:
         "coordinate_columns_yx": config.coordinate_columns_yx,
         "coordinates_key": config.coordinates_key,
         "value_column": config.value_column,
+        "category_column": config.category_column,
         "values_key": config.values_key,
+        "coordinate_transform_xy": config.coordinate_transform_xy,
     }
 
 
@@ -1689,9 +2198,11 @@ def _overlay_cache_key(overlay: ResolvedOverlay) -> tuple[Any, ...]:
         tuple(config.coordinate_columns_yx or ()),
         config.coordinates_key,
         config.value_column,
+        config.category_column,
         config.values_key,
         config.minimum,
         config.maximum,
+        tuple(config.coordinate_transform_xy or ()),
     )
 
 
@@ -1740,8 +2251,8 @@ def _frontend_html(project_id: str, csrf_token: str, proxy_prefix: str = "") -> 
 
 
 __all__ = [
-    "FilesystemGroupStore",
     "MAX_REQUEST_BYTES",
+    "FilesystemGroupStore",
     "canonical_revision",
     "create_annotation_app",
 ]

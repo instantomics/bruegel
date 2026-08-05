@@ -6,16 +6,16 @@ import os
 from pathlib import Path
 
 import numpy as np
-import pytest
 import pyarrow as pa
 import pyarrow.parquet as pq
+import pytest
 import zarr
 from fastapi.testclient import TestClient
 from PIL import Image
 
 from bruegel.annotation_projects import ManifestError, discover_annotation_projects
-from bruegel.annotation_server import create_annotation_app
-
+from bruegel.annotation_server import _load_overlay, create_annotation_app
+from bruegel.direct_view import DirectSpatialView, encode_direct_view, resolve_direct_view
 
 EMPTY = {"type": "FeatureCollection", "features": []}
 
@@ -49,7 +49,14 @@ def _write_project(root: Path) -> None:
         inverse_scores=np.array([0.9, 0.25]),
     )
     pq.write_table(
-        pa.table({"y": [10.0, 514.0], "x": [20.0, 516.0], "value": [0.25, 0.9]}),
+        pa.table(
+            {
+                "y": [10.0, 514.0],
+                "x": [20.0, 516.0],
+                "value": [0.25, 0.9],
+                "gene": pa.array(["EPCAM", "ACTB"], type=pa.binary()),
+            }
+        ),
         root / "input" / "points.parquet",
     )
     reviewed = root / "annotations" / "reviewed.geojson"
@@ -86,6 +93,7 @@ path = "input/points.parquet"
 format = "parquet"
 coordinate_columns_yx = ["y", "x"]
 value_column = "value"
+category_column = "gene"
 
 [[projects.overlays]]
 overlay_id = "inverse_score"
@@ -154,6 +162,10 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
     assert descriptor["rasters"][0]["level_shapes_cyx"] == [[3, 515, 517], [3, 258, 259]]
     assert descriptor["groups"][0]["geometry_types"] == ["polygon", "point", "path"]
     assert descriptor["groups"][0]["fields"][1]["minimum"] == 0.0
+    assert descriptor["overlays"][1]["category_column"] == "gene"
+    assert descriptor["overlays"][1]["category_search_url"].endswith(
+        "/overlays/parquet_score/categories"
+    )
     assert response.headers["etag"]
     assert response.headers["x-content-type-options"] == "nosniff"
 
@@ -214,6 +226,76 @@ def test_proxy_prefix_and_restart_contract(project_client: tuple[TestClient, Pat
     )
     assert response.status_code == 200
     assert restarted == [True]
+
+
+def test_stateless_direct_view_resolves_confined_resources_and_transforms_points(
+    project_client: tuple[TestClient, Path],
+) -> None:
+    original, root = project_client
+    dapi_path = root / "input" / "dapi.ome.zarr"
+    dapi = zarr.open_group(str(dapi_path), mode="w", zarr_version=2)
+    dapi.create_dataset("0", data=np.full((515, 517), 120, dtype=np.uint16))
+    dapi.attrs["multiscales"] = [
+        {
+            "version": "0.4",
+            "axes": [
+                {"name": "y", "type": "space"},
+                {"name": "x", "type": "space"},
+            ],
+            "datasets": [{"path": "0"}],
+        }
+    ]
+    view = DirectSpatialView.model_validate(
+        {
+            "schema_version": 1,
+            "title": "Segmentation field",
+            "description": "DAPI and candidate-visible transcripts",
+            "coordinate_extent": [0.0, 0.0, 517.0, 515.0],
+            "units": "image pixels",
+            "raster": {"path": "input/dapi.ome.zarr", "channels": [0]},
+            "points": {
+                "path": "input/points.parquet",
+                "coordinate_columns_yx": ["y", "x"],
+                "value_column": "value",
+                "coordinate_transform_xy": [2.0, 3.0, 1.0, 2.0],
+            },
+        }
+    )
+    descriptor = encode_direct_view(view)
+    resolved = resolve_direct_view(descriptor, (root,))
+    xs, ys, values, _ = _load_overlay(resolved.overlays[0])
+    assert xs.tolist() == [41.0, 1033.0]
+    assert ys.tolist() == [32.0, 1544.0]
+    assert values.tolist() == [0.25, 0.9]
+
+    client = TestClient(
+        create_annotation_app(
+            catalog=original.app.state.catalog,
+            proxy_prefix="/bruegel",
+            view_roots=[root],
+        )
+    )
+    response = client.get("/api/v1/view", params={"descriptor": descriptor})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["title"] == "Segmentation field"
+    assert payload["groups"] == []
+    assert payload["rasters"][0]["tile_url"].startswith("/bruegel/api/v1/view/rasters/dapi/")
+    assert "descriptor=" in payload["overlays"][0]["tile_url"]
+    assert (
+        client.get(
+            "/api/v1/view/rasters/dapi/0/0/0.jpg", params={"descriptor": descriptor}
+        ).status_code
+        == 200
+    )
+
+    escaped = view.model_copy(
+        update={"raster": view.raster.model_copy(update={"path": "../image.ome.zarr"})}
+    )
+    assert (
+        client.get("/api/v1/view", params={"descriptor": encode_direct_view(escaped)}).status_code
+        == 422
+    )
 
 
 def test_untrusted_host_is_rejected(project_client: tuple[TestClient, Path]) -> None:
@@ -383,6 +465,36 @@ def test_raster_edge_tile_and_overlay_png(project_client: tuple[TestClient, Path
     assert np.asarray(Image.open(io.BytesIO(parquet.content)))[..., 3].max() > 0
 
 
+def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, Path]) -> None:
+    client, _ = project_client
+    search = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories", params={"q": "act"}
+    )
+    assert search.status_code == 200
+    assert search.json()["categories"] == [{"name": "ACTB", "count": 1}]
+
+    tile = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",
+        params={"gene": "EPCAM", "color": "#12ab34", "size": "4"},
+    )
+    assert tile.status_code == 200
+    pixels = np.asarray(Image.open(io.BytesIO(tile.content)))
+    assert pixels[10, 20].tolist() == [18, 171, 52, 210]
+    small_tile = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",
+        params={"gene": "EPCAM", "color": "#12ab34", "size": "1"},
+    )
+    small_pixels = np.asarray(Image.open(io.BytesIO(small_tile.content)))
+    assert np.count_nonzero(small_pixels[..., 3]) < np.count_nonzero(pixels[..., 3])
+    assert (
+        client.get(
+            "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",
+            params={"gene": "EPCAM"},
+        ).status_code
+        == 422
+    )
+
+
 def test_same_file_overlay_selectors_have_distinct_cache_and_etag(
     project_client: tuple[TestClient, Path],
 ) -> None:
@@ -493,9 +605,7 @@ def test_initial_draft_import_is_explicit_validated_and_create_only(
     assert reset.status_code == 200
     assert reset.json()["geojson"]["features"][0]["properties"]["confidence"] == 0.9
     archive = root / "output/annotation_projects/sample/drafts/archive"
-    assert [path.name for path in archive.iterdir()] == [
-        f'regions.{current["revision"]}.geojson'
-    ]
+    assert [path.name for path in archive.iterdir()] == [f"regions.{current['revision']}.geojson"]
 
 
 def test_generated_initial_is_directly_editable_when_no_reviewed_copy_exists(

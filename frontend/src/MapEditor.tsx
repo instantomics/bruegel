@@ -26,6 +26,9 @@ import type {
   GeometryKind,
   GroupPayload,
   LayerSettings,
+  OverlayLayerSpec,
+  OverlayViewState,
+  OverlayViewStates,
   PolygonOperation,
   ProjectDetail,
   SelectedAnnotation,
@@ -42,6 +45,7 @@ interface MapEditorProps {
   groups: LoadedGroup[];
   layerSettings: LayerSettings;
   expressionViewStates: ExpressionViewStates;
+  overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
   drawMode: GeometryKind | null;
   polygonOperation: PolygonOperation | null;
@@ -127,6 +131,26 @@ function expressionTileUrl(
   return `${path}${separator}vmin=${encodeURIComponent(state.vmin)}&vmax=${encodeURIComponent(state.vmax)}`;
 }
 
+function overlayTileUrl(
+  overlay: OverlayLayerSpec,
+  state: OverlayViewState | undefined,
+  levelCount: number,
+  tileCoordinate: number[] | null
+): string | undefined {
+  const categories = state?.categories ?? [];
+  const template = categories.length > 0 ? overlay.category_tile_url : overlay.tile_url;
+  if (!template) return undefined;
+  const path = tileUrl(template, levelCount, tileCoordinate);
+  if (!path || categories.length === 0) return path;
+  const requestUrl = new URL(path, window.location.href);
+  for (const category of categories) {
+    requestUrl.searchParams.append("gene", category.name);
+    requestUrl.searchParams.append("color", category.color);
+    requestUrl.searchParams.append("size", String(category.size));
+  }
+  return requestUrl.toString();
+}
+
 function vectorStyle(spec: VectorGroupSpec): Style {
   return new Style({
     stroke: new Stroke({
@@ -181,6 +205,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     groups,
     layerSettings,
     expressionViewStates,
+    overlayViewStates,
     activeGroupId,
     drawMode,
     polygonOperation,
@@ -377,7 +402,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         source: new TileImage({
           projection: mapProjection,
           tileGrid,
-          tileUrlFunction: (coordinate) => tileUrl(overlay.tile_url, overlayLevels, coordinate),
+          tileUrlFunction: (coordinate) =>
+            overlayTileUrl(
+              overlay,
+              overlayViewStates[overlay.overlay_id],
+              overlayLevels,
+              coordinate
+            ),
           wrapX: false
         }),
         visible: overlay.visible,
@@ -495,6 +526,19 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       layer?.setOpacity(setting.opacity);
     }
   }, [layerSettings]);
+
+  useEffect(() => {
+    for (const overlay of project.overlays) {
+      const layer = layersRef.current.get(overlayKey(overlay.overlay_id));
+      const source = layer instanceof TileLayer ? layer.getSource() : null;
+      if (!source) continue;
+      const state = overlayViewStates[overlay.overlay_id];
+      source.setTileUrlFunction((coordinate) =>
+        overlayTileUrl(overlay, state, overlayLevelCount(project), coordinate)
+      );
+      source.refresh();
+    }
+  }, [overlayViewStates, project]);
 
   useEffect(() => {
     for (const expression of project.expressions) {

@@ -51,6 +51,7 @@ code,
 .generated-active span,
 .expression-search > span,
 .selected-expression-id > span,
+.selected-overlay-category strong,
 .expression-range span {
   font-family: var(--pt-font-mono, "SFMono-Regular", Consolas, monospace);
 }
@@ -523,6 +524,15 @@ code,
   border: 1px solid var(--pt-border, #d9dde2);
 }
 
+.overlay-category-control {
+  background: var(--pt-surface-subtle, #f8f9fa);
+  border: 1px solid var(--pt-border, #d9dde2);
+}
+
+.overlay-category-control .layer-control {
+  border-bottom: 1px solid var(--pt-border, #d9dde2);
+}
+
 .expression-control .layer-control {
   border-bottom: 1px solid var(--pt-border, #d9dde2);
 }
@@ -654,6 +664,93 @@ code,
 
 .expression-range .pt-button {
   grid-column: 1 / -1;
+}
+
+.selected-overlay-categories {
+  display: grid;
+  gap: 4px;
+}
+
+.selected-overlay-category {
+  display: grid;
+  grid-template-columns: 24px minmax(0, 1fr) auto;
+  gap: 7px;
+  align-items: center;
+  padding: 5px 6px;
+  background: var(--pt-surface, #fff);
+  border: 1px solid var(--pt-border, #d9dde2);
+}
+
+.selected-overlay-category input[type="color"] {
+  width: 24px;
+  height: 24px;
+  padding: 2px;
+  background: transparent;
+  border: 1px solid var(--pt-border-strong, #b8c0c9);
+  cursor: pointer;
+  grid-column: 1;
+  grid-row: 1;
+}
+
+.selected-overlay-category > span {
+  grid-column: 2;
+  grid-row: 1;
+}
+
+.selected-overlay-category span,
+.selected-overlay-category strong,
+.selected-overlay-category small {
+  min-width: 0;
+  display: block;
+}
+
+.selected-overlay-category strong {
+  overflow: hidden;
+  font-size: 10px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.selected-overlay-category small {
+  color: var(--pt-text-muted, #68717d);
+  font-size: 8px;
+}
+
+.selected-overlay-category button {
+  padding: 2px;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 8px;
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  grid-column: 3;
+  grid-row: 1;
+}
+
+.selected-overlay-category button:hover,
+.selected-overlay-category button:focus-visible {
+  color: var(--pt-danger, #a13d35);
+}
+
+.overlay-dot-size {
+  display: grid;
+  grid-column: 2 / 4;
+  grid-row: 2;
+  grid-template-columns: 26px 1fr 18px;
+  gap: 5px;
+  align-items: center;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 8px;
+}
+
+.overlay-dot-size input {
+  min-width: 0;
+  width: 100%;
+  accent-color: var(--pt-accent, #2463a8);
+}
+
+.overlay-dot-size output {
+  text-align: right;
 }
 
 .project-note {

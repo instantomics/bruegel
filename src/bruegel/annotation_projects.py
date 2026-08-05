@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -8,7 +9,6 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .annotations import AnnotationField
-
 
 JsonScalar = str | int | float | bool | None
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
@@ -46,11 +46,13 @@ class OverlayConfig(StrictModel):
     coordinate_columns_yx: list[str] | None = None
     coordinates_key: str | None = None
     value_column: str | None = None
+    category_column: str | None = None
     values_key: str | None = None
     visible: bool = False
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
     minimum: float | None = None
     maximum: float | None = None
+    coordinate_transform_xy: list[float] | None = None
 
     @model_validator(mode="after")
     def validate_format_fields(self) -> OverlayConfig:
@@ -68,6 +70,15 @@ class OverlayConfig(StrictModel):
                 raise ValueError("NPZ overlays require coordinates_key and values_key")
             if self.coordinate_columns_yx is not None or self.value_column is not None:
                 raise ValueError("NPZ overlays cannot declare Parquet columns")
+            if self.category_column is not None:
+                raise ValueError("NPZ overlays cannot declare category_column")
+        if self.coordinate_transform_xy is not None:
+            if len(self.coordinate_transform_xy) != 4 or not all(
+                math.isfinite(value) for value in self.coordinate_transform_xy
+            ):
+                raise ValueError("coordinate_transform_xy must contain four finite values")
+            if self.coordinate_transform_xy[0] == 0 or self.coordinate_transform_xy[1] == 0:
+                raise ValueError("coordinate_transform_xy scales must be nonzero")
         return self
 
 
@@ -171,7 +182,7 @@ class ProjectConfig(StrictModel):
     rasters: list[RasterConfig] = Field(min_length=1)
     overlays: list[OverlayConfig] = Field(default_factory=list)
     expressions: list[ExpressionConfig] = Field(default_factory=list)
-    groups: list[VectorGroupConfig] = Field(min_length=1)
+    groups: list[VectorGroupConfig] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_project(self) -> ProjectConfig:

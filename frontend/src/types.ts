@@ -38,7 +38,30 @@ export interface OverlayLayerSpec {
   visible: boolean;
   opacity: number;
   tile_url: string;
+  category_column?: string | null;
+  category_search_url?: string | null;
+  category_tile_url?: string | null;
 }
+
+export interface OverlayCategory {
+  name: string;
+  count: number;
+}
+
+export interface OverlayCategorySearchResponse {
+  categories: OverlayCategory[];
+}
+
+export interface SelectedOverlayCategory extends OverlayCategory {
+  color: string;
+  size: number;
+}
+
+export interface OverlayViewState {
+  categories: SelectedOverlayCategory[];
+}
+
+export type OverlayViewStates = Record<string, OverlayViewState>;
 
 export interface ExpressionLayerSpec {
   expression_id: string;

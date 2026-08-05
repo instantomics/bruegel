@@ -6,16 +6,17 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
+from bruegel.spatial_histology import detect_hne_vein_regions
 from bruegel.spatial_report import (
     compute_gene_module_scores,
     plot_exclusion_support,
     plot_module_grid,
     plot_mosaic_splits,
     plot_registered_spatial_categories,
+    plot_registered_transcript_categories,
     plot_spatial_values,
     select_zoom_extent,
 )
-from bruegel.spatial_histology import detect_hne_vein_regions
 
 
 def _adata():
@@ -82,6 +83,24 @@ def test_registered_categories_reject_missing_colors():
         )
 
 
+def test_registered_transcript_categories_overlay_selected_genes():
+    figure = plot_registered_transcript_categories(
+        np.arange(100, dtype=np.float32).reshape(10, 10),
+        np.asarray([[11.0, 22.0], [13.0, 24.0], [15.0, 26.0]]),
+        ["GeneA", "GeneB", "other"],
+        category_colors={"GeneA": "#ff0000", "GeneB": "#0000ff"},
+        image_origin_um=(10.0, 20.0),
+        pixel_size_um=(1.0, 1.0),
+        point_sizes={"GeneA": 3.0, "GeneB": 7.0},
+    )
+
+    axis = figure.axes[0]
+    assert len(axis.collections) == 2
+    assert axis.get_xlim() == (10.0, 20.0)
+    assert axis.get_ylim() == (30.0, 20.0)
+    plt.close(figure)
+
+
 def test_hne_vein_detection_classifies_disjoint_zonation_regions():
     image = np.full((48, 48, 3), [0.45, 0.15, 0.55], dtype=np.float32)
     image[7:14, 7:14] = 0.95
@@ -112,9 +131,7 @@ def test_hne_vein_detection_classifies_disjoint_zonation_regions():
     assert set(result.components["vein_type"]) == {"portal", "central"}
     assert len(result.components) == 2
     assert observations["vein_core"].sum() >= 2
-    assert not (
-        observations["portal_vein_allowed"] & observations["central_vein_allowed"]
-    ).any()
+    assert not (observations["portal_vein_allowed"] & observations["central_vein_allowed"]).any()
     assert observations["vascular_allowed"].equals(
         observations["portal_vein_allowed"] | observations["central_vein_allowed"]
     )

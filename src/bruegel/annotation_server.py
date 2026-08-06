@@ -1630,8 +1630,10 @@ def _read_json_object(path: Path) -> dict[str, Any]:
 
 
 def _assert_runtime_path(project: AnnotationProject, path: Path) -> None:
-    root = project.root.resolve()
-    if not path.resolve(strict=False).is_relative_to(root):
+    resolved = path.resolve(strict=False)
+    roots = (project.root.resolve(), project.output_path.resolve(strict=False))
+    root = next((candidate for candidate in roots if resolved.is_relative_to(candidate)), None)
+    if root is None:
         raise BackendError(
             "annotation_path_unsafe", "Annotation path escaped its root.", status_code=409
         )

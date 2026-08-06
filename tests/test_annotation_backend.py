@@ -176,6 +176,34 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
         discover_annotation_projects([tmp_path])
 
 
+def test_output_uri_remains_runtime_confined(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path / "source"
+    root.mkdir()
+    _write_project(root)
+    output_root = tmp_path / "managed-output"
+    monkeypatch.setenv("IOMIX_OUTPUT_ROOT", str(output_root))
+    manifest = root / "bruegel.toml"
+    text = manifest.read_text(encoding="utf-8")
+    text = (
+        text.replace(
+            'output_path = "output/annotation_projects/sample"',
+            'output_path = "output://sources/test-source/annotation_projects/sample"',
+        )
+        .replace(
+            'draft_path = "output/annotation_projects/sample/drafts/regions.geojson"',
+            'draft_path = "output://sources/test-source/annotation_projects/sample/drafts/regions.geojson"',
+        )
+        .replace(
+            'generated_initial_path = "output/annotation_projects/sample/initial/regions.geojson"',
+            'generated_initial_path = "output://sources/test-source/annotation_projects/sample/initial/regions.geojson"',
+        )
+    )
+    manifest.write_text(text, encoding="utf-8")
+
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    assert client.get("/api/v1/annotations/sample").status_code == 200
+
+
 def test_react_frontend_assets_are_served(project_client: tuple[TestClient, Path]) -> None:
     client, _ = project_client
     dashboard = client.get("/annotations/")

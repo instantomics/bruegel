@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -496,6 +497,11 @@ def _resolve_confined(
     *,
     must_exist: bool = False,
 ) -> Path:
+    if value.startswith("output://"):
+        path = _resolve_output_uri(value, role)
+        if must_exist and not path.exists():
+            raise ManifestError(f"{role} does not exist: {path}")
+        return path
     candidate = Path(value)
     if candidate.is_absolute() or ".." in candidate.parts:
         raise ManifestError(f"{role} must be a root-relative confined path")
@@ -506,6 +512,22 @@ def _resolve_confined(
         raise ManifestError(f"{role} escapes the manifest root")
     if must_exist and not resolved.exists():
         raise ManifestError(f"{role} does not exist: {resolved}")
+    return resolved
+
+
+def _resolve_output_uri(value: str, role: str) -> Path:
+    relative = Path(value.removeprefix("output://"))
+    if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+        raise ManifestError(f"{role} contains an invalid output URI")
+    output_root = os.environ.get("IOMIX_OUTPUT_ROOT")
+    if not output_root:
+        raise ManifestError(f"{role} uses an output URI but IOMIX_OUTPUT_ROOT is not configured")
+    root = Path(output_root).expanduser().resolve()
+    path = root.joinpath(relative)
+    _reject_symlink_path(root, path, role)
+    resolved = path.resolve(strict=False)
+    if not resolved.is_relative_to(root):
+        raise ManifestError(f"{role} escapes the output root")
     return resolved
 
 

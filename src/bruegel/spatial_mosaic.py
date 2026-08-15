@@ -20,6 +20,15 @@ class SpatialMosaic:
         return x_min, y_min, x_min + self.tile_size[0], y_min + self.tile_size[1]
 
 
+@dataclass(frozen=True, slots=True)
+class SpatialMosaicPartition:
+    group_labels: np.ndarray
+    tile_indices: np.ndarray
+    origin: tuple[float, float]
+    included_items: np.ndarray
+    tile_ids: tuple[str, ...]
+
+
 def assign_spatial_mosaic(
     coordinates,
     *,
@@ -41,9 +50,14 @@ def assign_spatial_mosaic(
     group_count = int(group_count)
     if group_count < 1:
         raise ValueError("group_count must be positive")
-    scaled = (values - grid_origin) / dimensions
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = (values - grid_origin) / dimensions
+    max_index = np.iinfo(np.int64).max
+    if not np.isfinite(scaled).all() or np.any(np.abs(scaled) > max_index):
+        raise ValueError("tile indices exceed the supported integer range")
     nearest = np.rint(scaled)
-    tolerance = 16 * np.finfo(np.float64).eps * np.maximum(1.0, np.abs(scaled))
+    subtraction_scale = np.maximum(np.abs(values), np.abs(grid_origin))
+    tolerance = 16 * np.finfo(np.float64).eps * np.maximum(1.0, subtraction_scale) / dimensions
     scaled = np.where(np.abs(scaled - nearest) <= tolerance, nearest, scaled)
     tile_indices = np.floor(scaled).astype(np.int64)
     group_indices = np.mod(tile_indices[:, 0] + tile_indices[:, 1], group_count)
@@ -70,6 +84,60 @@ def summarize_mosaic_tiles(mosaic: SpatialMosaic) -> np.ndarray:
     return np.column_stack((tiles, groups, counts)).astype(np.int64, copy=False)
 
 
+def partition_spatial_mosaic(
+    coordinates,
+    *,
+    tile_size: float | Sequence[float],
+    group_names: Sequence[str],
+    sections: Sequence[str],
+    min_items_per_tile: int,
+) -> SpatialMosaicPartition:
+    """Label physical tiles and exclude tiles below a shared size threshold."""
+
+    values = np.asarray(coordinates, dtype=np.float64)
+    if values.ndim != 2 or values.shape[1] != 2 or not len(values):
+        raise ValueError("coordinates must have shape [items, 2] and not be empty")
+    names = tuple(group_names)
+    if not names or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError("group_names must contain non-empty strings")
+    if len(names) != len(set(names)):
+        raise ValueError("group_names must be unique")
+    section_values = tuple(sections)
+    if len(section_values) != len(values) or any(not value for value in section_values):
+        raise ValueError("sections must align to coordinates")
+    if isinstance(min_items_per_tile, bool) or min_items_per_tile < 1:
+        raise ValueError("min_items_per_tile must be positive")
+
+    origin = tuple(float(value) for value in values.min(axis=0))
+    mosaic = assign_spatial_mosaic(
+        values,
+        tile_size=tile_size,
+        group_count=len(names),
+        origin=origin,
+    )
+    labels = np.asarray(names)[mosaic.group_indices]
+    tile_ids = tuple(
+        f"{section}--tile-{int(tile[0])}-{int(tile[1])}"
+        for section, tile in zip(section_values, mosaic.tile_indices, strict=True)
+    )
+    counts: dict[str, int] = {}
+    for tile_id in tile_ids:
+        counts[tile_id] = counts.get(tile_id, 0) + 1
+    included = np.asarray(
+        [counts[tile_id] >= min_items_per_tile for tile_id in tile_ids],
+        dtype=np.bool_,
+    )
+    labels.setflags(write=False)
+    included.setflags(write=False)
+    return SpatialMosaicPartition(
+        group_labels=labels,
+        tile_indices=mosaic.tile_indices,
+        origin=origin,
+        included_items=included,
+        tile_ids=tile_ids,
+    )
+
+
 def _tile_size(value: float | Sequence[float]) -> tuple[float, float]:
     values = np.asarray(value, dtype=np.float64)
     if values.ndim == 0:
@@ -86,4 +154,10 @@ def _origin(value: Sequence[float]) -> tuple[float, float]:
     return float(values[0]), float(values[1])
 
 
-__all__ = ["SpatialMosaic", "assign_spatial_mosaic", "summarize_mosaic_tiles"]
+__all__ = [
+    "SpatialMosaic",
+    "SpatialMosaicPartition",
+    "assign_spatial_mosaic",
+    "partition_spatial_mosaic",
+    "summarize_mosaic_tiles",
+]

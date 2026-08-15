@@ -1,0 +1,164 @@
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import replace
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+from scipy import sparse
+
+from .decon_data import PreparedEvaluationDataset, PreparedReference
+
+
+def save_reference_archive(path: str | Path, references: tuple[PreparedReference, ...]) -> None:
+    arrays: dict[str, np.ndarray] = {}
+    for index, reference in enumerate(references):
+        reference.validate()
+        _store_csr(arrays, f"reference_{index}_counts", reference.counts)
+        _store_csr(arrays, f"reference_{index}_annotations", reference.annotations)
+    np.savez_compressed(path, **arrays)
+
+
+def reference_metadata(references: tuple[PreparedReference, ...]) -> list[dict[str, Any]]:
+    result = []
+    for index, reference in enumerate(references):
+        reference.validate()
+        result.append(
+            {
+                "dataset_id": reference.dataset_id,
+                "gene_ids": list(reference.gene_ids),
+                "counts_key": f"reference_{index}_counts",
+                "cell_ids": list(reference.cell_ids),
+                "sample_ids": list(reference.sample_ids),
+                "samples": [
+                    {
+                        "sample_id": sample.sample_id,
+                        "material_type": sample.material_type,
+                        "metadata": dict(sample.metadata),
+                    }
+                    for sample in reference.samples
+                ],
+                "material_types": list(reference.material_types),
+                "cell_type_ids": list(reference.cell_type_ids),
+                "annotations_key": f"reference_{index}_annotations",
+                "selected_cell_type_ids": list(reference.selected_cell_type_ids),
+                "cell_type_edges": (
+                    None
+                    if reference.cell_type_edges is None
+                    else [list(edge) for edge in reference.cell_type_edges]
+                ),
+                "cell_type_mapping": dict(reference.cell_type_mapping),
+                "metadata": dict(reference.metadata),
+                "cell_metadata": {
+                    str(key): list(values) for key, values in reference.cell_metadata.items()
+                },
+            }
+        )
+    return result
+
+
+def spatial_axis_sha256(bin_ids: tuple[str, ...]) -> str:
+    encoded = json.dumps(list(bin_ids), ensure_ascii=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def normalized_dataset_for_hash(
+    dataset: PreparedEvaluationDataset,
+) -> PreparedEvaluationDataset:
+    dataset.validate()
+    spatial = dataset.observations.spatial
+    observations = replace(
+        dataset.observations,
+        spatial=replace(spatial, coordinates=np.asarray(spatial.coordinates, dtype=np.float32)),
+    )
+    return replace(dataset, observations=observations)
+
+
+def write_dataset_resources(folder: str | Path, dataset: PreparedEvaluationDataset) -> None:
+    dataset.validate()
+    root = Path(folder)
+    root.mkdir(parents=True, exist_ok=True)
+    observations = dataset.observations
+    sparse.save_npz(root / "spatial_counts.npz", observations.spatial.counts, compressed=True)
+    _write_json(
+        root / "dataset.json",
+        {
+            "schema_version": 3,
+            "dataset_id": observations.dataset_id,
+            "spatial_gene_ids": list(observations.spatial_gene_ids),
+            "references": reference_metadata(observations.references),
+            "spatial_bin_ids": list(observations.spatial.bin_ids),
+            "spatial_sections": list(observations.spatial.sections),
+            "coordinates": np.asarray(observations.spatial.coordinates).tolist(),
+            "coordinate_unit": observations.spatial.coordinate_unit,
+            "reference_complete": observations.reference_complete,
+        },
+    )
+
+    mask_rows = []
+    mask_entries = []
+    for group in dataset.region_contrast_truth.groups:
+        for contrast in group.contrasts:
+            common = {
+                "group_id": group.group_id,
+                "contrast_id": contrast.contrast_id,
+                "target_components": list(contrast.target_components),
+                "positive_region": contrast.positive_region,
+                "ideal_minimum_fold_change": contrast.ideal_minimum_fold_change,
+            }
+            if contrast.ideal_minimum_abundance is not None:
+                common["ideal_minimum_abundance"] = contrast.ideal_minimum_abundance
+            for role, mask in (
+                ("negative", contrast.negative_bin_mask),
+                ("explicit_positive", contrast.positive_bin_mask),
+            ):
+                if mask is None:
+                    continue
+                mask_entries.append(
+                    {
+                        "mask_index": len(mask_rows),
+                        "mask_id": f"{group.group_id}:{contrast.contrast_id}:{role}",
+                        "mask_role": role,
+                        **common,
+                    }
+                )
+                mask_rows.append(np.asarray(mask, dtype=np.bool_))
+    region_masks = np.ascontiguousarray(np.stack(mask_rows), dtype=np.bool_)
+    np.save(root / "region_masks.npy", region_masks, allow_pickle=False)
+    _write_json(
+        root / "truth.json",
+        {
+            "schema_version": 3,
+            "channels": ["region_contrast"],
+            "truth_channel_weights": {"region_contrast": 1.0},
+            "spatial_bin_ids_sha256": spatial_axis_sha256(observations.spatial.bin_ids),
+            "region_masks": {
+                "dtype": "bool",
+                "shape": list(region_masks.shape),
+                "axes": ["mask", "spatial_bin"],
+                "masks": mask_entries,
+            },
+        },
+    )
+
+
+def _write_json(path: Path, value: Any) -> None:
+    path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _store_csr(arrays: dict[str, np.ndarray], key: str, matrix: sparse.csr_matrix) -> None:
+    arrays[f"{key}_data"] = matrix.data
+    arrays[f"{key}_indices"] = matrix.indices
+    arrays[f"{key}_indptr"] = matrix.indptr
+    arrays[f"{key}_shape"] = np.asarray(matrix.shape, dtype=np.int64)
+
+
+__all__ = [
+    "normalized_dataset_for_hash",
+    "reference_metadata",
+    "save_reference_archive",
+    "spatial_axis_sha256",
+    "write_dataset_resources",
+]

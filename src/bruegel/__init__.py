@@ -30,7 +30,13 @@ from .spatial_histology import (
     detect_hne_vein_regions,
     segment_hne_lumen_pixels,
 )
-from .spatial_mosaic import SpatialMosaic, assign_spatial_mosaic, summarize_mosaic_tiles
+from .spatial_mosaic import (
+    SpatialMosaic,
+    SpatialMosaicPartition,
+    assign_spatial_mosaic,
+    partition_spatial_mosaic,
+    summarize_mosaic_tiles,
+)
 from .spatial_report import (
     compute_gene_module_scores,
     plot_exclusion_support,
@@ -59,6 +65,7 @@ __all__ = [
     "PolygonAnnotation",
     "QuPathAnnotation",
     "SpatialMosaic",
+    "SpatialMosaicPartition",
     "VectorAnnotation",
     "acquire_downloads",
     "align_tissue_positions",
@@ -74,6 +81,7 @@ __all__ = [
     "iter_rasterized_qupath_annotations",
     "iter_rasterized_qupath_chunks",
     "load_visium_hd",
+    "partition_spatial_mosaic",
     "plot",
     "plot_exclusion_support",
     "plot_module_grid",

@@ -69,11 +69,32 @@ def normalized_dataset_for_hash(
 ) -> PreparedEvaluationDataset:
     dataset.validate()
     spatial = dataset.observations.spatial
+    references = tuple(
+        replace(
+            reference,
+            samples=tuple(
+                replace(sample, metadata=_json_round_trip(dict(sample.metadata)))
+                for sample in reference.samples
+            ),
+            cell_type_mapping=dict(sorted(reference.cell_type_mapping.items())),
+            metadata=_json_round_trip(dict(reference.metadata)),
+            cell_metadata={
+                str(key): tuple(values) for key, values in sorted(reference.cell_metadata.items())
+            },
+        )
+        for reference in dataset.observations.references
+    )
     observations = replace(
         dataset.observations,
+        references=references,
         spatial=replace(spatial, coordinates=np.asarray(spatial.coordinates, dtype=np.float32)),
     )
-    return replace(dataset, observations=observations)
+    weights = dataset.truth_channel_weights
+    return replace(
+        dataset,
+        observations=observations,
+        truth_channel_weights=None if weights is None else dict(sorted(weights.items())),
+    )
 
 
 def write_dataset_resources(folder: str | Path, dataset: PreparedEvaluationDataset) -> None:
@@ -146,6 +167,10 @@ def write_dataset_resources(folder: str | Path, dataset: PreparedEvaluationDatas
 
 def _write_json(path: Path, value: Any) -> None:
     path.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _json_round_trip(value: Any) -> Any:
+    return json.loads(json.dumps(value, sort_keys=True))
 
 
 def _store_csr(arrays: dict[str, np.ndarray], key: str, matrix: sparse.csr_matrix) -> None:

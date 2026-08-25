@@ -12,9 +12,9 @@ from bruegel.decon import (
     PreparedRegionContrastGroup,
     PreparedRegionContrastTruth,
     PreparedSpatialObservation,
-    save_reference_archive,
     spatial_axis_sha256,
     write_dataset_resources,
+    write_reference_resources,
 )
 
 
@@ -31,10 +31,22 @@ def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path)
         annotations=sparse.csr_matrix(np.eye(2, dtype=np.bool_)),
         selected_cell_type_ids=("a", "b"),
     )
+    second_reference = PreparedReference(
+        dataset_id="second-reference",
+        gene_ids=("g2",),
+        counts=sparse.csr_matrix(np.asarray([[3], [0], [4]], dtype=np.int64)),
+        cell_ids=("d1", "d2", "d3"),
+        sample_ids=("second",) * 3,
+        samples=(PreparedReferenceSample("second", "nucleus"),),
+        material_types=("nucleus",) * 3,
+        cell_type_ids=("c", "d"),
+        annotations=sparse.csr_matrix(np.asarray([[1, 0], [1, 1], [0, 1]], dtype=np.bool_)),
+        selected_cell_type_ids=("c", "d"),
+    )
     observations = PreparedDataset(
         dataset_id="fixture--train",
         spatial_gene_ids=("g1", "g2"),
-        references=(reference,),
+        references=(reference, second_reference),
         spatial=PreparedSpatialObservation(
             counts=sparse.csr_matrix(np.asarray([[1, 1], [2, 0], [0, 3]], dtype=np.int32)),
             bin_ids=("b1", "b2", "b3"),
@@ -75,13 +87,48 @@ def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path)
         truth_channel_weights={"region_contrast": 1.0},
     )
 
-    save_reference_archive(tmp_path / "reference_counts.npz", (reference,))
+    write_reference_resources(tmp_path, (reference, second_reference))
     write_dataset_resources(tmp_path, evaluation)
 
     metadata = json.loads((tmp_path / "dataset.json").read_text())
     truth_metadata = json.loads((tmp_path / "truth.json").read_text())
     masks = np.load(tmp_path / "region_masks.npy", mmap_mode="r", allow_pickle=False)
-    assert metadata["references"][0]["counts_key"] == "reference_0_counts"
+    references = metadata["references"]
+    assert references[0]["counts"] == {
+        "shape": [2, 2],
+        "data_slice": [0, 2],
+        "indices_slice": [0, 2],
+        "indptr_slice": [0, 3],
+    }
+    assert references[1]["counts"] == {
+        "shape": [3, 1],
+        "data_slice": [2, 4],
+        "indices_slice": [2, 4],
+        "indptr_slice": [3, 7],
+    }
+    assert references[0]["annotations"] == {"shape": [2, 2], "slice": [0, 4]}
+    assert references[1]["annotations"] == {"shape": [3, 2], "slice": [4, 10]}
+    data = np.load(tmp_path / "reference_counts_data.npy", allow_pickle=False)
+    indices = np.load(tmp_path / "reference_counts_indices.npy", allow_pickle=False)
+    indptr = np.load(tmp_path / "reference_counts_indptr.npy", allow_pickle=False)
+    annotations = np.load(tmp_path / "reference_annotations.npy", allow_pickle=False)
+    for index, expected in enumerate((reference, second_reference)):
+        count_metadata = references[index]["counts"]
+        reconstructed = sparse.csr_matrix(
+            (
+                data[slice(*count_metadata["data_slice"])],
+                indices[slice(*count_metadata["indices_slice"])],
+                indptr[slice(*count_metadata["indptr_slice"])],
+            ),
+            shape=tuple(count_metadata["shape"]),
+        )
+        np.testing.assert_array_equal(reconstructed.toarray(), expected.counts.toarray())
+        annotation_metadata = references[index]["annotations"]
+        reconstructed_annotations = annotations[slice(*annotation_metadata["slice"])].reshape(
+            annotation_metadata["shape"]
+        )
+        np.testing.assert_array_equal(reconstructed_annotations, expected.annotations.toarray())
+    assert annotations.dtype == np.bool_
     assert truth_metadata["spatial_bin_ids_sha256"] == spatial_axis_sha256(
         observations.spatial.bin_ids
     )

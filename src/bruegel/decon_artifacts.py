@@ -12,24 +12,58 @@ from scipy import sparse
 from .decon_data import PreparedEvaluationDataset, PreparedReference
 
 
-def save_reference_archive(path: str | Path, references: tuple[PreparedReference, ...]) -> None:
-    arrays: dict[str, np.ndarray] = {}
-    for index, reference in enumerate(references):
+def write_reference_resources(
+    folder: str | Path, references: tuple[PreparedReference, ...]
+) -> None:
+    if not references:
+        raise ValueError("at least one reference is required")
+    root = Path(folder)
+    root.mkdir(parents=True, exist_ok=True)
+    for reference in references:
         reference.validate()
-        _store_csr(arrays, f"reference_{index}_counts", reference.counts)
-        _store_csr(arrays, f"reference_{index}_annotations", reference.annotations)
-    np.savez_compressed(path, **arrays)
+    counts_data = np.concatenate([reference.counts.data for reference in references])
+    counts_indices = np.concatenate([reference.counts.indices for reference in references])
+    counts_indptr = np.concatenate([reference.counts.indptr for reference in references])
+    annotations = np.concatenate(
+        [
+            np.asarray(reference.annotations.toarray(), dtype=np.bool_).ravel()
+            for reference in references
+        ]
+    )
+    np.save(root / "reference_counts_data.npy", counts_data, allow_pickle=False)
+    np.save(root / "reference_counts_indices.npy", counts_indices, allow_pickle=False)
+    np.save(root / "reference_counts_indptr.npy", counts_indptr, allow_pickle=False)
+    np.save(
+        root / "reference_annotations.npy",
+        np.ascontiguousarray(annotations, dtype=np.bool_),
+        allow_pickle=False,
+    )
 
 
 def reference_metadata(references: tuple[PreparedReference, ...]) -> list[dict[str, Any]]:
     result = []
-    for index, reference in enumerate(references):
+    data_offset = 0
+    indices_offset = 0
+    indptr_offset = 0
+    annotations_offset = 0
+    for reference in references:
         reference.validate()
+        data_end = data_offset + reference.counts.data.size
+        indices_end = indices_offset + reference.counts.indices.size
+        indptr_end = indptr_offset + reference.counts.indptr.size
+        annotations_end = (
+            annotations_offset + reference.annotations.shape[0] * reference.annotations.shape[1]
+        )
         result.append(
             {
                 "dataset_id": reference.dataset_id,
                 "gene_ids": list(reference.gene_ids),
-                "counts_key": f"reference_{index}_counts",
+                "counts": {
+                    "shape": list(reference.counts.shape),
+                    "data_slice": [data_offset, data_end],
+                    "indices_slice": [indices_offset, indices_end],
+                    "indptr_slice": [indptr_offset, indptr_end],
+                },
                 "cell_ids": list(reference.cell_ids),
                 "sample_ids": list(reference.sample_ids),
                 "samples": [
@@ -42,7 +76,10 @@ def reference_metadata(references: tuple[PreparedReference, ...]) -> list[dict[s
                 ],
                 "material_types": list(reference.material_types),
                 "cell_type_ids": list(reference.cell_type_ids),
-                "annotations_key": f"reference_{index}_annotations",
+                "annotations": {
+                    "shape": list(reference.annotations.shape),
+                    "slice": [annotations_offset, annotations_end],
+                },
                 "selected_cell_type_ids": list(reference.selected_cell_type_ids),
                 "cell_type_edges": (
                     None
@@ -56,6 +93,10 @@ def reference_metadata(references: tuple[PreparedReference, ...]) -> list[dict[s
                 },
             }
         )
+        data_offset = data_end
+        indices_offset = indices_end
+        indptr_offset = indptr_end
+        annotations_offset = annotations_end
     return result
 
 
@@ -106,7 +147,7 @@ def write_dataset_resources(folder: str | Path, dataset: PreparedEvaluationDatas
     _write_json(
         root / "dataset.json",
         {
-            "schema_version": 3,
+            "schema_version": 4,
             "dataset_id": observations.dataset_id,
             "spatial_gene_ids": list(observations.spatial_gene_ids),
             "references": reference_metadata(observations.references),
@@ -173,17 +214,10 @@ def _json_round_trip(value: Any) -> Any:
     return json.loads(json.dumps(value, sort_keys=True))
 
 
-def _store_csr(arrays: dict[str, np.ndarray], key: str, matrix: sparse.csr_matrix) -> None:
-    arrays[f"{key}_data"] = matrix.data
-    arrays[f"{key}_indices"] = matrix.indices
-    arrays[f"{key}_indptr"] = matrix.indptr
-    arrays[f"{key}_shape"] = np.asarray(matrix.shape, dtype=np.int64)
-
-
 __all__ = [
     "normalized_dataset_for_hash",
     "reference_metadata",
-    "save_reference_archive",
     "spatial_axis_sha256",
     "write_dataset_resources",
+    "write_reference_resources",
 ]

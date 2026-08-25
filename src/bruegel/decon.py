@@ -1,9 +1,9 @@
 from .decon_artifacts import (
     normalized_dataset_for_hash,
     reference_metadata,
-    save_reference_archive,
     spatial_axis_sha256,
     write_dataset_resources,
+    write_reference_resources,
 )
 from .decon_data import (
     PreparedDataset,
@@ -27,7 +27,7 @@ __all__ = [
     "PreparedSpatialObservation",
     "normalized_dataset_for_hash",
     "reference_metadata",
-    "save_reference_archive",
     "spatial_axis_sha256",
     "write_dataset_resources",
+    "write_reference_resources",
 ]

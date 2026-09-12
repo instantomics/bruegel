@@ -1,6 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import type { Feature as GeoJsonFeature, FeatureCollection } from "geojson";
-import OlFeature from "ol/Feature";
+import OlFeature, { type FeatureLike } from "ol/Feature";
 import GeoJSON from "ol/format/GeoJSON";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
 import OlPolygon from "ol/geom/Polygon";
@@ -19,6 +19,7 @@ import { Circle as CircleStyle, Fill, Stroke, Style } from "ol/style";
 import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import * as polygonClipping from "polygon-clipping";
+import { annotationColor } from "./displayColors";
 import type {
   ExpressionLayerSpec,
   ExpressionViewState,
@@ -48,6 +49,7 @@ interface MapEditorProps {
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
   drawMode: GeometryKind | null;
+  drawProperties: Record<string, string | number | boolean | null>;
   polygonOperation: PolygonOperation | null;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation | null) => void;
@@ -58,6 +60,9 @@ interface MapEditorProps {
 export interface MapEditorHandle {
   deleteSelected: () => void;
   updateSelectedProperty: (name: string, value: string | number | boolean | null) => void;
+  updateSelectedProperties: (
+    properties: Record<string, string | number | boolean | null>
+  ) => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
   zoomToSelected: () => void;
 }
@@ -137,7 +142,10 @@ function overlayTileUrl(
   levelCount: number,
   tileCoordinate: number[] | null
 ): string | undefined {
-  const categories = state?.categories ?? [];
+  const categories = (state?.groups ?? []).flatMap((group) =>
+    group.genes.map((gene) => ({ ...gene, color: group.color, size: group.size }))
+  );
+  if (overlay.category_tile_url && categories.length === 0) return undefined;
   const template = categories.length > 0 ? overlay.category_tile_url : overlay.tile_url;
   if (!template) return undefined;
   const path = tileUrl(template, levelCount, tileCoordinate);
@@ -151,20 +159,33 @@ function overlayTileUrl(
   return requestUrl.toString();
 }
 
-function vectorStyle(spec: VectorGroupSpec): Style {
-  return new Style({
-    stroke: new Stroke({
-      color: spec.color,
-      width: spec.editable ? 2.2 : 1.7,
-      lineDash: spec.editable ? undefined : [7, 5]
-    }),
-    fill: new Fill({ color: `${spec.color}24` }),
-    image: new CircleStyle({
-      radius: spec.editable ? 5 : 4,
-      fill: new Fill({ color: spec.color }),
-      stroke: new Stroke({ color: "#ffffff", width: 1.5 })
-    })
-  });
+function vectorStyle(spec: VectorGroupSpec): (feature: FeatureLike) => Style {
+  const styles = new globalThis.Map<string, Style>();
+  return (feature) => {
+    const color = annotationColor(
+      spec,
+      feature.get("annotation_kind"),
+      feature.get("cell_type")
+    );
+    let style = styles.get(color);
+    if (!style) {
+      style = new Style({
+        stroke: new Stroke({
+          color,
+          width: spec.editable ? 2.2 : 1.7,
+          lineDash: spec.editable ? undefined : [7, 5]
+        }),
+        fill: new Fill({ color: `${color}24` }),
+        image: new CircleStyle({
+          radius: spec.editable ? 5 : 4,
+          fill: new Fill({ color }),
+          stroke: new Stroke({ color: "#ffffff", width: 1.5 })
+        })
+      });
+      styles.set(color, style);
+    }
+    return style;
+  };
 }
 
 function cleanClone(feature: VectorFeature): VectorFeature {
@@ -208,6 +229,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     overlayViewStates,
     activeGroupId,
     drawMode,
+    drawProperties,
     polygonOperation,
     onGroupChange,
     onSelectionChange,
@@ -227,12 +249,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const selectRef = useRef<Select | null>(null);
   const selectedRef = useRef<VectorFeature | null>(null);
   const activeGroupRef = useRef(activeGroupId);
+  const drawPropertiesRef = useRef(drawProperties);
   const onGroupChangeRef = useRef(onGroupChange);
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onCoordinateChangeRef = useRef(onCoordinateChange);
   const onOperationErrorRef = useRef(onOperationError);
 
   activeGroupRef.current = activeGroupId;
+  drawPropertiesRef.current = drawProperties;
   onGroupChangeRef.current = onGroupChange;
   onSelectionChangeRef.current = onSelectionChange;
   onCoordinateChangeRef.current = onCoordinateChange;
@@ -315,6 +339,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const groupId = String(feature.get("_bruegel_group") ?? "");
       if (!groupSpecsRef.current.get(groupId)?.editable) return;
       feature.set(name, value);
+      emitGroup(groupId);
+    },
+    updateSelectedProperties(properties) {
+      const feature = selectedRef.current;
+      if (!feature) return;
+      const groupId = String(feature.get("_bruegel_group") ?? "");
+      if (!groupSpecsRef.current.get(groupId)?.editable) return;
+      feature.setProperties(properties);
       emitGroup(groupId);
     },
     replaceGroup(groupId, geojson) {
@@ -565,7 +597,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     draw.on("drawend", (event) => {
       const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
       const defaults = Object.fromEntries(spec.fields.map((field) => [field.name, field.default ?? null]));
-      event.feature.setProperties({ ...defaults, ...spec.fixed_properties, instance_id: identifier });
+      event.feature.setProperties({
+        ...defaults,
+        ...spec.fixed_properties,
+        ...drawPropertiesRef.current,
+        instance_id: identifier
+      });
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
       queueMicrotask(() => {

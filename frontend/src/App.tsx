@@ -16,6 +16,7 @@ import {
   waitForRestart
 } from "./api";
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
+import { cellTypeChoices, cellTypeColor } from "./displayColors";
 import { Badge, Button, Notice, PanelHeader } from "./ui";
 import type {
   AnnotationField,
@@ -39,6 +40,7 @@ import type {
 } from "./types";
 
 type SaveStatus = "clean" | "dirty" | "saving" | "error" | "conflict";
+type AnnotationMode = "cell" | "nucleus" | "body";
 
 interface GroupDocument {
   spec: VectorGroupSpec;
@@ -125,8 +127,14 @@ function initialExpressionViewStates(project: ProjectDetail): ExpressionViewStat
 
 function initialOverlayViewStates(project: ProjectDetail): OverlayViewStates {
   return Object.fromEntries(
-    project.overlays.map((overlay) => [overlay.overlay_id, { categories: [] }])
+    project.overlays.map((overlay) => [overlay.overlay_id, { groups: [] }])
   );
+}
+
+function cellTypeShortcut(index: number): string | null {
+  if (index < 9) return String(index + 1);
+  if (index === 9) return "0";
+  return null;
 }
 
 export function App() {
@@ -208,6 +216,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [overlayViewStates, setOverlayViewStates] = useState<OverlayViewStates>({});
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [drawMode, setDrawMode] = useState<GeometryKind | null>(null);
+  const [annotationMode, setAnnotationMode] = useState<AnnotationMode | null>(null);
+  const [defaultCellType, setDefaultCellType] = useState("Uncertain");
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
   const [operationError, setOperationError] = useState<string | null>(null);
   const [selection, setSelection] = useState<SelectedAnnotation | null>(null);
@@ -338,6 +348,38 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     return () => window.removeEventListener("beforeunload", warnBeforeUnload);
   }, [hasPendingChanges]);
 
+  const annotationDocument = documents?.find(
+    (document) => document.spec.fields.some((field) => field.name === "annotation_kind")
+  );
+
+  function activateAnnotationMode(mode: AnnotationMode, reclassify: boolean): void {
+    if (!annotationDocument?.spec.editable || annotationDocument.status === "conflict") return;
+    const properties =
+      mode === "nucleus"
+        ? { annotation_kind: "Nucleus", cell_type: "Uncertain" }
+        : {
+            annotation_kind:
+              mode === "body" ? "Cell without visible nucleus" : "Cell with visible nucleus",
+            cell_type: defaultCellType
+          };
+    if (reclassify) {
+      if (selection?.groupId === annotationDocument.spec.group_id) {
+        mapEditorRef.current?.updateSelectedProperties(properties);
+      }
+      setDrawMode(null);
+      setAnnotationMode(null);
+      setPolygonOperation(null);
+      setOperationError(null);
+      return;
+    }
+    setActiveGroupId(annotationDocument.spec.group_id);
+    setAnnotationMode(mode);
+    setDrawMode("polygon");
+    setPolygonOperation(null);
+    setOperationError(null);
+    updateLayer(`group:${annotationDocument.spec.group_id}`, { visible: true });
+  }
+
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent): void {
       const target = event.target as HTMLElement | null;
@@ -345,13 +387,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       const key = event.key.toLowerCase();
       if (key === "escape") {
         setDrawMode(null);
+        setAnnotationMode(null);
         setPolygonOperation(null);
         setOperationError(null);
         return;
       }
+      if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (key === "v") {
         event.preventDefault();
         setDrawMode(null);
+        setAnnotationMode(null);
         setPolygonOperation(null);
         setOperationError(null);
         return;
@@ -361,19 +406,40 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         mapEditorRef.current?.zoomToSelected();
         return;
       }
+      if (["c", "n", "b"].includes(key) && annotationDocument) {
+        event.preventDefault();
+        const mode = key === "c" ? "cell" : key === "n" ? "nucleus" : "body";
+        activateAnnotationMode(mode, event.shiftKey);
+        return;
+      }
+      if (/^[0-9]$/.test(key) && annotationDocument) {
+        const index = key === "0" ? 9 : Number(key) - 1;
+        const cellType = cellTypeChoices(annotationDocument.spec)[index];
+        if (!cellType) return;
+        event.preventDefault();
+        setDefaultCellType(cellType);
+        if (
+          selection?.groupId === annotationDocument.spec.group_id &&
+          selection.properties.annotation_kind !== "Nucleus"
+        ) {
+          mapEditorRef.current?.updateSelectedProperty("cell_type", cellType);
+        }
+        return;
+      }
       if (key !== "p") return;
       const active = documents?.find((document) => document.spec.group_id === activeGroupId);
       if (!active?.spec.editable || active.status === "conflict") return;
       if (!active.spec.geometry_types.includes("polygon")) return;
       event.preventDefault();
       setDrawMode("polygon");
+      setAnnotationMode(null);
       setPolygonOperation(null);
       setOperationError(null);
       updateLayer(`group:${active.spec.group_id}`, { visible: true });
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeGroupId, documents, selection]);
+  }, [activeGroupId, documents, selection, annotationDocument, defaultCellType]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     setDocuments((existing) =>
@@ -423,7 +489,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     if (next) {
       setActiveGroupId(next.groupId);
-      setDrawMode(null);
+      if (!annotationMode) setDrawMode(null);
     }
   }
 
@@ -568,6 +634,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     selectedDocument?.spec.editable &&
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
+  const drawProperties: Record<string, JsonPrimitive> =
+    activeDocument?.spec.group_id === annotationDocument?.spec.group_id && annotationMode
+      ? annotationMode === "nucleus"
+        ? { annotation_kind: "Nucleus", cell_type: "Uncertain" }
+        : {
+            annotation_kind:
+              annotationMode === "body"
+                ? "Cell without visible nucleus"
+                : "Cell with visible nucleus",
+            cell_type: defaultCellType
+          }
+      : {};
 
   return (
     <main className="workbench">
@@ -660,23 +738,42 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Vector groups">
-            {documents.map((document) => (
-              <LayerControl
-                key={document.spec.group_id}
-                label={document.spec.label}
-                detail={`${document.payload.geojson.features.length} features · ${document.spec.editable ? "editable" : "reference"}`}
-                color={document.spec.color}
-                active={document.spec.group_id === activeGroupId}
-                setting={layerSettings[`group:${document.spec.group_id}`]}
-                onActivate={() => {
-                  setActiveGroupId(document.spec.group_id);
-                  setDrawMode(null);
-                  setPolygonOperation(null);
-                  setOperationError(null);
-                }}
-                onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
-              />
-            ))}
+            {documents.map((document) => {
+              const choices = cellTypeChoices(document.spec);
+              const active = document.spec.group_id === activeGroupId;
+              return (
+                <div className="vector-layer-entry" key={document.spec.group_id}>
+                  <LayerControl
+                    label={document.spec.label}
+                    detail={`${document.payload.geojson.features.length} features · ${document.spec.editable ? "editable" : "reference"}`}
+                    color={document.spec.color}
+                    active={active}
+                    setting={layerSettings[`group:${document.spec.group_id}`]}
+                    onActivate={() => {
+                      setActiveGroupId(document.spec.group_id);
+                      setDrawMode(null);
+                      setAnnotationMode(null);
+                      setPolygonOperation(null);
+                      setOperationError(null);
+                    }}
+                    onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
+                  />
+                  {active && choices.length > 0 && (
+                    <div className="cell-type-legend" aria-label="Cell type colours">
+                      {choices.map((choice, index) => (
+                        <span key={choice}>
+                          <i style={{ backgroundColor: cellTypeColor(document.spec, choice) }} />
+                          {cellTypeShortcut(index) && <kbd>{cellTypeShortcut(index)}</kbd>}
+                          {choice}
+                        </span>
+                      ))}
+                      <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
+                      <span><i style={{ backgroundColor: document.spec.color }} />Not assigned</span>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </LayerSection>
           <div className="project-note">
             <span>Coordinate contract</span>
@@ -688,12 +785,42 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         <section className="map-column">
           <div className="map-toolbar" aria-label="Drawing tools">
             <div className="tool-group">
+              {annotationDocument && (
+                <div className="annotation-mode-tools" aria-label="Annotation modes">
+                  <Button
+                    active={annotationMode === "cell"}
+                    aria-keyshortcuts="C"
+                    title="Draw cells with a visible nucleus (C); Shift+C changes the selected polygon"
+                    onClick={() => activateAnnotationMode("cell", false)}
+                  >
+                    <kbd>C</kbd> Cell
+                  </Button>
+                  <Button
+                    active={annotationMode === "nucleus"}
+                    aria-keyshortcuts="N"
+                    title="Draw nuclei (N); Shift+N changes the selected polygon"
+                    onClick={() => activateAnnotationMode("nucleus", false)}
+                  >
+                    <kbd>N</kbd> Nucleus
+                  </Button>
+                  <Button
+                    active={annotationMode === "body"}
+                    aria-keyshortcuts="B"
+                    title="Draw cells without a visible nucleus (B); Shift+B changes the selected polygon"
+                    onClick={() => activateAnnotationMode("body", false)}
+                  >
+                    <kbd>B</kbd> No nucleus
+                  </Button>
+                  {defaultCellType && <span className="next-cell-type">Next: {defaultCellType}</span>}
+                </div>
+              )}
               <Button
                 active={!drawMode && !polygonOperation}
                 aria-keyshortcuts="V"
                 title="Select and edit features (V)"
                 onClick={() => {
                   setDrawMode(null);
+                  setAnnotationMode(null);
                   setPolygonOperation(null);
                   setOperationError(null);
                 }}
@@ -709,6 +836,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   title={kind === "polygon" ? "Draw polygon (P); Escape cancels" : `Draw ${kind}; Escape cancels`}
                   onClick={() => {
                     setDrawMode(drawMode === kind ? null : kind);
+                    setAnnotationMode(null);
                     setPolygonOperation(null);
                     setOperationError(null);
                     updateLayer(`group:${activeDocument.spec.group_id}`, { visible: true });
@@ -769,6 +897,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               overlayViewStates={overlayViewStates}
               activeGroupId={activeGroupId}
               drawMode={drawMode}
+              drawProperties={drawProperties}
               polygonOperation={polygonOperation}
               onGroupChange={updateGeojson}
               onSelectionChange={chooseSelection}
@@ -875,6 +1004,7 @@ const OVERLAY_COLORS = [
   "#edc949",
   "#ff9da7"
 ];
+const MAX_OVERLAY_GENES = 64;
 
 function OverlayControl({
   overlay,
@@ -893,7 +1023,10 @@ function OverlayControl({
   const [results, setResults] = useState<OverlayCategory[]>([]);
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
-  const selected = viewState?.categories ?? [];
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const groups = viewState?.groups ?? [];
+  const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0] ?? null;
+  const selectedGenes = groups.flatMap((group) => group.genes);
   const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
 
   useEffect(() => {
@@ -912,7 +1045,7 @@ function OverlayControl({
         .then((response) => {
           setResults(
             response.categories.filter(
-              (category) => !selected.some((item) => item.name === category.name)
+              (category) => !selectedGenes.some((item) => item.name === category.name)
             )
           );
           setSearching(false);
@@ -928,19 +1061,66 @@ function OverlayControl({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [overlay.available, overlay.category_search_url, query, selected]);
+  }, [overlay.available, overlay.category_search_url, query, groups]);
 
   function selectCategory(category: OverlayCategory): void {
-    if (selected.length >= OVERLAY_COLORS.length) return;
-    onViewStateChange({
-      categories: [
-        ...selected,
-        { ...category, color: OVERLAY_COLORS[selected.length], size: 4 }
-      ]
-    });
+    if (selectedGenes.length >= MAX_OVERLAY_GENES) return;
+    if (activeGroup) {
+      onViewStateChange({
+        groups: groups.map((group) =>
+          group.id === activeGroup.id ? { ...group, genes: [...group.genes, category] } : group
+        )
+      });
+    } else {
+      const id = crypto.randomUUID();
+      onViewStateChange({
+        groups: [{ id, color: OVERLAY_COLORS[0], size: 4, genes: [category] }]
+      });
+      setActiveGroupId(id);
+    }
     onLayerChange({ visible: true });
     setQuery("");
     setResults([]);
+  }
+
+  function addGroup(): void {
+    const id = crypto.randomUUID();
+    onViewStateChange({
+      groups: [
+        ...groups,
+        { id, color: OVERLAY_COLORS[groups.length % OVERLAY_COLORS.length], size: 4, genes: [] }
+      ]
+    });
+    setActiveGroupId(id);
+  }
+
+  function updateGroup(id: string, change: Partial<{ color: string; size: number }>): void {
+    onViewStateChange({
+      groups: groups.map((group) => group.id === id ? { ...group, ...change } : group)
+    });
+  }
+
+  function removeGene(groupId: string, name: string): void {
+    const nextGroups = groups.map((group) =>
+      group.id === groupId
+        ? { ...group, genes: group.genes.filter((gene) => gene.name !== name) }
+        : group
+    );
+    onViewStateChange({
+      groups: nextGroups
+    });
+    if (nextGroups.every((group) => group.genes.length === 0)) {
+      onLayerChange({ visible: false });
+    }
+  }
+
+  function removeGroup(id: string): void {
+    const remaining = groups.filter((group) => group.id !== id);
+    onViewStateChange({ groups: remaining });
+    if (remaining.every((group) => group.genes.length === 0)) {
+      onLayerChange({ visible: false });
+    }
+    if (activeGroup?.id === id) setActiveGroupId(remaining[0]?.id ?? null);
   }
 
   return (
@@ -961,16 +1141,24 @@ function OverlayControl({
       />
       {overlay.available && supportsCategories && (
         <div className="expression-body">
+          <div className="overlay-group-heading">
+            <span>{groups.length} colours · {selectedGenes.length} genes</span>
+            <button type="button" onClick={addGroup}>Add colour</button>
+          </div>
           <label className="expression-search">
-            <span>Find transcripts by gene</span>
+            <span>
+              {activeGroup
+                ? `Add gene to colour ${groups.indexOf(activeGroup) + 1}`
+                : "Find transcripts by gene"}
+            </span>
             <input
               className="pt-input"
               type="search"
               value={query}
               autoComplete="off"
-              disabled={selected.length >= OVERLAY_COLORS.length}
+              disabled={selectedGenes.length >= MAX_OVERLAY_GENES}
               placeholder={
-                selected.length >= OVERLAY_COLORS.length ? "8 gene maximum" : "Search genes"
+                selectedGenes.length >= MAX_OVERLAY_GENES ? "64 gene maximum" : "Search genes"
               }
               onChange={(event) => setQuery(event.target.value)}
             />
@@ -988,25 +1176,53 @@ function OverlayControl({
               ))}
             </div>
           )}
-          {selected.length > 0 ? (
-            <div className="selected-overlay-categories">
-              {selected.map((category) => (
-                <div className="selected-overlay-category" key={category.name}>
-                  <input
-                    type="color"
-                    value={category.color}
-                    aria-label={`Color for ${category.name}`}
-                    onChange={(event) =>
-                      onViewStateChange({
-                        categories: selected.map((item) =>
-                          item.name === category.name
-                            ? { ...item, color: event.target.value }
-                            : item
-                        )
-                      })
-                    }
-                  />
-                  <span><strong>{category.name}</strong><small>{category.count.toLocaleString()}</small></span>
+          {groups.length > 0 ? (
+            <div className="transcript-color-groups">
+              {groups.map((group, index) => (
+                <div
+                  className={`transcript-color-group ${group.id === activeGroup?.id ? "active" : ""}`}
+                  key={group.id}
+                  onClick={() => setActiveGroupId(group.id)}
+                >
+                  <div className="transcript-color-group-header">
+                    <input
+                      type="color"
+                      value={group.color}
+                      aria-label={`Colour ${index + 1}`}
+                      onChange={(event) => updateGroup(group.id, { color: event.target.value })}
+                    />
+                    <strong>Colour {index + 1}</strong>
+                    <small>{group.genes.length} {group.genes.length === 1 ? "gene" : "genes"}</small>
+                    <button
+                      type="button"
+                      aria-label={`Remove colour ${index + 1}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        removeGroup(group.id);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                  <div className="transcript-gene-chips">
+                    {group.genes.map((gene) => (
+                      <span key={gene.name}>
+                        <strong>{gene.name}</strong>
+                        <small>{gene.count.toLocaleString()}</small>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${gene.name}`}
+                          onClick={(event) => {
+                            event.stopPropagation();
+                            removeGene(group.id, gene.name);
+                          }}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                    {group.genes.length === 0 && <em>Search above to add genes</em>}
+                  </div>
                   <label className="overlay-dot-size">
                     <span>Size</span>
                     <input
@@ -1014,36 +1230,17 @@ function OverlayControl({
                       min="1"
                       max="10"
                       step="0.5"
-                      value={category.size}
-                      aria-label={`Dot size for ${category.name}`}
-                      onChange={(event) =>
-                        onViewStateChange({
-                          categories: selected.map((item) =>
-                            item.name === category.name
-                              ? { ...item, size: Number(event.target.value) }
-                              : item
-                          )
-                        })
-                      }
+                      value={group.size}
+                      aria-label={`Dot size for colour ${index + 1}`}
+                      onChange={(event) => updateGroup(group.id, { size: Number(event.target.value) })}
                     />
-                    <output>{category.size}</output>
+                    <output>{group.size}</output>
                   </label>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${category.name}`}
-                    onClick={() =>
-                      onViewStateChange({
-                        categories: selected.filter((item) => item.name !== category.name)
-                      })
-                    }
-                  >
-                    Remove
-                  </button>
                 </div>
               ))}
             </div>
           ) : (
-            <p className="expression-prompt">Showing all transcripts colored by QV.</p>
+            <p className="expression-prompt">Add a colour, then search for one or more genes.</p>
           )}
         </div>
       )}
@@ -1287,15 +1484,21 @@ function FeatureInspector({
         <code title={selection.id}>{selection.id || "unidentified"}</code>
       </div>
       {!document.spec.editable && <div className="readonly-banner">Read-only reference group</div>}
-      {document.spec.fields.map((field) => (
-        <FieldControl
-          key={field.name}
-          field={field}
-          value={selection.properties[field.name] ?? null}
-          disabled={!document.spec.editable}
-          onChange={(value) => onChange(field.name, value)}
-        />
-      ))}
+      {document.spec.fields
+        .filter(
+          (field) =>
+            selection.properties.annotation_kind !== "Nucleus" ||
+            field.name !== "cell_type"
+        )
+        .map((field) => (
+          <FieldControl
+            key={field.name}
+            field={field}
+            value={selection.properties[field.name] ?? null}
+            disabled={!document.spec.editable}
+            onChange={(value) => onChange(field.name, value)}
+          />
+        ))}
       {Object.keys(document.spec.fixed_properties).length > 0 && (
         <section className="fixed-properties">
           <h3>Fixed properties</h3>
@@ -1351,8 +1554,12 @@ function FieldControl({
           onChange={(event) => onChange(event.target.value === "__none__" ? null : JSON.parse(event.target.value))}
         >
           <option value="__none__">Select a value</option>
-          {field.choices.map((choice) => (
-            <option key={JSON.stringify(choice)} value={JSON.stringify(choice)}>{String(choice)}</option>
+          {field.choices.map((choice, index) => (
+            <option key={JSON.stringify(choice)} value={JSON.stringify(choice)}>
+              {field.name === "cell_type" && cellTypeShortcut(index)
+                ? `${cellTypeShortcut(index)} · ${String(choice)}`
+                : String(choice)}
+            </option>
           ))}
         </select>
       ) : (

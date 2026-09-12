@@ -52,13 +52,15 @@ export interface OverlayCategorySearchResponse {
   categories: OverlayCategory[];
 }
 
-export interface SelectedOverlayCategory extends OverlayCategory {
+export interface TranscriptColorGroup {
+  id: string;
   color: string;
   size: number;
+  genes: OverlayCategory[];
 }
 
 export interface OverlayViewState {
-  categories: SelectedOverlayCategory[];
+  groups: TranscriptColorGroup[];
 }
 
 export type OverlayViewStates = Record<string, OverlayViewState>;

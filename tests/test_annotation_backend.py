@@ -522,6 +522,16 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
         == 422
     )
 
+    many_genes = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",
+        params=[
+            *(("gene", f"GENE{index}") for index in range(9)),
+            *(("color", "#12ab34") for _ in range(9)),
+            *(("size", "4") for _ in range(9)),
+        ],
+    )
+    assert many_genes.status_code == 200
+
 
 def test_same_file_overlay_selectors_have_distinct_cache_and_etag(
     project_client: tuple[TestClient, Path],

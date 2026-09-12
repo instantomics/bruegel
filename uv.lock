@@ -92,7 +92,6 @@ dependencies = [
     { name = "scanpy" },
     { name = "scipy" },
     { name = "shapely" },
-    { name = "tifffile" },
     { name = "tiffslide" },
     { name = "zarr" },
 ]
@@ -116,7 +115,6 @@ test = [
     { name = "pydantic" },
     { name = "pytest" },
     { name = "ruff" },
-    { name = "tissuumaps-schema" },
     { name = "uvicorn" },
 ]
 
@@ -138,7 +136,7 @@ requires-dist = [
     { name = "pandas" },
     { name = "pillow", marker = "extra == 'annotation'", specifier = ">=11" },
     { name = "pillow", marker = "extra == 'test'", specifier = ">=11" },
-    { name = "polyptich", git = "https://github.com/instantomics/polyptich.git?rev=1574b0b9d1dc04a7ef13750fa173e1f87d3a7cee" },
+    { name = "polyptich", specifier = ">=0.0.22" },
     { name = "pyarrow", marker = "extra == 'annotation'", specifier = ">=20" },
     { name = "pyarrow", marker = "extra == 'test'", specifier = ">=20" },
     { name = "pydantic", marker = "extra == 'annotation'", specifier = ">=2.11" },
@@ -149,9 +147,7 @@ requires-dist = [
     { name = "scanpy", specifier = ">=1.12,<1.13" },
     { name = "scipy" },
     { name = "shapely", specifier = ">=2" },
-    { name = "tifffile" },
     { name = "tiffslide" },
-    { name = "tissuumaps-schema", marker = "extra == 'test'", specifier = ">=1.3,<2" },
     { name = "uvicorn", marker = "extra == 'annotation'", specifier = ">=0.35" },
     { name = "uvicorn", marker = "extra == 'test'", specifier = ">=0.35" },
     { name = "zarr", specifier = "<3" },
@@ -159,7 +155,7 @@ requires-dist = [
 provides-extras = ["annotation", "dev", "test"]
 
 [package.metadata.requires-dev]
-dev = [{ name = "polyptich", git = "https://github.com/instantomics/polyptich.git?rev=1574b0b9d1dc04a7ef13750fa173e1f87d3a7cee" }]
+dev = [{ name = "polyptich", git = "ssh://git@github.com/instantomics/polyptich.git" }]
 
 [[package]]
 name = "certifi"
@@ -635,7 +631,12 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/ff/e8/042eeac7c78565f1b4c14ba3dc6a96aad9b958e008a1e291a1cbf72123e9/imagecodecs-2026.6.26-cp314-cp314t-macosx_11_0_arm64.whl", hash = "sha256:c48767bbc6ed0b40df3607cafdf59dac6f4467b91c26e835744d7ee4085cfdf7", size = 13164944, upload-time = "2026-06-28T18:26:29.33Z" },
     { url = "https://files.pythonhosted.org/packages/1d/dd/0e0c86df9a55a0a90ced8cf5214abb459015cda5f2e713e0495ccd9bf23f/imagecodecs-2026.6.26-cp314-cp314t-manylinux_2_28_aarch64.whl", hash = "sha256:9c130cf207efcb35acf74d6040317d217294640e478aa733fb51be758bcaddbc", size = 32436234, upload-time = "2026-06-28T18:26:33.35Z" },
     { url = "https://files.pythonhosted.org/packages/b9/9a/2d63eb2ffa46863bf0ea05884ce1ea2a73a5153b428937b8cbe4faa81536/imagecodecs-2026.6.26-cp314-cp314t-manylinux_2_28_x86_64.whl", hash = "sha256:014f5f809418eb3dfe29badd4af29ddeeaba8b5eabda4bd502e2292727e4094f", size = 33446845, upload-time = "2026-06-28T18:26:38.238Z" },
+    { url = "https://files.pythonhosted.org/packages/14/68/ece973cd5b1d8305b95ad827b3c6033aed166c5ce93780b6092dbfd5deec/imagecodecs-2026.6.26-cp314-cp314t-win32.whl", hash = "sha256:daa276e5645750404a28a911dcbfb94c7d32b2d8903b5f05167474ea02bd5b40", size = 17330378, upload-time = "2026-06-28T18:26:42.172Z" },
     { url = "https://files.pythonhosted.org/packages/ad/e6/ab2e9ee84e44768ceb73bb9301988ea4ab9022f02ef9d824d6ebb641a0fb/imagecodecs-2026.6.26-cp314-cp314t-win_amd64.whl", hash = "sha256:0718d75672768871aa6adac2129c8f74c167fb4a3da25f660f3afc94b420304f", size = 22122461, upload-time = "2026-06-28T18:26:45.622Z" },
+    { url = "https://files.pythonhosted.org/packages/58/53/7943321eb84c6d39e71ca47e689557a976c6ebafec48b759b3be0bd7c601/imagecodecs-2026.6.26-cp314-cp314t-win_arm64.whl", hash = "sha256:69b90b7b729d33cd9417d3d572d3092d2d49f7974638ee00e2cdc3ed1fba11d6", size = 17657147, upload-time = "2026-06-28T18:26:48.924Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/de/130820754c21c00dfdc6852661de2bb30161b5a439a8643a446dae97a02f/imagecodecs-2026.6.26-cp315-cp315t-win32.whl", hash = "sha256:a10c347225f5fb1b9d1a36cfadccad9b173609c30e0dd3f68706675d6f4f9b58", size = 17330338, upload-time = "2026-06-28T18:26:52.04Z" },
+    { url = "https://files.pythonhosted.org/packages/a7/df/b4f6f2a9e9102ca674673cb1b432bbebfe2d99acb6364390768024d56ae6/imagecodecs-2026.6.26-cp315-cp315t-win_amd64.whl", hash = "sha256:85ab027a8bc900f13b1cdaac05bb602ea58749731ae18743a7956642a7da7a2c", size = 22116857, upload-time = "2026-06-28T18:26:55.65Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/c4/d87b33e8df5c6ec19f5cd1d5ab39195b2077ac21536ff5146c20d3fb8694/imagecodecs-2026.6.26-cp315-cp315t-win_arm64.whl", hash = "sha256:41e18fcd2124c083b00f988eeb9c5cf89274e5c2f473ee03d54761b71048085c", size = 17651071, upload-time = "2026-06-28T18:26:59.305Z" },
 ]
 
 [[package]]
@@ -1200,7 +1201,7 @@ wheels = [
 [[package]]
 name = "polyptich"
 version = "0.0.23.dev1+g1574b0b9d"
-source = { git = "https://github.com/instantomics/polyptich.git?rev=1574b0b9d1dc04a7ef13750fa173e1f87d3a7cee#1574b0b9d1dc04a7ef13750fa173e1f87d3a7cee" }
+source = { git = "ssh://git@github.com/instantomics/polyptich.git#1574b0b9d1dc04a7ef13750fa173e1f87d3a7cee" }
 dependencies = [
     { name = "flask" },
     { name = "jinja2" },
@@ -1759,19 +1760,6 @@ dependencies = [
 sdist = { url = "https://files.pythonhosted.org/packages/8a/0b/af00b5c19df311c31ad42841ef5b1cbe8ff4e3e74439fb21bd507b9edb91/tiffslide-2.5.1.tar.gz", hash = "sha256:b89cbc3412df3534d40d05f996f9ecd0378d749be91168d79b85115571b5996d", size = 748982, upload-time = "2025-05-30T16:33:05.595Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/17/c2/c4a24d3726d22418a94886d4f6eeec03496e63e52c3c88a495cc16e47a03/tiffslide-2.5.1-py3-none-any.whl", hash = "sha256:7ccc6f4bde77a6e45a2c074c7a25abc852d35e58f5de75f5e724c784aa699533", size = 32151, upload-time = "2025-05-30T16:33:04.595Z" },
-]
-
-[[package]]
-name = "tissuumaps-schema"
-version = "1.3.0"
-source = { registry = "https://pypi.org/simple" }
-dependencies = [
-    { name = "click" },
-    { name = "pydantic" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/56/9b/d75dc9939f7674ded943629dcc6766ac915ff881fe6ab9b2d7a53d2f9165/tissuumaps-schema-1.3.0.tar.gz", hash = "sha256:b71c06a0c1be8151aa5dee00be1150856cd4453821f3e2d5d85098ee3bbacbf8", size = 17740, upload-time = "2024-02-16T13:48:35.232Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/0d/c7/6156cf4e93674f6dee620f814fc7b73cf77e32c65660c89319422bd4b491/tissuumaps_schema-1.3.0-py3-none-any.whl", hash = "sha256:9efd09ecf7264597049ac058d2bcc22516290b5ba14a6a7212a2567c41862074", size = 18532, upload-time = "2024-02-16T13:48:33.629Z" },
 ]
 
 [[package]]

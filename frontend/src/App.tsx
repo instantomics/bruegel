@@ -16,8 +16,12 @@ import {
   waitForRestart
 } from "./api";
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
-import { cellTypeChoices, cellTypeColor } from "./displayColors";
+import { cellTypeChoices, cellTypeColor, missingRequiredFields } from "./displayColors";
 import { Badge, Button, Notice, PanelHeader } from "./ui";
+import {
+  loadOverlayViewStates,
+  saveOverlayViewStates
+} from "./viewPreferences";
 import type {
   AnnotationField,
   ExpressionFeature,
@@ -50,6 +54,13 @@ interface GroupDocument {
   error?: string;
   conflict?: GroupPayload;
 }
+
+interface GroupHistory {
+  undo: FeatureCollection[];
+  redo: FeatureCollection[];
+}
+
+const HISTORY_LIMIT = 50;
 
 function routeProjectId(): string | null {
   const route = window.location.pathname.slice(basePath.length);
@@ -95,7 +106,10 @@ function RestartButton({ csrfToken, available }: { csrfToken: string; available:
   );
 }
 
-function initialLayerSettings(project: ProjectDetail): LayerSettings {
+function initialLayerSettings(
+  project: ProjectDetail,
+  overlayViewStates: OverlayViewStates = {}
+): LayerSettings {
   return Object.fromEntries([
     ...project.rasters.map((layer) => [
       `raster:${layer.raster_id}`,
@@ -103,7 +117,12 @@ function initialLayerSettings(project: ProjectDetail): LayerSettings {
     ]),
     ...project.overlays.map((layer) => [
       `overlay:${layer.overlay_id}`,
-      { visible: layer.available && layer.visible, opacity: layer.opacity }
+      {
+        visible:
+          layer.available &&
+          (layer.visible || (overlayViewStates[layer.overlay_id]?.groups.length ?? 0) > 0),
+        opacity: layer.opacity
+      }
     ]),
     ...project.expressions.map((layer) => [
       `expression:${layer.expression_id}`,
@@ -125,16 +144,19 @@ function initialExpressionViewStates(project: ProjectDetail): ExpressionViewStat
   );
 }
 
-function initialOverlayViewStates(project: ProjectDetail): OverlayViewStates {
-  return Object.fromEntries(
-    project.overlays.map((overlay) => [overlay.overlay_id, { groups: [] }])
-  );
-}
-
 function cellTypeShortcut(index: number): string | null {
   if (index < 9) return String(index + 1);
   if (index === 9) return "0";
   return null;
+}
+
+function incompleteFeatureIds(document: GroupDocument): string[] {
+  return document.payload.geojson.features.flatMap((feature) => {
+    const properties = (feature.properties ?? {}) as Record<string, JsonPrimitive>;
+    if (missingRequiredFields(document.spec, properties).length === 0) return [];
+    const id = feature.id ?? properties.instance_id;
+    return id === null || id === undefined ? [] : [String(id)];
+  });
 }
 
 export function App() {
@@ -214,23 +236,28 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
   const [overlayViewStates, setOverlayViewStates] = useState<OverlayViewStates>({});
+  const [overlayPreferencesReady, setOverlayPreferencesReady] = useState(false);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [drawMode, setDrawMode] = useState<GeometryKind | null>(null);
   const [annotationMode, setAnnotationMode] = useState<AnnotationMode | null>(null);
   const [defaultCellType, setDefaultCellType] = useState("Uncertain");
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
+  const [vertexDeleteMode, setVertexDeleteMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
   const [selection, setSelection] = useState<SelectedAnnotation | null>(null);
   const [coordinate, setCoordinate] = useState("x --  y --");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
   const [importState, setImportState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
+  const [historyRevision, setHistoryRevision] = useState(0);
   const documentsRef = useRef<GroupDocument[] | null>(null);
   const mapEditorRef = useRef<MapEditorHandle>(null);
+  const historiesRef = useRef<Record<string, GroupHistory>>({});
   documentsRef.current = documents;
 
   useEffect(() => {
     let active = true;
+    setOverlayPreferencesReady(false);
     (descriptor ? getDirectView(descriptor) : getProject(projectId))
       .then(async (detail) => {
         const groups = await Promise.all(
@@ -242,11 +269,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           }))
         );
         if (!active) return;
+        const restoredOverlayStates = loadOverlayViewStates(detail);
         setProject(detail);
         setDocuments(groups);
-        setLayerSettings(initialLayerSettings(detail));
+        documentsRef.current = groups;
+        setLayerSettings(initialLayerSettings(detail, restoredOverlayStates));
         setExpressionViewStates(initialExpressionViewStates(detail));
-        setOverlayViewStates(initialOverlayViewStates(detail));
+        setOverlayViewStates(restoredOverlayStates);
+        setOverlayPreferencesReady(true);
+        historiesRef.current = {};
+        setHistoryRevision((revision) => revision + 1);
         setActiveGroupId(detail.groups.find((group) => group.editable)?.group_id ?? detail.groups[0]?.group_id ?? null);
       })
       .catch((error) => {
@@ -256,6 +288,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       active = false;
     };
   }, [descriptor, projectId]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    const timer = window.setTimeout(
+      () => saveOverlayViewStates(project.project_id, overlayViewStates),
+      250
+    );
+    return () => window.clearTimeout(timer);
+  }, [overlayPreferencesReady, overlayViewStates, project]);
 
   async function loadConflict(groupId: string, reason: string): Promise<void> {
     const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
@@ -369,6 +410,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setDrawMode(null);
       setAnnotationMode(null);
       setPolygonOperation(null);
+      setVertexDeleteMode(false);
       setOperationError(null);
       return;
     }
@@ -376,6 +418,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setAnnotationMode(mode);
     setDrawMode("polygon");
     setPolygonOperation(null);
+    setVertexDeleteMode(false);
     setOperationError(null);
     updateLayer(`group:${annotationDocument.spec.group_id}`, { visible: true });
   }
@@ -389,8 +432,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setDrawMode(null);
         setAnnotationMode(null);
         setPolygonOperation(null);
+        setVertexDeleteMode(false);
         setOperationError(null);
         return;
+      }
+      if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+        if (key === "z") {
+          event.preventDefault();
+          moveThroughHistory(event.shiftKey ? "redo" : "undo");
+          return;
+        }
+        if (key === "y") {
+          event.preventDefault();
+          moveThroughHistory("redo");
+          return;
+        }
       }
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (key === "v") {
@@ -398,6 +454,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setDrawMode(null);
         setAnnotationMode(null);
         setPolygonOperation(null);
+        setVertexDeleteMode(false);
         setOperationError(null);
         return;
       }
@@ -434,30 +491,78 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setDrawMode("polygon");
       setAnnotationMode(null);
       setPolygonOperation(null);
+      setVertexDeleteMode(false);
       setOperationError(null);
       updateLayer(`group:${active.spec.group_id}`, { visible: true });
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeGroupId, documents, selection, annotationDocument, defaultCellType]);
+  }, [activeGroupId, documents, selection, annotationDocument, defaultCellType, historyRevision]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
-    setDocuments((existing) =>
-      existing?.map((document) =>
-        document.spec.group_id === groupId
-          ? {
-              ...document,
-              payload: {
-                ...document.payload,
-                geojson: { ...document.payload.geojson, ...geojson }
-              },
-              status: document.conflict ? "conflict" : "dirty",
-              version: document.version + 1,
-              error: document.conflict ? document.error : undefined
-            }
-          : document
-      ) ?? null
+    const existing = documentsRef.current;
+    const current = existing?.find((document) => document.spec.group_id === groupId);
+    if (!existing || !current) return;
+    const history = historiesRef.current[groupId] ?? { undo: [], redo: [] };
+    history.undo.push(structuredClone(current.payload.geojson));
+    if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
+    history.redo = [];
+    historiesRef.current[groupId] = history;
+    setHistoryRevision((revision) => revision + 1);
+
+    const next = existing.map((document) =>
+      document.spec.group_id === groupId
+        ? {
+            ...document,
+            payload: {
+              ...document.payload,
+              geojson: { ...document.payload.geojson, ...geojson }
+            },
+            status: document.conflict ? "conflict" as const : "dirty" as const,
+            version: document.version + 1,
+            error: document.conflict ? document.error : undefined
+          }
+        : document
     );
+    documentsRef.current = next;
+    setDocuments(next);
+  }
+
+  function moveThroughHistory(direction: "undo" | "redo"): void {
+    if (!activeGroupId) return;
+    const existing = documentsRef.current;
+    const current = existing?.find((document) => document.spec.group_id === activeGroupId);
+    const history = historiesRef.current[activeGroupId];
+    if (!existing || !current || !history || current.status === "conflict") return;
+    const source = direction === "undo" ? history.undo : history.redo;
+    const target = direction === "undo" ? history.redo : history.undo;
+    const previous = source.pop();
+    if (!previous) return;
+    target.push(structuredClone(current.payload.geojson));
+    if (target.length > HISTORY_LIMIT) target.shift();
+    const restored = structuredClone(previous);
+    mapEditorRef.current?.replaceGroup(activeGroupId, restored);
+    setSelection(null);
+    setVertexDeleteMode(false);
+    const next = existing.map((document) =>
+      document.spec.group_id === activeGroupId
+        ? {
+            ...document,
+            payload: { ...document.payload, geojson: restored },
+            status: "dirty" as const,
+            version: document.version + 1,
+            error: undefined
+          }
+        : document
+    );
+    documentsRef.current = next;
+    setDocuments(next);
+    setHistoryRevision((revision) => revision + 1);
+  }
+
+  function clearHistory(groupId: string): void {
+    delete historiesRef.current[groupId];
+    setHistoryRevision((revision) => revision + 1);
   }
 
   function updateLayer(key: string, change: Partial<{ visible: boolean; opacity: number }>): void {
@@ -486,6 +591,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setOperationError(null);
     if (!next || !["Polygon", "MultiPolygon"].includes(next.geometryType)) {
       setPolygonOperation(null);
+      setVertexDeleteMode(false);
     }
     if (next) {
       setActiveGroupId(next.groupId);
@@ -493,10 +599,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
   }
 
+  function selectNextIncomplete(document: GroupDocument): void {
+    const ids = incompleteFeatureIds(document);
+    if (ids.length === 0) return;
+    const currentIndex =
+      selection?.groupId === document.spec.group_id ? ids.indexOf(selection.id) : -1;
+    const nextId = ids[(currentIndex + 1) % ids.length];
+    setActiveGroupId(document.spec.group_id);
+    setDrawMode(null);
+    setAnnotationMode(null);
+    setPolygonOperation(null);
+    setVertexDeleteMode(false);
+    mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
+  }
+
   function useServerVersion(document: GroupDocument): void {
     if (!document.conflict) return;
     mapEditorRef.current?.replaceGroup(document.spec.group_id, document.conflict.geojson);
     setSelection(null);
+    clearHistory(document.spec.group_id);
     setDocuments((existing) =>
       existing?.map((item) =>
         item.spec.group_id === document.spec.group_id
@@ -579,6 +700,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       );
       const reloaded = await getGroup(document.spec.url);
       mapEditorRef.current?.replaceGroup(document.spec.group_id, reloaded.geojson);
+      clearHistory(document.spec.group_id);
       setDocuments((existing) =>
         existing?.map((item) =>
           item.spec.group_id === document.spec.group_id
@@ -634,6 +756,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     selectedDocument?.spec.editable &&
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
+  const activeHistory = activeGroupId ? historiesRef.current[activeGroupId] : undefined;
+  const canUndo = Boolean(activeHistory?.undo.length && activeDocument?.status !== "conflict");
+  const canRedo = Boolean(activeHistory?.redo.length && activeDocument?.status !== "conflict");
   const drawProperties: Record<string, JsonPrimitive> =
     activeDocument?.spec.group_id === annotationDocument?.spec.group_id && annotationMode
       ? annotationMode === "nucleus"
@@ -741,11 +866,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             {documents.map((document) => {
               const choices = cellTypeChoices(document.spec);
               const active = document.spec.group_id === activeGroupId;
+              const incompleteIds = incompleteFeatureIds(document);
               return (
                 <div className="vector-layer-entry" key={document.spec.group_id}>
                   <LayerControl
                     label={document.spec.label}
-                    detail={`${document.payload.geojson.features.length} features · ${document.spec.editable ? "editable" : "reference"}`}
+                    detail={`${document.payload.geojson.features.length} features · ${document.spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`}
                     color={document.spec.color}
                     active={active}
                     setting={layerSettings[`group:${document.spec.group_id}`]}
@@ -754,6 +880,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       setDrawMode(null);
                       setAnnotationMode(null);
                       setPolygonOperation(null);
+                      setVertexDeleteMode(false);
                       setOperationError(null);
                     }}
                     onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
@@ -769,6 +896,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       ))}
                       <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
                       <span><i style={{ backgroundColor: document.spec.color }} />Not assigned</span>
+                      {incompleteIds.length > 0 && (
+                        <button
+                          type="button"
+                          className="next-incomplete"
+                          onClick={() => selectNextIncomplete(document)}
+                        >
+                          Next incomplete ({incompleteIds.length})
+                        </button>
+                      )}
                     </div>
                   )}
                 </div>
@@ -815,17 +951,32 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 </div>
               )}
               <Button
-                active={!drawMode && !polygonOperation}
+                active={!drawMode && !polygonOperation && !vertexDeleteMode}
                 aria-keyshortcuts="V"
                 title="Select and edit features (V)"
                 onClick={() => {
                   setDrawMode(null);
                   setAnnotationMode(null);
                   setPolygonOperation(null);
+                  setVertexDeleteMode(false);
                   setOperationError(null);
                 }}
               >
                 Select
+              </Button>
+              <Button
+                active={vertexDeleteMode}
+                disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
+                title="Select a polygon, then tap or click one of its red vertex handles"
+                onClick={() => {
+                  setVertexDeleteMode(!vertexDeleteMode);
+                  setDrawMode(null);
+                  setAnnotationMode(null);
+                  setPolygonOperation(null);
+                  setOperationError(null);
+                }}
+              >
+                Remove vertex
               </Button>
               {activeDocument?.spec.geometry_types.map((kind) => (
                 <Button
@@ -838,6 +989,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setDrawMode(drawMode === kind ? null : kind);
                     setAnnotationMode(null);
                     setPolygonOperation(null);
+                    setVertexDeleteMode(false);
                     setOperationError(null);
                     updateLayer(`group:${activeDocument.spec.group_id}`, { visible: true });
                   }}
@@ -854,6 +1006,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   onClick={() => {
                     setPolygonOperation(polygonOperation === operation ? null : operation);
                     setDrawMode(null);
+                    setVertexDeleteMode(false);
                     setOperationError(null);
                   }}
                 >
@@ -867,6 +1020,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             </div>
             <div className="tool-group secondary-tools">
               <span className="shortcut-hint"><kbd>V</kbd> select <kbd>P</kbd> polygon <kbd>Esc</kbd> cancel</span>
+              <Button
+                disabled={!canUndo}
+                aria-keyshortcuts="Control+Z Meta+Z"
+                title="Undo the last geometry or field change (Ctrl/Command+Z)"
+                onClick={() => moveThroughHistory("undo")}
+              >
+                Undo
+              </Button>
+              <Button
+                disabled={!canRedo}
+                aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y"
+                title="Redo the last undone change"
+                onClick={() => moveThroughHistory("redo")}
+              >
+                Redo
+              </Button>
               <Button
                 disabled={!selection}
                 aria-keyshortcuts="L"
@@ -899,11 +1068,23 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               drawMode={drawMode}
               drawProperties={drawProperties}
               polygonOperation={polygonOperation}
+              vertexDeleteMode={vertexDeleteMode}
               onGroupChange={updateGeojson}
               onSelectionChange={chooseSelection}
               onCoordinateChange={setCoordinate}
               onOperationError={setOperationError}
             />
+            {selectedEditablePolygon && !drawMode && !polygonOperation && (
+              <div className="vertex-help">
+                <span>Drag a handle to move it or an edge handle to add a point.</span>
+                <Button
+                  active={vertexDeleteMode}
+                  onClick={() => setVertexDeleteMode(!vertexDeleteMode)}
+                >
+                  Remove vertex
+                </Button>
+              </div>
+            )}
             <div className="coordinate-readout">{coordinate}</div>
             <div className="map-scale-label">full-resolution x/y</div>
           </div>
@@ -1142,8 +1323,22 @@ function OverlayControl({
       {overlay.available && supportsCategories && (
         <div className="expression-body">
           <div className="overlay-group-heading">
-            <span>{groups.length} colours · {selectedGenes.length} genes</span>
-            <button type="button" onClick={addGroup}>Add colour</button>
+            <span>{groups.length} colours · {selectedGenes.length} genes · saved in this browser</span>
+            <div>
+              {groups.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onViewStateChange({ groups: [] });
+                    onLayerChange({ visible: false });
+                    setActiveGroupId(null);
+                  }}
+                >
+                  Clear
+                </button>
+              )}
+              <button type="button" onClick={addGroup}>Add colour</button>
+            </div>
           </div>
           <label className="expression-search">
             <span>
@@ -1477,6 +1672,7 @@ function FeatureInspector({
   document: GroupDocument;
   onChange: (name: string, value: JsonPrimitive) => void;
 }) {
+  const missing = missingRequiredFields(document.spec, selection.properties);
   return (
     <div className="feature-form">
       <div className="feature-id">
@@ -1484,6 +1680,11 @@ function FeatureInspector({
         <code title={selection.id}>{selection.id || "unidentified"}</code>
       </div>
       {!document.spec.editable && <div className="readonly-banner">Read-only reference group</div>}
+      {missing.length > 0 && (
+        <div className="incomplete-banner" role="status">
+          Complete required {missing.join(missing.length > 2 ? ", " : " and ")}
+        </div>
+      )}
       {document.spec.fields
         .filter(
           (field) =>

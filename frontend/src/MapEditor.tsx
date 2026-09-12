@@ -8,7 +8,7 @@ import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
-import { primaryAction } from "ol/events/condition";
+import { altKeyOnly, primaryAction, singleClick } from "ol/events/condition";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
@@ -19,7 +19,7 @@ import { Circle as CircleStyle, Fill, Stroke, Style } from "ol/style";
 import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import * as polygonClipping from "polygon-clipping";
-import { annotationColor } from "./displayColors";
+import { annotationColor, missingRequiredFields } from "./displayColors";
 import type {
   ExpressionLayerSpec,
   ExpressionViewState,
@@ -51,6 +51,7 @@ interface MapEditorProps {
   drawMode: GeometryKind | null;
   drawProperties: Record<string, string | number | boolean | null>;
   polygonOperation: PolygonOperation | null;
+  vertexDeleteMode: boolean;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation | null) => void;
   onCoordinateChange: (coordinate: string) => void;
@@ -64,6 +65,7 @@ export interface MapEditorHandle {
     properties: Record<string, string | number | boolean | null>
   ) => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
+  selectFeature: (groupId: string, featureId: string) => void;
   zoomToSelected: () => void;
 }
 
@@ -159,8 +161,16 @@ function overlayTileUrl(
   return requestUrl.toString();
 }
 
-function vectorStyle(spec: VectorGroupSpec): (feature: FeatureLike) => Style {
+function vectorStyle(spec: VectorGroupSpec): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
+  const incompleteStyle = new Style({
+    stroke: new Stroke({ color: "#ff5a36", width: 5, lineDash: [4, 4] }),
+    image: new CircleStyle({
+      radius: 8,
+      fill: new Fill({ color: "#ff5a36" }),
+      stroke: new Stroke({ color: "#ffffff", width: 2 })
+    })
+  });
   return (feature) => {
     const color = annotationColor(
       spec,
@@ -184,7 +194,12 @@ function vectorStyle(spec: VectorGroupSpec): (feature: FeatureLike) => Style {
       });
       styles.set(color, style);
     }
-    return style;
+    const properties = Object.fromEntries(
+      Object.entries(feature.getProperties()).filter(([name]) => !name.startsWith("_bruegel_"))
+    );
+    return missingRequiredFields(spec, properties).length > 0
+      ? [incompleteStyle, style]
+      : style;
   };
 }
 
@@ -231,6 +246,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     drawMode,
     drawProperties,
     polygonOperation,
+    vertexDeleteMode,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -254,6 +270,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onCoordinateChangeRef = useRef(onCoordinateChange);
   const onOperationErrorRef = useRef(onOperationError);
+  const vertexDeleteModeRef = useRef(vertexDeleteMode);
 
   activeGroupRef.current = activeGroupId;
   drawPropertiesRef.current = drawProperties;
@@ -261,6 +278,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   onSelectionChangeRef.current = onSelectionChange;
   onCoordinateChangeRef.current = onCoordinateChange;
   onOperationErrorRef.current = onOperationError;
+  vertexDeleteModeRef.current = vertexDeleteMode;
 
   function serializeSource(groupId: string): FeatureCollection {
     const source = sourcesRef.current.get(groupId);
@@ -359,6 +377,24 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       source.clear(true);
       source.addFeatures(readGroupFeatures(groupId, geojson));
     },
+    selectFeature(groupId, featureId) {
+      const source = sourcesRef.current.get(groupId);
+      const feature = source
+        ?.getFeatures()
+        .find((candidate) => featureIdentifier(candidate) === featureId);
+      if (!feature) return;
+      selectRef.current?.getFeatures().clear();
+      selectRef.current?.getFeatures().push(feature);
+      emitSelection(feature);
+      const geometry = feature.getGeometry();
+      if (geometry) {
+        mapRef.current?.getView().fit(geometry.getExtent(), {
+          padding: [90, 90, 90, 90],
+          duration: 220,
+          maxZoom: 8
+        });
+      }
+    },
     zoomToSelected() {
       const geometry = selectedRef.current?.getGeometry();
       if (geometry) {
@@ -413,8 +449,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           projection: mapProjection,
           tileGrid,
           tileUrlFunction: (coordinate) => tileUrl(raster.tile_url, raster.level_count, coordinate),
-          wrapX: false
+          wrapX: false,
+          transition: 0
         }),
+        preload: 1,
         visible: raster.visible,
         opacity: raster.opacity
       });
@@ -509,25 +547,49 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     map.getView().fit(extent, { padding: [24, 24, 24, 24] });
 
+    const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
-      hitTolerance: 7
+      hitTolerance: coarsePointer ? 14 : 7
+    });
+    const modifyStyle = new Style({
+      image: new CircleStyle({
+        radius: coarsePointer ? 9 : 6,
+        fill: new Fill({ color: "#ffffff" }),
+        stroke: new Stroke({ color: "#e88922", width: 3 })
+      })
+    });
+    const deleteVertexStyle = new Style({
+      image: new CircleStyle({
+        radius: coarsePointer ? 10 : 7,
+        fill: new Fill({ color: "#ff5a36" }),
+        stroke: new Stroke({ color: "#ffffff", width: 3 })
+      })
     });
     const modify = new Modify({
       features: select.getFeatures(),
+      pixelTolerance: coarsePointer ? 22 : 10,
       condition: (event) => {
         const feature = selectedRef.current;
         const groupId = String(feature?.get("_bruegel_group") ?? "");
         return Boolean(groupSpecsRef.current.get(groupId)?.editable) && primaryAction(event);
-      }
+      },
+      deleteCondition: (event) =>
+        singleClick(event) && (vertexDeleteModeRef.current || altKeyOnly(event)),
+      insertVertexCondition: () => !vertexDeleteModeRef.current,
+      style: () => (vertexDeleteModeRef.current ? deleteVertexStyle : modifyStyle)
     });
     select.on("select", () => {
       emitSelection((select.getFeatures().item(0) as VectorFeature | undefined) ?? null);
     });
-    modify.on("modifyend", () => {
-      const feature = selectedRef.current;
-      const groupId = String(feature?.get("_bruegel_group") ?? "");
-      if (groupId) emitGroup(groupId);
+    modify.on("modifyend", (event) => {
+      const groupIds = new Set(
+        event.features
+          .getArray()
+          .map((feature) => String(feature.get("_bruegel_group") ?? ""))
+          .filter(Boolean)
+      );
+      for (const groupId of groupIds) emitGroup(groupId);
     });
     map.addInteraction(select);
     map.addInteraction(modify);

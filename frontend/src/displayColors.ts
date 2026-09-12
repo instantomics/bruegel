@@ -1,4 +1,4 @@
-import type { VectorGroupSpec } from "./types";
+import type { JsonPrimitive, VectorGroupSpec } from "./types";
 
 const CELL_TYPE_COLORS = [
   "#4e79a7",
@@ -28,4 +28,16 @@ export function cellTypeColor(spec: VectorGroupSpec, value: unknown): string {
 
 export function annotationColor(spec: VectorGroupSpec, kind: unknown, cellType: unknown): string {
   return kind === "Nucleus" ? "#f7e35f" : cellTypeColor(spec, cellType);
+}
+
+export function missingRequiredFields(
+  spec: VectorGroupSpec,
+  properties: Record<string, JsonPrimitive>
+): string[] {
+  return spec.fields
+    .filter((field) => {
+      const value = properties[field.name];
+      return field.required && (value === null || value === "" || value === undefined);
+    })
+    .map((field) => field.label ?? field.name.replaceAll("_", " "));
 }

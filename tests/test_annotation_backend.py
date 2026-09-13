@@ -151,7 +151,7 @@ def project_client(tmp_path: Path) -> tuple[TestClient, Path]:
 def test_recursive_discovery_descriptor_and_duplicate_rejection(
     project_client: tuple[TestClient, Path], tmp_path: Path
 ) -> None:
-    client, _ = project_client
+    client, root = project_client
     dashboard = client.get("/api/v1/annotations")
     assert dashboard.status_code == 200
     assert [item["project_id"] for item in dashboard.json()["projects"]] == ["sample"]
@@ -159,13 +159,22 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
     response = client.get("/api/v1/annotations/sample")
     assert response.status_code == 200
     descriptor = response.json()
+    assert descriptor["annotation_profile"] is None
     assert descriptor["rasters"][0]["level_shapes_cyx"] == [[3, 515, 517], [3, 258, 259]]
     assert descriptor["groups"][0]["geometry_types"] == ["polygon", "point", "path"]
     assert descriptor["groups"][0]["fields"][1]["minimum"] == 0.0
+    assert descriptor["groups"][0]["fields"][1]["multiple"] is False
     assert descriptor["overlays"][1]["category_column"] == "gene"
     assert descriptor["overlays"][1]["category_search_url"].endswith(
         "/overlays/parquet_score/categories"
     )
+    first_raster_url = descriptor["rasters"][0]["tile_url"]
+    assert "?v=" in first_raster_url
+    metadata = root / "input" / "image.ome.zarr" / ".zattrs"
+    current_mtime = metadata.stat().st_mtime_ns
+    os.utime(metadata, ns=(current_mtime + 1, current_mtime + 1))
+    second_raster_url = client.get("/api/v1/annotations/sample").json()["rasters"][0]["tile_url"]
+    assert second_raster_url != first_raster_url
     assert response.headers["etag"]
     assert response.headers["x-content-type-options"] == "nosniff"
 
@@ -521,6 +530,16 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
         ).status_code
         == 422
     )
+
+    many_genes = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",
+        params=[
+            *(("gene", f"GENE{index}") for index in range(9)),
+            *(("color", "#12ab34") for _ in range(9)),
+            *(("size", "4") for _ in range(9)),
+        ],
+    )
+    assert many_genes.status_code == 200
 
 
 def test_same_file_overlay_selectors_have_distinct_cache_and_etag(

@@ -5,10 +5,11 @@
   "type": "module",
   "scripts": {
     "build": "tsc --noEmit -p tsconfig.app.json && tsc --noEmit -p tsconfig.node.json && vite build",
-    "dev": "vite"
+    "dev": "vite",
+    "test": "vitest run"
   },
   "dependencies": {
-    "ol": "10.4.0",
+    "ol": "10.10.0",
     "polygon-clipping": "^0.15.7",
     "react": "19.0.0",
     "react-dom": "19.0.0"
@@ -20,6 +21,7 @@
     "@types/react-dom": "19.0.3",
     "@vitejs/plugin-react": "4.3.4",
     "typescript": "5.7.3",
-    "vite": "6.4.3"
+    "vite": "6.4.3",
+    "vitest": "^3.2.4"
   }
 }

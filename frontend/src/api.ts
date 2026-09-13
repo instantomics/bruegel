@@ -147,7 +147,7 @@ export async function putGroup(
   revision: string,
   csrfToken: string,
   geojson: FeatureCollection<Geometry, GeoJsonProperties>
-): Promise<{ revision?: string }> {
+): Promise<Pick<GroupPayload, "group_id" | "revision" | "geojson" | "diagnostics">> {
   const response = await fetch(url, {
     method: "PUT",
     headers: {
@@ -158,9 +158,9 @@ export async function putGroup(
     },
     body: JSON.stringify({ geojson })
   });
-  const payload = await readResponse<{ revision?: string } | null>(response);
+  const payload = await readResponse<Pick<GroupPayload, "group_id" | "revision" | "geojson" | "diagnostics">>(response);
   const etag = response.headers.get("ETag")?.replace(/^W\//, "").replace(/^"|"$/g, "");
-  return { revision: payload?.revision ?? etag };
+  return { ...payload, revision: payload.revision ?? etag ?? revision };
 }
 
 export async function exportReviewed(

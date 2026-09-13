@@ -1,6 +1,7 @@
 import type { Feature, FeatureCollection, Geometry, GeoJsonProperties } from "geojson";
 
 export type JsonPrimitive = string | number | boolean | null;
+export type AnnotationValue = JsonPrimitive | JsonPrimitive[];
 
 export interface ProjectSummary {
   project_id: string;
@@ -52,13 +53,15 @@ export interface OverlayCategorySearchResponse {
   categories: OverlayCategory[];
 }
 
-export interface SelectedOverlayCategory extends OverlayCategory {
+export interface TranscriptColorGroup {
+  id: string;
   color: string;
   size: number;
+  genes: OverlayCategory[];
 }
 
 export interface OverlayViewState {
-  categories: SelectedOverlayCategory[];
+  groups: TranscriptColorGroup[];
 }
 
 export type OverlayViewStates = Record<string, OverlayViewState>;
@@ -107,8 +110,9 @@ export interface AnnotationField {
   value_type?: "str" | "int" | "float" | "bool";
   type?: "str" | "int" | "float" | "bool";
   choices?: JsonPrimitive[];
-  default?: JsonPrimitive;
+  default?: AnnotationValue;
   required?: boolean;
+  multiple: boolean;
   minimum?: number;
   maximum?: number;
   min?: number;
@@ -125,7 +129,7 @@ export interface VectorGroupSpec {
   editable: boolean;
   geometry_types: GeometryKind[];
   fields: AnnotationField[];
-  fixed_properties: Record<string, JsonPrimitive>;
+  fixed_properties: Record<string, AnnotationValue>;
   color: string;
   visible: boolean;
   opacity: number;
@@ -150,6 +154,10 @@ export interface ProjectDetail {
   units?: string;
   csrf_token: string;
   restart_available: boolean;
+  annotation_profile: {
+    type: "cell_nucleus";
+    group_id: string;
+  } | null;
   rasters: RasterLayerSpec[];
   overlays: OverlayLayerSpec[];
   expressions: ExpressionLayerSpec[];
@@ -166,14 +174,23 @@ export interface GroupPayload {
   draft_exists: boolean;
   import_initial_url: string | null;
   geojson: FeatureCollection<Geometry, GeoJsonProperties>;
+  diagnostics: AnnotationDiagnostic[];
+}
+
+export interface AnnotationDiagnostic {
+  code: "multiple_containing_cells";
+  nucleus_id: string;
+  parent_cell_id: string;
+  containing_cell_ids: string[];
 }
 
 export interface SelectedAnnotation {
   groupId: string;
   id: string;
   geometryType: string;
-  properties: Record<string, JsonPrimitive>;
-  feature: Feature<Geometry, GeoJsonProperties>;
+  properties: Record<string, AnnotationValue>;
+  feature: Feature<Geometry | null, GeoJsonProperties>;
+  focused?: boolean;
 }
 
 export interface LayerSetting {
@@ -182,3 +199,6 @@ export interface LayerSetting {
 }
 
 export type LayerSettings = Record<string, LayerSetting>;
+
+export type ProfileDisplayMode = "type" | "uncertainty" | "uniform";
+export type ProfileLineWeight = "standard" | "bold";

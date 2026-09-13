@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
-import type { Feature as GeoJsonFeature, FeatureCollection } from "geojson";
-import OlFeature from "ol/Feature";
+import type { Feature as GeoJsonFeature, FeatureCollection, Geometry as GeoJsonGeometry } from "geojson";
+import Collection from "ol/Collection";
+import OlFeature, { type FeatureLike } from "ol/Feature";
 import GeoJSON from "ol/format/GeoJSON";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
 import OlPolygon from "ol/geom/Polygon";
@@ -8,7 +9,8 @@ import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
-import { primaryAction } from "ol/events/condition";
+import { altKeyOnly, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
+import { createEmpty, extend } from "ol/extent";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
@@ -18,8 +20,11 @@ import VectorSource from "ol/source/Vector";
 import { Circle as CircleStyle, Fill, Stroke, Style } from "ol/style";
 import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
-import * as polygonClipping from "polygon-clipping";
+import polygonClipping from "polygon-clipping";
+import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
+import { fullyContains } from "./profileSemantics";
 import type {
+  AnnotationValue,
   ExpressionLayerSpec,
   ExpressionViewState,
   ExpressionViewStates,
@@ -30,6 +35,8 @@ import type {
   OverlayViewState,
   OverlayViewStates,
   PolygonOperation,
+  ProfileDisplayMode,
+  ProfileLineWeight,
   ProjectDetail,
   SelectedAnnotation,
   VectorGroupSpec
@@ -48,17 +55,44 @@ interface MapEditorProps {
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
   drawMode: GeometryKind | null;
+  drawProperties: Record<string, AnnotationValue>;
+  lassoMode: boolean;
   polygonOperation: PolygonOperation | null;
+  vertexDeleteMode: boolean;
+  bulkSelectMode: boolean;
+  lockedGroupIds: string[];
+  profileGroupId: string | null;
+  profileDisplayMode: ProfileDisplayMode;
+  profileLineWeight: ProfileLineWeight;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
-  onSelectionChange: (selection: SelectedAnnotation | null) => void;
+  onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
   onOperationError: (message: string | null) => void;
 }
 
 export interface MapEditorHandle {
   deleteSelected: () => void;
-  updateSelectedProperty: (name: string, value: string | number | boolean | null) => void;
+  updateSelectedProperty: (
+    name: string,
+    value: AnnotationValue,
+    groupId?: string
+  ) => void;
+  updateSelectedProperties: (
+    properties: Record<string, AnnotationValue>,
+    groupId?: string
+  ) => void;
+  classifySelected: (value: string | null) => void;
+  toggleSelectedCandidate: (value: string) => void;
+  clearSelectedCandidates: () => void;
+  setFocusedProfileKind: (kind: "Cell" | "Nucleus") => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
+  selectFeature: (groupId: string, featureId: string) => void;
+  selectFeatures: (
+    groupId: string,
+    featureIds: string[],
+    mode: "replace" | "add" | "toggle"
+  ) => void;
+  clearSelection: () => void;
   zoomToSelected: () => void;
 }
 
@@ -137,7 +171,10 @@ function overlayTileUrl(
   levelCount: number,
   tileCoordinate: number[] | null
 ): string | undefined {
-  const categories = state?.categories ?? [];
+  const categories = (state?.groups ?? []).flatMap((group) =>
+    group.genes.map((gene) => ({ ...gene, color: group.color, size: group.size }))
+  );
+  if (overlay.category_tile_url && categories.length === 0) return undefined;
   const template = categories.length > 0 ? overlay.category_tile_url : overlay.tile_url;
   if (!template) return undefined;
   const path = tileUrl(template, levelCount, tileCoordinate);
@@ -151,26 +188,68 @@ function overlayTileUrl(
   return requestUrl.toString();
 }
 
-function vectorStyle(spec: VectorGroupSpec): Style {
-  return new Style({
-    stroke: new Stroke({
-      color: spec.color,
-      width: spec.editable ? 2.2 : 1.7,
-      lineDash: spec.editable ? undefined : [7, 5]
-    }),
-    fill: new Fill({ color: `${spec.color}24` }),
+function vectorStyle(
+  spec: VectorGroupSpec,
+  profile: boolean,
+  displayMode: ProfileDisplayMode,
+  lineWeight: ProfileLineWeight
+): (feature: FeatureLike) => Style | Style[] {
+  const styles = new globalThis.Map<string, Style>();
+  const incompleteStyle = new Style({
+    stroke: new Stroke({ color: "#ff5a36", width: 5, lineDash: [4, 4] }),
     image: new CircleStyle({
-      radius: spec.editable ? 5 : 4,
-      fill: new Fill({ color: spec.color }),
-      stroke: new Stroke({ color: "#ffffff", width: 1.5 })
+      radius: 8,
+      fill: new Fill({ color: "#ff5a36" }),
+      stroke: new Stroke({ color: "#ffffff", width: 2 })
     })
   });
+  return (feature) => {
+    const kind = feature.get("annotation_kind");
+    const color = profile
+      ? profileAnnotationColor(
+          spec,
+          kind,
+          feature.get("cell_type"),
+          feature.get("cell_type_candidates"),
+          displayMode,
+          kind !== "Nucleus" || Boolean(feature.get("parent_cell_id"))
+        )
+      : annotationColor(spec, kind, feature.get("cell_type"));
+    const styleKey = `${color}:${profile ? String(kind) : "generic"}`;
+    let style = styles.get(styleKey);
+    if (!style) {
+      style = new Style({
+        stroke: new Stroke({
+          color,
+          width: profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7,
+          lineDash: profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
+        }),
+        fill: new Fill({ color: `${color}24` }),
+        image: new CircleStyle({
+          radius: spec.editable ? 5 : 4,
+          fill: new Fill({ color }),
+          stroke: new Stroke({ color: "#ffffff", width: 1.5 })
+        })
+      });
+      styles.set(styleKey, style);
+    }
+    const properties = Object.fromEntries(
+      Object.entries(feature.getProperties()).filter(([name]) => !name.startsWith("_bruegel_"))
+    );
+    const profileIncomplete = profile && kind === "Cell" &&
+      !feature.get("cell_type") && !(feature.get("cell_type_candidates") as unknown[] | undefined)?.length;
+    return missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic")
+      ? [incompleteStyle, style]
+      : style;
+  };
 }
 
 function cleanClone(feature: VectorFeature): VectorFeature {
   const clone = feature.clone();
   clone.setId(feature.getId());
-  clone.unset("_bruegel_group", true);
+  for (const name of Object.keys(clone.getProperties())) {
+    if (name.startsWith("_bruegel_")) clone.unset(name, true);
+  }
   return clone;
 }
 
@@ -184,19 +263,25 @@ function polygonCoordinates(geometry: Geometry): polygonClipping.MultiPolygon | 
   return null;
 }
 
-function normalizeProperties(feature: VectorFeature): Record<string, string | number | boolean | null> {
-  const properties: Record<string, string | number | boolean | null> = {};
+function normalizeProperties(feature: VectorFeature): Record<string, AnnotationValue> {
+  const properties: Record<string, AnnotationValue> = {};
   for (const [name, value] of Object.entries(feature.getProperties())) {
     if (name === feature.getGeometryName() || name.startsWith("_bruegel_")) continue;
-    if (value === null || ["string", "number", "boolean"].includes(typeof value)) {
-      properties[name] = value as string | number | boolean | null;
+    if (
+      value === null ||
+      ["string", "number", "boolean"].includes(typeof value) ||
+      (Array.isArray(value) && value.every((item) => item === null || ["string", "number", "boolean"].includes(typeof item)))
+    ) {
+      properties[name] = structuredClone(value) as AnnotationValue;
     }
   }
   return properties;
 }
 
 function featureIdentifier(feature: VectorFeature): string {
-  return String(feature.getId() ?? feature.get("instance_id") ?? "");
+  return String(
+    feature.get("_bruegel_selection_id") ?? feature.getId() ?? feature.get("instance_id") ?? ""
+  );
 }
 
 export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function MapEditor(
@@ -208,7 +293,15 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     overlayViewStates,
     activeGroupId,
     drawMode,
+    drawProperties,
+    lassoMode,
     polygonOperation,
+    vertexDeleteMode,
+    bulkSelectMode,
+    lockedGroupIds,
+    profileGroupId,
+    profileDisplayMode,
+    profileLineWeight,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -224,19 +317,70 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const expressionSourcesRef = useRef(new globalThis.Map<string, TileImage>());
   const sourcesRef = useRef(new globalThis.Map<string, VectorSource<VectorFeature>>());
   const groupSpecsRef = useRef(new globalThis.Map(groups.map((group) => [group.spec.group_id, group.spec])));
+  const lockedGroupIdsRef = useRef(new Set(lockedGroupIds));
   const selectRef = useRef<Select | null>(null);
-  const selectedRef = useRef<VectorFeature | null>(null);
+  const focusedFeatureRef = useRef<VectorFeature | null>(null);
+  const modifyFeaturesRef = useRef(new Collection<VectorFeature>());
   const activeGroupRef = useRef(activeGroupId);
+  const drawPropertiesRef = useRef(drawProperties);
   const onGroupChangeRef = useRef(onGroupChange);
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onCoordinateChangeRef = useRef(onCoordinateChange);
   const onOperationErrorRef = useRef(onOperationError);
+  const vertexDeleteModeRef = useRef(vertexDeleteMode);
+  const bulkSelectModeRef = useRef(bulkSelectMode);
+  const profileDisplayModeRef = useRef(profileDisplayMode);
+  const profileLineWeightRef = useRef(profileLineWeight);
 
   activeGroupRef.current = activeGroupId;
+  drawPropertiesRef.current = drawProperties;
   onGroupChangeRef.current = onGroupChange;
   onSelectionChangeRef.current = onSelectionChange;
   onCoordinateChangeRef.current = onCoordinateChange;
   onOperationErrorRef.current = onOperationError;
+  vertexDeleteModeRef.current = vertexDeleteMode;
+  bulkSelectModeRef.current = bulkSelectMode;
+  profileDisplayModeRef.current = profileDisplayMode;
+  profileLineWeightRef.current = profileLineWeight;
+  lockedGroupIdsRef.current = new Set(lockedGroupIds);
+  const lockedGroupIdsKey = lockedGroupIds.join("\0");
+
+  function profileSelectStyle(): (feature: FeatureLike) => Style | Style[] {
+    const styles = new globalThis.Map<string, ReturnType<typeof vectorStyle>>();
+    const halo = new Style({
+      stroke: new Stroke({ color: "rgba(255,255,255,.95)", width: 5 }),
+      image: new CircleStyle({
+        radius: 8,
+        fill: new Fill({ color: "rgba(255,255,255,.25)" }),
+        stroke: new Stroke({ color: "#ffffff", width: 3 })
+      })
+    });
+    const nucleusHalo = new Style({
+      stroke: new Stroke({ color: "rgba(255,255,255,.95)", width: 5, lineDash: [7, 5] })
+    });
+    return (feature) => {
+      const groupId = String(feature.get("_bruegel_group") ?? "");
+      const spec = groupSpecsRef.current.get(groupId);
+      if (!spec) return halo;
+      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}`;
+      let style = styles.get(styleKey);
+      if (!style) {
+        style = vectorStyle(
+          spec,
+          true,
+          profileDisplayModeRef.current,
+          profileLineWeightRef.current
+        );
+        styles.set(styleKey, style);
+      }
+      const base = style(feature);
+      return [feature.get("annotation_kind") === "Nucleus" ? nucleusHalo : halo, ...(Array.isArray(base) ? base : [base])];
+    };
+  }
+
+  function groupIsEditable(groupId: string): boolean {
+    return Boolean(groupSpecsRef.current.get(groupId)?.editable) && !lockedGroupIdsRef.current.has(groupId);
+  }
 
   function serializeSource(groupId: string): FeatureCollection {
     const source = sourcesRef.current.get(groupId);
@@ -251,17 +395,123 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }) as FeatureCollection;
   }
 
-  function selectionFor(feature: VectorFeature): SelectedAnnotation | null {
+  function profileUnitFeatures(features: VectorFeature[]): VectorFeature[] {
+    if (!profileGroupId || features.length === 0) return features;
+    const profileSource = sourcesRef.current.get(profileGroupId);
+    const requested = features.filter(
+      (feature) => String(feature.get("_bruegel_group") ?? "") === profileGroupId
+    );
+    if (!profileSource || requested.length !== features.length) return features;
+    const cellIds = new Set<string>();
+    const standaloneIds = new Set<string>();
+    for (const feature of requested) {
+      const id = featureIdentifier(feature);
+      if (feature.get("annotation_kind") === "Cell") cellIds.add(id);
+      else if (feature.get("annotation_kind") === "Nucleus" && feature.get("parent_cell_id")) {
+        cellIds.add(String(feature.get("parent_cell_id")));
+      } else standaloneIds.add(id);
+    }
+    return profileSource.getFeatures().filter((feature) => {
+      const id = featureIdentifier(feature);
+      return standaloneIds.has(id) || cellIds.has(id) || (
+        feature.get("annotation_kind") === "Nucleus" && cellIds.has(String(feature.get("parent_cell_id") ?? ""))
+      );
+    });
+  }
+
+  function setSelectedFeatures(features: VectorFeature[], focused?: VectorFeature | null): void {
+    const selection = selectRef.current?.getFeatures();
+    if (!selection) return;
+    selection.clear();
+    selection.extend(profileUnitFeatures(features));
+    focusedFeatureRef.current = focused && selection.getArray().includes(focused) ? focused : null;
+    emitSelection();
+  }
+
+  function reconcileProfileSource(groupId: string): void {
+    if (groupId !== profileGroupId) return;
+    const source = sourcesRef.current.get(groupId);
+    if (!source) return;
+    const features = source.getFeatures();
+    const cells = features.filter((feature) => feature.get("annotation_kind") === "Cell");
+    const diagnosticIds = new Set<string>();
+    for (const feature of features) {
+      const kind = feature.get("annotation_kind");
+      if (kind === "Cell") {
+        feature.set("parent_cell_id", null, true);
+        const candidates = Array.isArray(feature.get("cell_type_candidates"))
+          ? [...new Set(feature.get("cell_type_candidates") as string[])]
+          : [];
+        feature.set(
+          "cell_type_candidates",
+          candidates.filter((candidate) => candidate !== feature.get("cell_type")),
+          true
+        );
+      } else if (kind === "Nucleus") {
+        const geometry = feature.getGeometry();
+        const containing = cells.filter((cell) => {
+          const cellGeometry = cell.getGeometry();
+          if (!geometry || !cellGeometry) return false;
+          const inner = geojsonFormat.writeGeometryObject(geometry) as GeoJsonGeometry;
+          const outer = geojsonFormat.writeGeometryObject(cellGeometry) as GeoJsonGeometry;
+          return fullyContains(outer, inner);
+        }).sort((left, right) => {
+          const leftGeometry = left.getGeometry();
+          const rightGeometry = right.getGeometry();
+          const leftArea = leftGeometry instanceof OlPolygon || leftGeometry instanceof OlMultiPolygon ? leftGeometry.getArea() : Infinity;
+          const rightArea = rightGeometry instanceof OlPolygon || rightGeometry instanceof OlMultiPolygon ? rightGeometry.getArea() : Infinity;
+          const leftId = featureIdentifier(left);
+          const rightId = featureIdentifier(right);
+          return leftArea - rightArea || (leftId < rightId ? -1 : leftId > rightId ? 1 : 0);
+        });
+        const parent = containing[0];
+        feature.set("parent_cell_id", parent ? featureIdentifier(parent) : null, true);
+        feature.set("cell_type", parent?.get("cell_type") ?? null, true);
+        feature.set(
+          "cell_type_candidates",
+          parent && Array.isArray(parent.get("cell_type_candidates"))
+            ? structuredClone(parent.get("cell_type_candidates"))
+            : [],
+          true
+        );
+        if (containing.length > 1) diagnosticIds.add(featureIdentifier(feature));
+      } else if (kind === null || kind === undefined) {
+        feature.set("parent_cell_id", null, true);
+        const primary = feature.get("cell_type");
+        const candidates = Array.isArray(feature.get("cell_type_candidates"))
+          ? [...new Set(feature.get("cell_type_candidates") as string[])]
+          : [];
+        feature.set(
+          "cell_type_candidates",
+          candidates.filter((candidate) => candidate !== primary),
+          true
+        );
+      } else {
+        feature.set("parent_cell_id", null, true);
+        feature.set("cell_type", null, true);
+        feature.set("cell_type_candidates", [], true);
+      }
+      feature.set("_bruegel_diagnostic", diagnosticIds.has(featureIdentifier(feature)), true);
+      feature.changed();
+    }
+  }
+
+  function selectionFor(feature: VectorFeature, includeGeometry: boolean): SelectedAnnotation | null {
     const groupId = String(feature.get("_bruegel_group") ?? "");
     const canonicalProjection = canonicalProjectionRef.current;
     const mapProjection = mapProjectionRef.current;
     const geometry = feature.getGeometry();
     if (!groupId || !geometry || !canonicalProjection || !mapProjection) return null;
-    const clean = cleanClone(feature);
-    const serialized = geojsonFormat.writeFeatureObject(clean, {
-      dataProjection: canonicalProjection,
-      featureProjection: mapProjection
-    }) as GeoJsonFeature;
+    const serialized = includeGeometry
+      ? geojsonFormat.writeFeatureObject(cleanClone(feature), {
+          dataProjection: canonicalProjection,
+          featureProjection: mapProjection
+        }) as GeoJsonFeature
+      : {
+          type: "Feature" as const,
+          geometry: null,
+          properties: normalizeProperties(feature)
+        };
     return {
       groupId,
       id: featureIdentifier(feature),
@@ -271,14 +521,47 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     };
   }
 
-  function emitSelection(feature: VectorFeature | null): void {
-    selectedRef.current = feature;
-    onSelectionChangeRef.current(feature ? selectionFor(feature) : null);
+  function selectedFeatures(): VectorFeature[] {
+    return (selectRef.current?.getFeatures().getArray() as VectorFeature[] | undefined) ?? [];
   }
 
-  function emitGroup(groupId: string): void {
+  function emitSelection(): void {
+    const features = selectedFeatures();
+    const modifyFeatures = modifyFeaturesRef.current;
+    modifyFeatures.clear();
+    const focused = focusedFeatureRef.current;
+    if (profileGroupId && focused && features.includes(focused)) {
+      const groupId = String(focused.get("_bruegel_group") ?? "");
+      if (groupIsEditable(groupId)) modifyFeatures.push(focused);
+    } else if (features.length === 1) {
+      const groupId = String(features[0].get("_bruegel_group") ?? "");
+      if (groupIsEditable(groupId)) modifyFeatures.push(features[0]);
+    }
+    onSelectionChangeRef.current(
+      features.flatMap((feature) => {
+        const selection = selectionFor(feature, feature === focused || features.length === 1);
+        if (selection) selection.focused = feature === focused || features.length === 1;
+        return selection ? [selection] : [];
+      })
+    );
+  }
+
+  function emitGroup(groupId: string, normalizeFocusedUnit = false): void {
+    reconcileProfileSource(groupId);
+    if (groupId === profileGroupId && normalizeFocusedUnit) {
+      const selection = selectRef.current?.getFeatures();
+      const selected = selectedFeatures();
+      const seed = focusedFeatureRef.current && selected.includes(focusedFeatureRef.current)
+        ? [focusedFeatureRef.current]
+        : selected;
+      const normalized = profileUnitFeatures(seed);
+      selection?.clear();
+      selection?.extend(normalized);
+    }
     onGroupChangeRef.current(groupId, serializeSource(groupId));
-    if (selectedRef.current?.get("_bruegel_group") === groupId) emitSelection(selectedRef.current);
+    if (selectedFeatures().some((feature) => feature.get("_bruegel_group") === groupId)) {
+      emitSelection();
+    }
   }
 
   function readGroupFeatures(groupId: string, geojson: FeatureCollection): VectorFeature[] {
@@ -289,48 +572,241 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       dataProjection: canonicalProjection,
       featureProjection: mapProjection
     }) as VectorFeature[];
-    for (const feature of features) {
+    const rawIds = features.map((feature) => feature.getId() ?? feature.get("instance_id"));
+    const idCounts = new globalThis.Map<string, number>();
+    for (const value of rawIds) {
+      if (value !== null && value !== undefined) {
+        const id = String(value);
+        idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+      }
+    }
+    for (const [index, feature] of features.entries()) {
       feature.set("_bruegel_group", groupId, true);
-      if (feature.getId() === undefined && feature.get("instance_id")) {
+      const rawId = rawIds[index];
+      if (rawId === null || rawId === undefined || idCounts.get(String(rawId)) !== 1) {
+        feature.set("_bruegel_selection_id", `__bruegel_row__:${groupId}:${index}`, true);
+      } else if (feature.getId() === undefined) {
         feature.setId(String(feature.get("instance_id")));
       }
     }
     return features;
   }
 
+  function applySelectedProfileClassification(
+    action: { type: "primary"; value: string | null } | { type: "candidate"; value: string } | { type: "clear_candidates" }
+  ): void {
+    if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+    const selected = profileUnitFeatures(selectedFeatures());
+    const cells = selected.filter(
+      (feature) => feature.get("_bruegel_group") === profileGroupId && feature.get("annotation_kind") === "Cell"
+    );
+    if (cells.length === 0) return;
+    for (const cell of cells) {
+      const candidates = Array.isArray(cell.get("cell_type_candidates"))
+        ? [...new Set(cell.get("cell_type_candidates") as string[])]
+        : [];
+      if (action.type === "primary") {
+        cell.set("cell_type", action.value);
+        cell.set("cell_type_candidates", action.value
+          ? candidates.filter((candidate) => candidate !== action.value)
+          : candidates);
+      } else if (action.type === "candidate") {
+        continue;
+      } else cell.set("cell_type_candidates", []);
+    }
+    if (action.type === "candidate") {
+      const eligible = cells.filter((cell) => cell.get("cell_type") !== action.value);
+      const remove = eligible.length > 0 && eligible.every((cell) =>
+        Array.isArray(cell.get("cell_type_candidates")) &&
+        (cell.get("cell_type_candidates") as string[]).includes(action.value)
+      );
+      for (const cell of eligible) {
+        const candidates = Array.isArray(cell.get("cell_type_candidates"))
+          ? [...new Set(cell.get("cell_type_candidates") as string[])]
+          : [];
+        cell.set(
+          "cell_type_candidates",
+          remove
+            ? candidates.filter((candidate) => candidate !== action.value)
+            : candidates.includes(action.value) ? candidates : [...candidates, action.value]
+        );
+      }
+    }
+    emitGroup(profileGroupId);
+  }
+
   useImperativeHandle(ref, () => ({
     deleteSelected() {
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
-      sourcesRef.current.get(groupId)?.removeFeature(feature);
+      const changedGroups = new Set<string>();
+      for (const feature of selectedFeatures()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        if (!groupIsEditable(groupId)) continue;
+        sourcesRef.current.get(groupId)?.removeFeature(feature);
+        changedGroups.add(groupId);
+      }
       selectRef.current?.getFeatures().clear();
-      emitSelection(null);
-      emitGroup(groupId);
+      focusedFeatureRef.current = null;
+      emitSelection();
+      for (const groupId of changedGroups) emitGroup(groupId);
     },
-    updateSelectedProperty(name, value) {
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
-      feature.set(name, value);
-      emitGroup(groupId);
+    updateSelectedProperty(name, value, targetGroupId) {
+      if (
+        profileGroupId &&
+        (!targetGroupId || targetGroupId === profileGroupId) &&
+        (name === "cell_type" || name === "cell_type_candidates")
+      ) {
+        if (name === "cell_type") applySelectedProfileClassification({ type: "primary", value: typeof value === "string" ? value : null });
+        else {
+          const values = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
+          const selectedCells = profileUnitFeatures(selectedFeatures()).filter((feature) => feature.get("annotation_kind") === "Cell");
+          for (const cell of selectedCells) cell.set("cell_type_candidates", values.filter((item) => item !== cell.get("cell_type")));
+          if (selectedCells.length > 0) emitGroup(profileGroupId);
+        }
+        return;
+      }
+      const changedGroups = new Set<string>();
+      for (const feature of selectedFeatures()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        const spec = groupSpecsRef.current.get(groupId);
+        if (targetGroupId && groupId !== targetGroupId) continue;
+        if (!groupIsEditable(groupId) || !spec?.fields.some((field) => field.name === name)) continue;
+        if (name === "cell_type" && feature.get("annotation_kind") === "Nucleus") continue;
+        if (JSON.stringify(feature.get(name)) === JSON.stringify(value)) continue;
+        feature.set(name, structuredClone(value));
+        changedGroups.add(groupId);
+      }
+      for (const groupId of changedGroups) emitGroup(groupId);
+    },
+    updateSelectedProperties(properties, targetGroupId) {
+      const changedGroups = new Set<string>();
+      for (const feature of selectedFeatures()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        const spec = groupSpecsRef.current.get(groupId);
+        if (targetGroupId && groupId !== targetGroupId) continue;
+        if (!groupIsEditable(groupId) || !spec) continue;
+        const allowed = Object.fromEntries(
+          Object.entries(properties).filter(([name]) => {
+            if (!spec.fields.some((field) => field.name === name)) return false;
+            const resultingKind = properties.annotation_kind ?? feature.get("annotation_kind");
+            return (
+              (name !== "cell_type" || resultingKind !== "Nucleus") &&
+              JSON.stringify(feature.get(name)) !== JSON.stringify(properties[name])
+            );
+          })
+        );
+        if (Object.keys(allowed).length === 0) continue;
+        feature.setProperties(allowed);
+        changedGroups.add(groupId);
+      }
+      for (const groupId of changedGroups) emitGroup(groupId);
+    },
+    classifySelected(value) {
+      applySelectedProfileClassification({ type: "primary", value });
+    },
+    toggleSelectedCandidate(value) {
+      applySelectedProfileClassification({ type: "candidate", value });
+    },
+    clearSelectedCandidates() {
+      applySelectedProfileClassification({ type: "clear_candidates" });
+    },
+    setFocusedProfileKind(kind) {
+      const focused = focusedFeatureRef.current;
+      if (
+        !focused ||
+        !profileGroupId ||
+        focused.get("_bruegel_group") !== profileGroupId ||
+        !groupIsEditable(profileGroupId)
+      ) return;
+      focused.set("annotation_kind", kind);
+      emitGroup(profileGroupId, true);
     },
     replaceGroup(groupId, geojson) {
       const source = sourcesRef.current.get(groupId);
       if (!source) return;
-      if (selectedRef.current?.get("_bruegel_group") === groupId) {
-        selectRef.current?.getFeatures().clear();
-        emitSelection(null);
+      const selection = selectRef.current?.getFeatures();
+      const selectedIds = selection?.getArray()
+        .filter((feature) => feature.get("_bruegel_group") === groupId)
+        .map(featureIdentifier) ?? [];
+      const focusedId = focusedFeatureRef.current?.get("_bruegel_group") === groupId
+        ? featureIdentifier(focusedFeatureRef.current)
+        : null;
+      if (selection) for (const feature of [...selection.getArray()]) {
+        if (feature.get("_bruegel_group") === groupId) selection.remove(feature);
       }
       source.clear(true);
       source.addFeatures(readGroupFeatures(groupId, geojson));
+      reconcileProfileSource(groupId);
+      const restored = source.getFeatures().filter((feature) => selectedIds.includes(featureIdentifier(feature)));
+      selection?.extend(restored);
+      focusedFeatureRef.current = source.getFeatures().find((feature) => featureIdentifier(feature) === focusedId) ?? null;
+      emitSelection();
     },
-    zoomToSelected() {
-      const geometry = selectedRef.current?.getGeometry();
+    selectFeature(groupId, featureId) {
+      const source = sourcesRef.current.get(groupId);
+      const feature = source
+        ?.getFeatures()
+        .find((candidate) => featureIdentifier(candidate) === featureId);
+      if (!feature) return;
+      setSelectedFeatures([feature], feature);
+      const geometry = feature.getGeometry();
       if (geometry) {
         mapRef.current?.getView().fit(geometry.getExtent(), {
+          padding: [90, 90, 90, 90],
+          duration: 220,
+          maxZoom: 8
+        });
+      }
+    },
+    selectFeatures(groupId, featureIds, mode) {
+      const source = sourcesRef.current.get(groupId);
+      const selection = selectRef.current?.getFeatures();
+      if (!source || !selection) return;
+      const requested = new Set(featureIds);
+      const features = source
+        .getFeatures()
+        .filter((feature) => requested.has(featureIdentifier(feature)));
+      if (groupId === profileGroupId) {
+        if (mode === "replace") {
+          selection.clear();
+          selection.extend(profileUnitFeatures(features));
+        } else {
+          for (const feature of features) {
+            const unit = profileUnitFeatures([feature]);
+            const selected = unit.some((item) => selection.getArray().includes(item));
+            if (mode === "toggle" && selected) {
+              for (const item of unit) selection.remove(item);
+            } else {
+              for (const item of unit) if (!selection.getArray().includes(item)) selection.push(item);
+            }
+          }
+        }
+        const focused = features.at(-1) ?? null;
+        focusedFeatureRef.current = focused && selection.getArray().includes(focused) ? focused : null;
+        emitSelection();
+        return;
+      }
+      if (mode === "replace") selection.clear();
+      for (const feature of features) {
+        const selected = selection.getArray().includes(feature);
+        if (mode === "toggle" && selected) selection.remove(feature);
+        else if (!selected) selection.push(feature);
+      }
+      emitSelection();
+    },
+    clearSelection() {
+      selectRef.current?.getFeatures().clear();
+      focusedFeatureRef.current = null;
+      emitSelection();
+    },
+    zoomToSelected() {
+      const geometries = selectedFeatures().flatMap((feature) => {
+        const geometry = feature.getGeometry();
+        return geometry ? [geometry] : [];
+      });
+      if (geometries.length > 0) {
+        const selectionExtent = createEmpty();
+        for (const geometry of geometries) extend(selectionExtent, geometry.getExtent());
+        mapRef.current?.getView().fit(selectionExtent, {
           padding: [90, 90, 90, 90],
           duration: 220,
           maxZoom: 8
@@ -381,8 +857,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           projection: mapProjection,
           tileGrid,
           tileUrlFunction: (coordinate) => tileUrl(raster.tile_url, raster.level_count, coordinate),
-          wrapX: false
+          wrapX: false,
+          transition: 0
         }),
+        preload: 1,
         visible: raster.visible,
         opacity: raster.opacity
       });
@@ -450,9 +928,18 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const source = new VectorSource<VectorFeature>({ wrapX: false });
       sourcesRef.current.set(group.spec.group_id, source);
       source.addFeatures(readGroupFeatures(group.spec.group_id, group.payload.geojson));
+      const diagnosticIds = new Set(group.payload.diagnostics?.map((item) => item.nucleus_id) ?? []);
+      for (const feature of source.getFeatures()) {
+        feature.set("_bruegel_diagnostic", diagnosticIds.has(featureIdentifier(feature)), true);
+      }
       const layer = new VectorLayer({
         source,
-        style: vectorStyle(group.spec),
+        style: vectorStyle(
+          group.spec,
+          group.spec.group_id === profileGroupId,
+          profileDisplayMode,
+          profileLineWeight
+        ),
         visible: group.spec.visible,
         opacity: group.spec.opacity,
         properties: { bruegelGroupId: group.spec.group_id }
@@ -477,25 +964,62 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     map.getView().fit(extent, { padding: [24, 24, 24, 24] });
 
+    const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
-      hitTolerance: 7
+      hitTolerance: coarsePointer ? 14 : 7,
+      toggleCondition: (event) => shiftKeyOnly(event) || bulkSelectModeRef.current,
+      style: profileGroupId ? profileSelectStyle() : undefined
+    });
+    const modifyStyle = new Style({
+      image: new CircleStyle({
+        radius: coarsePointer ? 9 : 6,
+        fill: new Fill({ color: "#ffffff" }),
+        stroke: new Stroke({ color: "#e88922", width: 3 })
+      })
+    });
+    const deleteVertexStyle = new Style({
+      image: new CircleStyle({
+        radius: coarsePointer ? 10 : 7,
+        fill: new Fill({ color: "#ff5a36" }),
+        stroke: new Stroke({ color: "#ffffff", width: 3 })
+      })
     });
     const modify = new Modify({
-      features: select.getFeatures(),
+      features: modifyFeaturesRef.current,
+      pixelTolerance: coarsePointer ? 22 : 10,
       condition: (event) => {
-        const feature = selectedRef.current;
+        const feature = modifyFeaturesRef.current.item(0);
         const groupId = String(feature?.get("_bruegel_group") ?? "");
-        return Boolean(groupSpecsRef.current.get(groupId)?.editable) && primaryAction(event);
+        return groupIsEditable(groupId) && primaryAction(event);
+      },
+      deleteCondition: (event) =>
+        singleClick(event) && (vertexDeleteModeRef.current || altKeyOnly(event)),
+      insertVertexCondition: () => !vertexDeleteModeRef.current,
+      style: () => (vertexDeleteModeRef.current ? deleteVertexStyle : modifyStyle)
+    });
+    select.on("select", (event) => {
+      const focused = (event.selected.at(-1) as VectorFeature | undefined) ?? null;
+      if (profileGroupId && (event.selected.length > 0 || event.deselected.length > 0)) {
+        const collection = select.getFeatures();
+        const selectedUnits = profileUnitFeatures(event.selected as VectorFeature[]);
+        const deselectedUnits = new Set(profileUnitFeatures(event.deselected as VectorFeature[]));
+        const next = collection.getArray().filter((feature) => !deselectedUnits.has(feature));
+        for (const feature of selectedUnits) if (!next.includes(feature)) next.push(feature);
+        collection.clear();
+        collection.extend(next);
       }
+      focusedFeatureRef.current = focused;
+      emitSelection();
     });
-    select.on("select", () => {
-      emitSelection((select.getFeatures().item(0) as VectorFeature | undefined) ?? null);
-    });
-    modify.on("modifyend", () => {
-      const feature = selectedRef.current;
-      const groupId = String(feature?.get("_bruegel_group") ?? "");
-      if (groupId) emitGroup(groupId);
+    modify.on("modifyend", (event) => {
+      const groupIds = new Set(
+        event.features
+          .getArray()
+          .map((feature) => String(feature.get("_bruegel_group") ?? ""))
+          .filter(Boolean)
+      );
+      for (const groupId of groupIds) emitGroup(groupId, true);
     });
     map.addInteraction(select);
     map.addInteraction(modify);
@@ -508,16 +1032,36 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     mapRef.current = map;
     selectRef.current = select;
     return () => {
-      emitSelection(null);
+      select.getFeatures().clear();
+      focusedFeatureRef.current = null;
+      emitSelection();
       map.setTarget(undefined);
       mapRef.current = null;
       selectRef.current = null;
-      selectedRef.current = null;
+      modifyFeaturesRef.current.clear();
       layersRef.current.clear();
       expressionSourcesRef.current.clear();
       sourcesRef.current.clear();
     };
   }, [project.project_id]);
+
+  useEffect(() => {
+    for (const group of groups) {
+      const layer = layersRef.current.get(groupKey(group.spec.group_id));
+      if (layer instanceof VectorLayer) {
+        layer.setStyle(vectorStyle(
+          group.spec,
+          group.spec.group_id === profileGroupId,
+          profileDisplayMode,
+          profileLineWeight
+        ));
+      }
+    }
+  }, [groups, profileDisplayMode, profileGroupId, profileLineWeight]);
+
+  useEffect(() => {
+    if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
+  }, [profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
     for (const [key, setting] of Object.entries(layerSettings)) {
@@ -558,21 +1102,26 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!map || !groupId || !drawMode) return;
     const spec = groupSpecsRef.current.get(groupId);
     const source = sourcesRef.current.get(groupId);
-    if (!spec?.editable || !source || !spec.geometry_types.includes(drawMode)) return;
+    if (!spec || !groupIsEditable(groupId) || !source || !spec.geometry_types.includes(drawMode)) return;
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
     const draw = new Draw({ source, type: olType });
     const snap = new Snap({ source });
     draw.on("drawend", (event) => {
       const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
-      const defaults = Object.fromEntries(spec.fields.map((field) => [field.name, field.default ?? null]));
-      event.feature.setProperties({ ...defaults, ...spec.fixed_properties, instance_id: identifier });
+      const defaults = Object.fromEntries(
+        spec.fields.map((field) => [field.name, structuredClone(field.default ?? (field.multiple ? [] : null))])
+      );
+      event.feature.setProperties({
+        ...defaults,
+        ...spec.fixed_properties,
+        ...drawPropertiesRef.current,
+        instance_id: identifier
+      });
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
       queueMicrotask(() => {
-        selectRef.current?.getFeatures().clear();
-        selectRef.current?.getFeatures().push(event.feature);
-        emitSelection(event.feature);
         emitGroup(groupId);
+        setSelectedFeatures([event.feature], event.feature);
       });
     });
     map.addInteraction(draw);
@@ -581,16 +1130,47 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };
-  }, [activeGroupId, drawMode]);
+  }, [activeGroupId, drawMode, lockedGroupIdsKey]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const source = profileGroupId ? sourcesRef.current.get(profileGroupId) : null;
+    if (!map || !source || !profileGroupId || !lassoMode) return;
+    const draw = new Draw({ type: "Polygon", freehand: true });
+    draw.on("drawend", (event) => {
+      const lasso = event.feature.getGeometry();
+      if (!lasso) return;
+      const lassoCoordinates = polygonCoordinates(lasso);
+      if (!lassoCoordinates) return;
+      const cells = source.getFeatures().filter((feature) => {
+        if (feature.get("annotation_kind") !== "Cell") return false;
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        if (!coordinates) return false;
+        try {
+          return polygonClipping.difference(coordinates, lassoCoordinates).length === 0;
+        } catch {
+          return false;
+        }
+      });
+      setSelectedFeatures(cells, cells.length === 1 ? cells[0] : null);
+    });
+    map.addInteraction(draw);
+    return () => {
+      map.removeInteraction(draw);
+    };
+  }, [lassoMode, profileGroupId]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !polygonOperation) return;
-    const selected = selectedRef.current;
+    const selected = profileGroupId
+      ? focusedFeatureRef.current ?? (selectedFeatures().length === 1 ? selectedFeatures()[0] : null)
+      : selectedFeatures().length === 1 ? selectedFeatures()[0] : null;
     const groupId = String(selected?.get("_bruegel_group") ?? "");
     const source = sourcesRef.current.get(groupId);
     const subject = selected?.getGeometry();
-    if (!selected || !source || !groupSpecsRef.current.get(groupId)?.editable || !subject) return;
+    if (!selected || !source || !groupIsEditable(groupId) || !subject) return;
     if (!polygonCoordinates(subject)) return;
 
     const draw = new Draw({ type: "Polygon" });
@@ -616,8 +1196,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             ? new OlPolygon(result[0] as number[][][])
             : new OlMultiPolygon(result as number[][][][])
         );
-        emitSelection(selected);
-        emitGroup(groupId);
+        emitGroup(groupId, true);
       } catch (error) {
         onOperationErrorRef.current(
           error instanceof Error ? error.message : "The polygon operation failed."
@@ -630,22 +1209,30 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };
-  }, [polygonOperation]);
+  }, [polygonOperation, lockedGroupIdsKey]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key !== "Delete" && event.key !== "Backspace") return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("input, select, textarea, button")) return;
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
+      const features = selectedFeatures();
+      if (!features.some((feature) => {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        return groupIsEditable(groupId);
+      })) return;
       event.preventDefault();
-      sourcesRef.current.get(groupId)?.removeFeature(feature);
+      const changedGroups = new Set<string>();
+      for (const feature of features) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        if (!groupIsEditable(groupId)) continue;
+        sourcesRef.current.get(groupId)?.removeFeature(feature);
+        changedGroups.add(groupId);
+      }
       selectRef.current?.getFeatures().clear();
-      emitSelection(null);
-      emitGroup(groupId);
+      focusedFeatureRef.current = null;
+      emitSelection();
+      for (const groupId of changedGroups) emitGroup(groupId);
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);

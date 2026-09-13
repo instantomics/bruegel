@@ -159,9 +159,11 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
     response = client.get("/api/v1/annotations/sample")
     assert response.status_code == 200
     descriptor = response.json()
+    assert descriptor["annotation_profile"] is None
     assert descriptor["rasters"][0]["level_shapes_cyx"] == [[3, 515, 517], [3, 258, 259]]
     assert descriptor["groups"][0]["geometry_types"] == ["polygon", "point", "path"]
     assert descriptor["groups"][0]["fields"][1]["minimum"] == 0.0
+    assert descriptor["groups"][0]["fields"][1]["multiple"] is False
     assert descriptor["overlays"][1]["category_column"] == "gene"
     assert descriptor["overlays"][1]["category_search_url"].endswith(
         "/overlays/parquet_score/categories"

@@ -1,0 +1,383 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import numpy as np
+import pytest
+import zarr
+from fastapi.testclient import TestClient
+from shapely.geometry import Polygon
+
+from bruegel.annotation_profiles import (
+    reconcile_cell_nucleus_annotations,
+    upgrade_legacy_cell_nucleus_annotations,
+    validate_cell_nucleus_annotations,
+)
+from bruegel.annotation_projects import ManifestError, discover_annotation_projects
+from bruegel.annotation_server import create_annotation_app
+from bruegel.annotations import VectorAnnotation
+
+
+def _polygon(xmin: float, ymin: float, xmax: float, ymax: float) -> Polygon:
+    return Polygon([(xmin, ymin), (xmax, ymin), (xmax, ymax), (xmin, ymax), (xmin, ymin)])
+
+
+def _annotation(
+    identifier: str,
+    kind: str,
+    geometry: Polygon,
+    *,
+    cell_type: str | None = None,
+    candidates: list[str] | None = None,
+    parent: str | None = None,
+) -> VectorAnnotation:
+    return VectorAnnotation(
+        geometry,
+        identifier,
+        {
+            "annotation_kind": kind,
+            "cell_type": cell_type,
+            "cell_type_candidates": candidates or [],
+            "parent_cell_id": parent,
+        },
+    )
+
+
+def _write_profile_project(root: Path) -> None:
+    raster_path = root / "image.ome.zarr"
+    raster = zarr.open_group(str(raster_path), mode="w", zarr_version=2)
+    raster.create_dataset("0", data=np.zeros((1, 16, 16), dtype=np.uint8))
+    raster.attrs["multiscales"] = [
+        {
+            "version": "0.4",
+            "axes": [
+                {"name": "c", "type": "channel"},
+                {"name": "y", "type": "space"},
+                {"name": "x", "type": "space"},
+            ],
+            "datasets": [{"path": "0"}],
+        }
+    ]
+    (root / "bruegel.toml").write_text(
+        """
+schema_version = 1
+
+[[projects]]
+project_id = "profile"
+title = "Cell and nucleus"
+dataset_id = "sample"
+output_path = "output/profile"
+coordinate_extent = [0.0, 0.0, 16.0, 16.0]
+
+[projects.annotation_profile]
+type = "cell_nucleus"
+group_id = "annotations"
+
+[[projects.rasters]]
+raster_id = "image"
+path = "image.ome.zarr"
+
+[[projects.groups]]
+group_id = "annotations"
+geometry_types = ["polygon"]
+editable = true
+draft_path = "output/profile/draft.geojson"
+export_path = "export.geojson"
+reviewed_field = "annotation_kind"
+reviewed_value = "reviewed"
+
+[[projects.groups.fields]]
+name = "annotation_kind"
+value_type = "str"
+choices = ["Cell", "Nucleus"]
+required = true
+
+[[projects.groups.fields]]
+name = "cell_type"
+value_type = "str"
+choices = ["Alpha", "Beta", "Other"]
+
+[[projects.groups.fields]]
+name = "cell_type_candidates"
+value_type = "str"
+multiple = true
+choices_from = "cell_type"
+default = []
+
+[[projects.groups.fields]]
+name = "parent_cell_id"
+value_type = "str"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _feature(annotation: VectorAnnotation) -> dict:
+    return {
+        "type": "Feature",
+        "id": annotation.instance_id,
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [list(map(list, annotation.geometry.exterior.coords))],
+        },
+        "properties": {"instance_id": annotation.instance_id, **annotation.properties},
+    }
+
+
+def test_profile_manifest_resolves_choices_and_exposes_opt_in_descriptor(tmp_path: Path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    catalog = discover_annotation_projects([root])
+    group = catalog.get("profile").group("annotations")
+    assert group.config.fields[2].choices == ["Alpha", "Beta", "Other"]
+    assert group.fields[2].multiple is True
+
+    descriptor = TestClient(create_annotation_app(catalog=catalog)).get(
+        "/api/v1/annotations/profile"
+    )
+    assert descriptor.status_code == 200
+    body = descriptor.json()
+    assert body["annotation_profile"] == {
+        "type": "cell_nucleus",
+        "group_id": "annotations",
+    }
+    assert body["groups"][0]["fields"][2]["multiple"] is True
+    assert body["groups"][0]["fields"][2]["choices"] == ["Alpha", "Beta", "Other"]
+
+
+@pytest.mark.parametrize(
+    ("replacement", "message"),
+    [
+        ('choices_from = "missing"', "unknown field"),
+        ('choices_from = "cell_type_candidates"', "itself"),
+        ('choices_from = "parent_cell_id"', "earlier field"),
+    ],
+)
+def test_manifest_rejects_invalid_choices_references(tmp_path: Path, replacement, message):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    manifest = root / "bruegel.toml"
+    manifest.write_text(
+        manifest.read_text().replace('choices_from = "cell_type"', replacement),
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match=message):
+        discover_annotation_projects([root])
+
+
+@pytest.mark.parametrize(
+    ("edit", "message"),
+    [
+        (
+            lambda text: text.replace(
+                'name = "cell_type_candidates"\nvalue_type = "str"',
+                'name = "cell_type_candidates"\nvalue_type = "int"',
+            ),
+            "incompatible element type",
+        ),
+        (
+            lambda text: text.replace(
+                'name = "parent_cell_id"\nvalue_type = "str"',
+                'name = "parent_cell_id"\nvalue_type = "str"\n'
+                'choices_from = "cell_type_candidates"',
+            ).replace('choices_from = "cell_type"', 'choices_from = "parent_cell_id"'),
+            "must not be cyclic",
+        ),
+    ],
+)
+def test_manifest_rejects_incompatible_and_cyclic_choices_references(tmp_path: Path, edit, message):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    manifest = root / "bruegel.toml"
+    manifest.write_text(edit(manifest.read_text()), encoding="utf-8")
+    with pytest.raises(ManifestError, match=message):
+        discover_annotation_projects([root])
+
+
+def test_reconciliation_uses_full_containment_smallest_parent_and_syncs_classification():
+    large = _annotation("large", "Cell", _polygon(0, 0, 10, 10), cell_type="Alpha")
+    small = _annotation("small", "Cell", _polygon(0, 0, 6, 6), candidates=["Beta", "Other"])
+    boundary = _annotation("boundary", "Nucleus", _polygon(0, 1, 1, 2), cell_type="Other")
+    second = _annotation("second", "Nucleus", _polygon(2, 2, 3, 3))
+    partial = _annotation("partial", "Nucleus", _polygon(9, 9, 11, 11), cell_type="Alpha")
+
+    result = reconcile_cell_nucleus_annotations([large, small, boundary, second, partial])
+    by_id = {item.instance_id: item for item in result.annotations}
+    assert by_id["boundary"].properties["parent_cell_id"] == "small"
+    assert by_id["second"].properties["parent_cell_id"] == "small"
+    assert by_id["boundary"].properties["cell_type"] is None
+    assert by_id["boundary"].properties["cell_type_candidates"] == ["Beta", "Other"]
+    assert by_id["partial"].properties["parent_cell_id"] is None
+    assert by_id["partial"].properties["cell_type"] is None
+    assert [item.nucleus_id for item in result.diagnostics] == ["boundary", "second"]
+    assert result.diagnostics[0].containing_cell_ids == ("small", "large")
+    validate_cell_nucleus_annotations(result.annotations)
+
+    moved = tuple(
+        _annotation(
+            item.instance_id,
+            item.properties["annotation_kind"],
+            _polygon(12, 12, 13, 13) if item.instance_id == "boundary" else item.geometry,
+            cell_type=item.properties.get("cell_type"),
+            candidates=item.properties.get("cell_type_candidates"),
+            parent=item.properties.get("parent_cell_id"),
+        )
+        for item in result.annotations
+    )
+    unpaired = reconcile_cell_nucleus_annotations(moved).annotations
+    standalone = next(item for item in unpaired if item.instance_id == "boundary")
+    assert standalone.properties["parent_cell_id"] is None
+    assert standalone.properties["cell_type"] is None
+    assert standalone.properties["cell_type_candidates"] == []
+
+
+def test_profile_invariants_reject_primary_candidate_overlap_and_tie_break_by_id():
+    cell_b = _annotation("cell-b", "Cell", _polygon(0, 0, 5, 5), cell_type="Alpha")
+    cell_a = _annotation("cell-a", "Cell", _polygon(0, 0, 5, 5), cell_type="Alpha")
+    nucleus = _annotation("nucleus", "Nucleus", _polygon(1, 1, 2, 2))
+    result = reconcile_cell_nucleus_annotations([cell_b, nucleus, cell_a])
+    paired = next(item for item in result.annotations if item.instance_id == "nucleus")
+    assert paired.properties["parent_cell_id"] == "cell-a"
+
+    invalid = _annotation(
+        "invalid", "Cell", _polygon(6, 6, 8, 8), cell_type="Beta", candidates=["Beta"]
+    )
+    with pytest.raises(ValueError, match="cannot also be a candidate"):
+        validate_cell_nucleus_annotations([invalid])
+
+
+def test_legacy_profile_upgrade_preserves_geometry_without_guessing_missing_roles():
+    old_cell = VectorAnnotation(
+        _polygon(0, 0, 5, 5),
+        "cell",
+        {
+            "annotation_kind": "Cell without visible nucleus",
+            "cell_type": "Uncertain",
+            "review_status": "draft",
+        },
+    )
+    unclassified = VectorAnnotation(
+        _polygon(6, 0, 10, 5),
+        "unclassified",
+        {"annotation_kind": None, "cell_type": "Uncertain", "review_status": "draft"},
+    )
+
+    upgraded = upgrade_legacy_cell_nucleus_annotations([old_cell, unclassified])
+
+    assert upgraded[0].properties == {
+        "annotation_kind": "Cell",
+        "cell_type": None,
+        "cell_type_candidates": [],
+        "parent_cell_id": None,
+    }
+    assert upgraded[1].properties == {
+        "annotation_kind": None,
+        "cell_type": None,
+        "cell_type_candidates": [],
+        "parent_cell_id": None,
+    }
+
+    known = VectorAnnotation(
+        _polygon(11, 0, 15, 5),
+        "known",
+        {
+            "annotation_kind": None,
+            "cell_type": "Alpha",
+            "cell_type_candidates": ["Beta"],
+        },
+    )
+    reconciled = reconcile_cell_nucleus_annotations(
+        upgrade_legacy_cell_nucleus_annotations([known])
+    ).annotations[0]
+    assert reconciled.properties["cell_type"] == "Alpha"
+    assert reconciled.properties["cell_type_candidates"] == ["Beta"]
+
+
+def test_profile_server_allows_drafts_enforces_final_cells_and_preserves_failed_export(
+    tmp_path: Path,
+):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    current = client.get(url).json()
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+    empty_export = client.post(
+        url + "/export",
+        headers={
+            "If-Match": f'"{current["revision"]}"',
+            "X-Bruegel-CSRF": csrf,
+        },
+    )
+    assert empty_export.status_code == 422
+    assert "contains no accepted annotations" in empty_export.json()["error"]["message"]
+    cell = _annotation("cell", "Cell", _polygon(0, 0, 8, 8))
+    outer = _annotation("outer", "Cell", _polygon(0, 0, 9, 9), cell_type="Alpha")
+    nucleus = _annotation("nucleus", "Nucleus", _polygon(1, 1, 2, 2), cell_type="Other")
+    standalone = _annotation("standalone", "Nucleus", _polygon(10, 10, 11, 11))
+    payload = {
+        "type": "FeatureCollection",
+        "features": [_feature(cell), _feature(outer), _feature(nucleus), _feature(standalone)],
+    }
+    saved = client.put(
+        url,
+        json={"geojson": payload},
+        headers={"If-Match": f'"{current["revision"]}"', "X-Bruegel-CSRF": csrf},
+    )
+    assert saved.status_code == 200
+    saved_by_id = {item["id"]: item for item in saved.json()["geojson"]["features"]}
+    assert saved_by_id["nucleus"]["properties"]["parent_cell_id"] == "cell"
+    assert saved_by_id["nucleus"]["properties"]["cell_type"] is None
+    assert saved.json()["diagnostics"] == [
+        {
+            "code": "multiple_containing_cells",
+            "nucleus_id": "nucleus",
+            "parent_cell_id": "cell",
+            "containing_cell_ids": ["cell", "outer"],
+        }
+    ]
+
+    destination = root / "export.geojson"
+    destination.write_bytes(b'{"previous":true}\n')
+    failed = client.post(
+        url + "/export",
+        headers={
+            "If-Match": f'"{saved.json()["revision"]}"',
+            "X-Bruegel-CSRF": csrf,
+        },
+    )
+    assert failed.status_code == 422
+    assert "requires a primary cell_type or candidate" in failed.json()["error"]["message"]
+    assert destination.read_bytes() == b'{"previous":true}\n'
+
+    payload = saved.json()["geojson"]
+    saved_cell = next(item for item in payload["features"] if item["id"] == "cell")
+    saved_cell["properties"]["cell_type_candidates"] = ["Beta"]
+    classified = client.put(
+        url,
+        json={"geojson": payload},
+        headers={
+            "If-Match": f'"{saved.json()["revision"]}"',
+            "X-Bruegel-CSRF": csrf,
+        },
+    )
+    assert classified.status_code == 200
+    exported = client.post(
+        url + "/export",
+        headers={
+            "If-Match": f'"{classified.json()["revision"]}"',
+            "X-Bruegel-CSRF": csrf,
+        },
+    )
+    assert exported.status_code == 200
+    assert exported.json()["exported_features"] == 4
+    final = json.loads(destination.read_text())
+    final_by_id = {item["id"]: item for item in final["features"]}
+    assert final_by_id["nucleus"]["properties"]["cell_type_candidates"] == ["Beta"]
+    assert final_by_id["standalone"]["properties"]["parent_cell_id"] is None

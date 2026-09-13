@@ -25,6 +25,12 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from .annotation_profiles import (
+    CellNucleusDiagnostic,
+    reconcile_cell_nucleus_annotations,
+    upgrade_legacy_cell_nucleus_annotations,
+    validate_cell_nucleus_annotations,
+)
 from .annotation_projects import (
     AnnotationProject,
     ProjectCatalog,
@@ -34,6 +40,7 @@ from .annotation_projects import (
     discover_annotation_projects,
 )
 from .annotations import (
+    VectorAnnotation,
     annotations_to_geojson,
     validate_annotations_geojson,
     write_annotations_geojson,
@@ -133,6 +140,7 @@ class FieldDescriptor(ApiModel):
     default: Any = None
     choices: list[Any]
     required: bool
+    multiple: bool
     minimum: int | float | None = None
     maximum: int | float | None = None
 
@@ -190,6 +198,11 @@ class ExpressionSearchResponse(ApiModel):
     features: list[ExpressionFeature]
 
 
+class AnnotationProfileDescriptor(ApiModel):
+    type: Literal["cell_nucleus"]
+    group_id: str
+
+
 class ProjectDescriptor(ApiModel):
     schema_version: Literal[1] = 1
     project_id: str
@@ -202,6 +215,7 @@ class ProjectDescriptor(ApiModel):
     units: str
     csrf_token: str
     restart_available: bool
+    annotation_profile: AnnotationProfileDescriptor | None
     rasters: list[RasterDescriptor]
     overlays: list[OverlayDescriptor]
     expressions: list[ExpressionDescriptor]
@@ -210,6 +224,13 @@ class ProjectDescriptor(ApiModel):
 
 class GroupPutRequest(ApiModel):
     geojson: dict[str, Any]
+
+
+class AnnotationDiagnostic(ApiModel):
+    code: Literal["multiple_containing_cells"]
+    nucleus_id: str
+    parent_cell_id: str
+    containing_cell_ids: list[str]
 
 
 class GroupResponse(ApiModel):
@@ -221,12 +242,14 @@ class GroupResponse(ApiModel):
     initial_revision: str | None
     draft_exists: bool
     geojson: dict[str, Any]
+    diagnostics: list[AnnotationDiagnostic]
 
 
 class GroupWriteResponse(ApiModel):
     group_id: str
     revision: str
     geojson: dict[str, Any]
+    diagnostics: list[AnnotationDiagnostic]
 
 
 class ExportResponse(ApiModel):
@@ -256,6 +279,14 @@ class _CurrentGroup:
     payload: dict[str, Any]
     origin: Literal["draft", "reviewed", "generated_initial", "empty"]
     revision: str
+    diagnostics: tuple[CellNucleusDiagnostic, ...] = ()
+
+
+@dataclass(frozen=True)
+class _NormalizedGroup:
+    payload: dict[str, Any]
+    annotations: tuple[VectorAnnotation, ...]
+    diagnostics: tuple[CellNucleusDiagnostic, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -282,10 +313,20 @@ class FilesystemGroupStore:
                 _assert_runtime_path(project, path)
             if path is not None and path.is_file():
                 payload = _read_json_object(path)
-                normalized = self._normalize(group, payload, require_complete=False)
-                return _CurrentGroup(normalized, origin, canonical_revision(normalized))
-        normalized = self._normalize(group, EMPTY_GEOJSON, require_complete=False)
-        return _CurrentGroup(normalized, "empty", canonical_revision(normalized))
+                normalized = self._normalize(project, group, payload, require_complete=False)
+                return _CurrentGroup(
+                    normalized.payload,
+                    origin,
+                    canonical_revision(normalized.payload),
+                    normalized.diagnostics,
+                )
+        normalized = self._normalize(project, group, EMPTY_GEOJSON, require_complete=False)
+        return _CurrentGroup(
+            normalized.payload,
+            "empty",
+            canonical_revision(normalized.payload),
+            normalized.diagnostics,
+        )
 
     def save(
         self,
@@ -304,16 +345,10 @@ class FilesystemGroupStore:
             current = self.current(project, group)
             self._check_revision(group, expected_revision, current.revision)
             try:
-                annotations = validate_annotations_geojson(
-                    payload,
-                    fields=group.fields,
-                    fixed_properties=group.config.fixed_properties,
-                    require_complete=False,
-                    geometry_types=group.config.geometry_types,
-                )
+                normalized = self._normalize(project, group, payload, require_complete=False)
                 _assert_runtime_path(project, group.draft_path)
                 write_annotations_geojson(
-                    annotations,
+                    normalized.annotations,
                     group.draft_path,
                     fields=group.fields,
                     fixed_properties=group.config.fixed_properties,
@@ -323,7 +358,7 @@ class FilesystemGroupStore:
             except (TypeError, ValueError, OSError) as error:
                 raise BackendError("annotation_invalid", str(error), status_code=422) from error
             saved = self.current(project, group)
-            return _CurrentGroup(saved.payload, "draft", saved.revision)
+            return _CurrentGroup(saved.payload, "draft", saved.revision, saved.diagnostics)
 
     def import_initial(
         self,
@@ -366,12 +401,12 @@ class FilesystemGroupStore:
                 )
             try:
                 payload = _read_json_object(initial)
-                annotations = validate_annotations_geojson(
+                require_complete = not _is_cell_nucleus_group(project, group)
+                normalized = self._normalize(
+                    project,
+                    group,
                     payload,
-                    fields=group.fields,
-                    fixed_properties=group.config.fixed_properties,
-                    require_complete=True,
-                    geometry_types=group.config.geometry_types,
+                    require_complete=require_complete,
                 )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 staging = destination.with_name(
@@ -379,11 +414,11 @@ class FilesystemGroupStore:
                 )
                 try:
                     write_annotations_geojson(
-                        annotations,
+                        normalized.annotations,
                         staging,
                         fields=group.fields,
                         fixed_properties=group.config.fixed_properties,
-                        require_complete=True,
+                        require_complete=require_complete,
                         geometry_types=group.config.geometry_types,
                     )
                     if replacing_draft:
@@ -435,14 +470,14 @@ class FilesystemGroupStore:
             current = self.current(project, group)
             self._check_revision(group, expected_revision, current.revision)
             try:
-                annotations = validate_annotations_geojson(
-                    current.payload,
-                    fields=group.fields,
-                    fixed_properties=group.config.fixed_properties,
-                    require_complete=False,
-                    geometry_types=group.config.geometry_types,
+                profile_group = _is_cell_nucleus_group(project, group)
+                normalized = self._normalize(
+                    project, group, current.payload, require_complete=False
                 )
-                if group.config.reviewed_field is not None:
+                annotations = normalized.annotations
+                if profile_group:
+                    validate_cell_nucleus_annotations(annotations, final=True)
+                elif group.config.reviewed_field is not None:
                     annotations = tuple(
                         annotation
                         for annotation in annotations
@@ -472,26 +507,43 @@ class FilesystemGroupStore:
 
     def _normalize(
         self,
+        project: AnnotationProject,
         group: ResolvedVectorGroup,
         payload: dict[str, Any],
         *,
         require_complete: bool,
-    ) -> dict[str, Any]:
+    ) -> _NormalizedGroup:
         try:
+            profile_group = _is_cell_nucleus_group(project, group)
             annotations = validate_annotations_geojson(
                 payload,
-                fields=group.fields,
+                fields=() if profile_group else group.fields,
                 fixed_properties=group.config.fixed_properties,
-                require_complete=require_complete,
+                require_complete=require_complete and not profile_group,
                 geometry_types=group.config.geometry_types,
             )
-            return annotations_to_geojson(
+            diagnostics: tuple[CellNucleusDiagnostic, ...] = ()
+            if profile_group:
+                annotations = upgrade_legacy_cell_nucleus_annotations(annotations)
+                reconciled = reconcile_cell_nucleus_annotations(annotations)
+                annotations = reconciled.annotations
+                diagnostics = reconciled.diagnostics
+                validate_cell_nucleus_annotations(annotations, final=False)
+            normalized = annotations_to_geojson(
                 annotations,
                 fields=group.fields,
                 fixed_properties=group.config.fixed_properties,
                 require_complete=require_complete,
                 geometry_types=group.config.geometry_types,
             )
+            validated = validate_annotations_geojson(
+                normalized,
+                fields=group.fields,
+                fixed_properties=group.config.fixed_properties,
+                require_complete=require_complete,
+                geometry_types=group.config.geometry_types,
+            )
+            return _NormalizedGroup(normalized, validated, diagnostics)
         except (TypeError, ValueError) as error:
             raise BackendError("annotation_invalid", str(error), status_code=422) from error
 
@@ -778,6 +830,7 @@ def create_annotation_app(
             initial_revision=initial_revision,
             draft_exists=bool(group.draft_path and group.draft_path.is_file()),
             geojson=current.payload,
+            diagnostics=_diagnostic_descriptors(current.diagnostics),
         )
         return JSONResponse(
             payload.model_dump(mode="json"),
@@ -798,7 +851,10 @@ def create_annotation_app(
         group = _group(project, group_id)
         saved = store.save(project, group, body.geojson, _expected_revision(if_match))
         payload = GroupWriteResponse(
-            group_id=group_id, revision=saved.revision, geojson=saved.payload
+            group_id=group_id,
+            revision=saved.revision,
+            geojson=saved.payload,
+            diagnostics=_diagnostic_descriptors(saved.diagnostics),
         )
         return JSONResponse(
             payload.model_dump(mode="json"),
@@ -818,7 +874,10 @@ def create_annotation_app(
         group = _group(project, group_id)
         saved = store.import_initial(project, group, _expected_revision(if_match))
         payload = GroupWriteResponse(
-            group_id=group_id, revision=saved.revision, geojson=saved.payload
+            group_id=group_id,
+            revision=saved.revision,
+            geojson=saved.payload,
+            diagnostics=_diagnostic_descriptors(saved.diagnostics),
         )
         return JSONResponse(
             payload.model_dump(mode="json"),
@@ -1453,6 +1512,7 @@ def _describe_project(
                         default=field.default,
                         choices=list(field.choices),
                         required=field.required,
+                        multiple=field.multiple,
                         minimum=field.minimum,
                         maximum=field.maximum,
                     )
@@ -1492,6 +1552,14 @@ def _describe_project(
         units=config.units,
         csrf_token=csrf_token,
         restart_available=restart_available,
+        annotation_profile=(
+            AnnotationProfileDescriptor(
+                type=config.annotation_profile.type,
+                group_id=config.annotation_profile.group_id,
+            )
+            if config.annotation_profile is not None
+            else None
+        ),
         rasters=rasters,
         overlays=overlays,
         expressions=expressions,
@@ -1547,6 +1615,29 @@ def _group(project: AnnotationProject, group_id: str) -> ResolvedVectorGroup:
         raise BackendError(
             "annotation_group_not_found", f"Unknown group {group_id!r}.", status_code=404
         ) from error
+
+
+def _is_cell_nucleus_group(project: AnnotationProject, group: ResolvedVectorGroup) -> bool:
+    profile = project.config.annotation_profile
+    return (
+        profile is not None
+        and profile.type == "cell_nucleus"
+        and profile.group_id == group.config.group_id
+    )
+
+
+def _diagnostic_descriptors(
+    diagnostics: tuple[CellNucleusDiagnostic, ...],
+) -> list[AnnotationDiagnostic]:
+    return [
+        AnnotationDiagnostic(
+            code=item.code,
+            nucleus_id=item.nucleus_id,
+            parent_cell_id=item.parent_cell_id,
+            containing_cell_ids=list(item.containing_cell_ids),
+        )
+        for item in diagnostics
+    ]
 
 
 def _expression(project: AnnotationProject, expression_id: str) -> ResolvedExpression:

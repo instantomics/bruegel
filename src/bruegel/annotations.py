@@ -42,6 +42,7 @@ class AnnotationField:
     required: bool = False
     minimum: int | float | None = None
     maximum: int | float | None = None
+    multiple: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not self.name.strip():
@@ -50,6 +51,8 @@ class AnnotationField:
             raise ValueError("instance_id is reserved")
         value_type = _normalize_field_type(self.value_type)
         object.__setattr__(self, "value_type", value_type)
+        if not isinstance(self.multiple, bool):
+            raise TypeError("Annotation field multiple must be bool")
         choices = tuple(self.choices)
         object.__setattr__(self, "choices", choices)
         _validate_field_bounds(self.name, value_type, self.minimum, self.maximum)
@@ -61,7 +64,10 @@ class AnnotationField:
                 choices,
                 self.minimum,
                 self.maximum,
+                multiple=self.multiple,
             )
+            if self.multiple:
+                object.__setattr__(self, "default", list(self.default))
         for choice in choices:
             _validate_field_value(
                 self.name,
@@ -71,6 +77,8 @@ class AnnotationField:
                 self.minimum,
                 self.maximum,
             )
+        if len(choices) != len(set(choices)):
+            raise ValueError(f"Annotation field {self.name!r} choices must be unique")
 
 
 @dataclass(frozen=True)
@@ -311,7 +319,7 @@ class AnnotationSession:
             for annotation in loaded:
                 properties = dict(annotation.properties)
                 for field in schema:
-                    properties.setdefault(field.name, field.default)
+                    properties.setdefault(field.name, _field_default(field))
                 properties.setdefault("mode", mode)
                 properties.setdefault("source", source)
                 normalized.append(
@@ -338,7 +346,7 @@ class AnnotationSession:
 
     def draft_defaults(self) -> dict[str, Any]:
         return {
-            **{field.name: field.default for field in self.fields},
+            **{field.name: _field_default(field) for field in self.fields},
             **self.fixed_properties,
         }
 
@@ -482,6 +490,12 @@ def _normalize_fields(
     return normalized
 
 
+def _field_default(field: AnnotationField) -> Any:
+    if field.multiple and field.default is not None:
+        return list(field.default)
+    return field.default
+
+
 def _normalize_field_type(value_type: type | str) -> type:
     if isinstance(value_type, str):
         try:
@@ -534,6 +548,8 @@ def _validate_properties(
             if require_complete and field.required:
                 raise ValueError(f"{context} required property {field.name!r} is incomplete")
             continue
+        if require_complete and field.required and field.multiple and not value:
+            raise ValueError(f"{context} required property {field.name!r} is incomplete")
         _validate_field_value(
             field.name,
             value,
@@ -541,6 +557,7 @@ def _validate_properties(
             field.choices,
             field.minimum,
             field.maximum,
+            multiple=field.multiple,
         )
 
 
@@ -551,7 +568,17 @@ def _validate_field_value(
     choices: Sequence[Any],
     minimum: int | float | None,
     maximum: int | float | None,
+    *,
+    multiple: bool = False,
 ) -> None:
+    if multiple:
+        if not isinstance(value, list):
+            raise TypeError(f"Annotation property {name!r} must be an array")
+        for element in value:
+            _validate_field_value(name, element, value_type, choices, minimum, maximum)
+        if len(value) != len(set(value)):
+            raise ValueError(f"Annotation property {name!r} must not contain duplicates")
+        return
     valid_type = isinstance(value, value_type)
     if value_type is int:
         valid_type = valid_type and not isinstance(value, bool)

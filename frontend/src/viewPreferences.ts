@@ -2,12 +2,21 @@ import type {
   OverlayCategory,
   OverlayViewState,
   OverlayViewStates,
+  LayerSettings,
+  ProfileDisplayMode,
+  ProfileLineWeight,
   ProjectDetail,
   TranscriptColorGroup
 } from "./types";
 
 const MAX_GENES = 64;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
+
+export interface ProfileViewPreferences {
+  colorMode: ProfileDisplayMode;
+  lineWeight: ProfileLineWeight;
+  layers: LayerSettings;
+}
 
 function preferenceKey(projectId: string): string {
   return `bruegel.ui.transcript-colors.v1:${projectId}`;
@@ -86,6 +95,57 @@ export function loadOverlayViewStates(project: ProjectDetail): OverlayViewStates
 export function saveOverlayViewStates(projectId: string, states: OverlayViewStates): void {
   try {
     window.localStorage.setItem(preferenceKey(projectId), JSON.stringify(states));
+  } catch {
+    // Annotation must remain usable when storage is disabled or full.
+  }
+}
+
+function profilePreferenceKey(projectId: string): string {
+  return `bruegel.ui.cell-nucleus.v1:${projectId}`;
+}
+
+export function loadProfileViewPreferences(project: ProjectDetail): ProfileViewPreferences {
+  const fallback: ProfileViewPreferences = { colorMode: "type", lineWeight: "standard", layers: {} };
+  try {
+    const stored = window.localStorage.getItem(profilePreferenceKey(project.project_id));
+    if (!stored) return fallback;
+    const parsed = JSON.parse(stored) as Record<string, unknown>;
+    const colorMode = ["type", "uncertainty", "uniform"].includes(String(parsed.colorMode))
+      ? parsed.colorMode as ProfileDisplayMode
+      : "type";
+    const lineWeight = parsed.lineWeight === "bold" ? "bold" : "standard";
+    const knownKeys = new Set([
+      ...project.rasters.map((item) => `raster:${item.raster_id}`),
+      ...project.overlays.map((item) => `overlay:${item.overlay_id}`),
+      ...project.expressions.map((item) => `expression:${item.expression_id}`),
+      ...project.groups.map((item) => `group:${item.group_id}`)
+    ]);
+    const layers: LayerSettings = {};
+    if (parsed.layers && typeof parsed.layers === "object") {
+      for (const [key, value] of Object.entries(parsed.layers)) {
+        if (!knownKeys.has(key) || !value || typeof value !== "object") continue;
+        const setting = value as Record<string, unknown>;
+        if (
+          typeof setting.visible === "boolean" &&
+          typeof setting.opacity === "number" &&
+          Number.isFinite(setting.opacity) &&
+          setting.opacity >= 0 &&
+          setting.opacity <= 1
+        ) layers[key] = { visible: setting.visible, opacity: setting.opacity };
+      }
+    }
+    return { colorMode, lineWeight, layers };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveProfileViewPreferences(
+  projectId: string,
+  preferences: ProfileViewPreferences
+): void {
+  try {
+    window.localStorage.setItem(profilePreferenceKey(projectId), JSON.stringify(preferences));
   } catch {
     // Annotation must remain usable when storage is disabled or full.
   }

@@ -193,3 +193,39 @@ def test_annotation_field_numeric_constraints_are_validated_and_enforced(tmp_pat
             fields=[confidence, count],
             fixed_properties={"mode": "review", "source": "sample-1"},
         )
+
+
+def test_multiple_annotation_field_validates_elements_and_round_trips(tmp_path):
+    field = AnnotationField(
+        "candidates",
+        str,
+        choices=("alpha", "beta"),
+        default=[],
+        required=True,
+        multiple=True,
+    )
+    annotation = VectorAnnotation(
+        Polygon([(0, 0), (2, 0), (1, 2)]),
+        "polygon-1",
+        {"candidates": ["beta", "alpha"]},
+    )
+    path = tmp_path / "multiple.geojson"
+
+    write_annotations_geojson([annotation], path, fields=[field])
+    restored = read_annotations_geojson(path, fields=[field])
+    assert restored[0].properties["candidates"] == ["beta", "alpha"]
+
+    payload = json.loads(path.read_text())
+    payload["features"][0]["properties"]["candidates"] = ["alpha", "alpha"]
+    with pytest.raises(ValueError, match="must not contain duplicates"):
+        validate_annotations_geojson(payload, fields=[field])
+    payload["features"][0]["properties"]["candidates"] = "alpha"
+    with pytest.raises(TypeError, match="must be an array"):
+        validate_annotations_geojson(payload, fields=[field])
+    payload["features"][0]["properties"]["candidates"] = ["unknown"]
+    with pytest.raises(ValueError, match="must be one of"):
+        validate_annotations_geojson(payload, fields=[field])
+    payload["features"][0]["properties"]["candidates"] = []
+    with pytest.raises(ValueError, match="required property 'candidates' is incomplete"):
+        validate_annotations_geojson(payload, fields=[field])
+    assert validate_annotations_geojson(payload, fields=[field], require_complete=False)

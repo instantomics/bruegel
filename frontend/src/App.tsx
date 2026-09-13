@@ -18,11 +18,15 @@ import {
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { cellTypeChoices, cellTypeColor, missingRequiredFields } from "./displayColors";
 import { Badge, Button, Notice, PanelHeader } from "./ui";
+import { advanceTypeCommand, reconcileCellNucleusGeoJson, type TypeCommand } from "./profileSemantics";
 import {
+  loadProfileViewPreferences,
   loadOverlayViewStates,
+  saveProfileViewPreferences,
   saveOverlayViewStates
 } from "./viewPreferences";
 import type {
+  AnnotationValue,
   AnnotationField,
   ExpressionFeature,
   ExpressionLayerSpec,
@@ -30,13 +34,14 @@ import type {
   ExpressionViewStates,
   GeometryKind,
   GroupPayload,
-  JsonPrimitive,
   LayerSettings,
   OverlayCategory,
   OverlayLayerSpec,
   OverlayViewState,
   OverlayViewStates,
   PolygonOperation,
+  ProfileDisplayMode,
+  ProfileLineWeight,
   ProjectDetail,
   ProjectIndex,
   SelectedAnnotation,
@@ -152,7 +157,7 @@ function cellTypeShortcut(index: number): string | null {
 
 function incompleteFeatureIds(document: GroupDocument): string[] {
   return document.payload.geojson.features.flatMap((feature) => {
-    const properties = (feature.properties ?? {}) as Record<string, JsonPrimitive>;
+    const properties = (feature.properties ?? {}) as Record<string, AnnotationValue>;
     if (missingRequiredFields(document.spec, properties).length === 0) return [];
     const id = feature.id ?? properties.instance_id;
     return id === null || id === undefined ? [] : [String(id)];
@@ -239,8 +244,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [overlayPreferencesReady, setOverlayPreferencesReady] = useState(false);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [drawMode, setDrawMode] = useState<GeometryKind | null>(null);
+  const [lassoMode, setLassoMode] = useState(false);
   const [annotationMode, setAnnotationMode] = useState<AnnotationMode | null>(null);
-  const [defaultCellType, setDefaultCellType] = useState("Uncertain");
+  const [defaultCellType, setDefaultCellType] = useState<string | null>("Uncertain");
+  const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
+  const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
+  const [typeCommand, setTypeCommand] = useState<TypeCommand | null>(null);
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
   const [vertexDeleteMode, setVertexDeleteMode] = useState(false);
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
@@ -254,9 +263,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [historyRevision, setHistoryRevision] = useState(0);
   const documentsRef = useRef<GroupDocument[] | null>(null);
   const mapEditorRef = useRef<MapEditorHandle>(null);
+  const cellTypeSearchRef = useRef<HTMLInputElement>(null);
   const historiesRef = useRef<Record<string, GroupHistory>>({});
+  const savingGroupIdsRef = useRef(new Set<string>());
   documentsRef.current = documents;
-  const selection = selections.length === 1 ? selections[0] : null;
+  const selection = project?.annotation_profile
+    ? selections.find((item) => item.focused) ?? (selections.length === 1 ? selections[0] : null)
+    : selections.length === 1 ? selections[0] : null;
 
   useEffect(() => {
     let active = true;
@@ -273,10 +286,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         if (!active) return;
         const restoredOverlayStates = loadOverlayViewStates(detail);
+        const profilePreferences = loadProfileViewPreferences(detail);
         setProject(detail);
         setDocuments(groups);
         documentsRef.current = groups;
-        setLayerSettings(initialLayerSettings(detail, restoredOverlayStates));
+        setLayerSettings({
+          ...initialLayerSettings(detail, restoredOverlayStates),
+          ...(detail.annotation_profile ? profilePreferences.layers : {})
+        });
+        setProfileDisplayMode(profilePreferences.colorMode);
+        setProfileLineWeight(profilePreferences.lineWeight);
+        setDefaultCellType(detail.annotation_profile ? null : "Uncertain");
         setExpressionViewStates(initialExpressionViewStates(detail));
         setOverlayViewStates(restoredOverlayStates);
         setOverlayPreferencesReady(true);
@@ -300,6 +320,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     );
     return () => window.clearTimeout(timer);
   }, [overlayPreferencesReady, overlayViewStates, project]);
+
+  useEffect(() => {
+    if (!project?.annotation_profile || !overlayPreferencesReady) return;
+    const timer = window.setTimeout(
+      () => saveProfileViewPreferences(project.project_id, {
+        colorMode: profileDisplayMode,
+        lineWeight: profileLineWeight,
+        layers: layerSettings
+      }),
+      250
+    );
+    return () => window.clearTimeout(timer);
+  }, [layerSettings, overlayPreferencesReady, profileDisplayMode, profileLineWeight, project]);
 
   async function loadConflict(groupId: string, reason: string): Promise<void> {
     const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
@@ -326,7 +359,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   async function saveGroup(groupId: string): Promise<void> {
     const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
-    if (!current || !project || current.status !== "dirty") return;
+    if (
+      !current ||
+      !project ||
+      current.status !== "dirty" ||
+      savingGroupIdsRef.current.has(groupId)
+    ) return;
+    savingGroupIdsRef.current.add(groupId);
     const savedVersion = current.version;
     setDocuments((existing) =>
       existing?.map((document) =>
@@ -342,15 +381,24 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         project.csrf_token,
         current.payload.geojson
       );
-      let revision = result.revision;
-      if (!revision) revision = (await getGroup(current.spec.url)).revision;
+      const revision = result.revision;
+      const latest = documentsRef.current?.find((item) => item.spec.group_id === groupId);
+      const acceptServerGeometry = latest?.version === savedVersion;
+      if (
+        acceptServerGeometry && latest &&
+        JSON.stringify(latest.payload.geojson) !== JSON.stringify(result.geojson)
+      ) mapEditorRef.current?.replaceGroup(groupId, result.geojson);
       setDocuments((existing) =>
         existing?.map((document) => {
           if (document.spec.group_id !== groupId) return document;
           const unchanged = document.version === savedVersion;
           return {
             ...document,
-            payload: { ...document.payload, revision: revision! },
+            payload: {
+              ...document.payload,
+              revision,
+              ...(unchanged ? { geojson: result.geojson, diagnostics: result.diagnostics } : {})
+            },
             status: unchanged ? "clean" : "dirty",
             error: undefined
           };
@@ -368,6 +416,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           ) ?? null
         );
       }
+    } finally {
+      savingGroupIdsRef.current.delete(groupId);
+      window.setTimeout(() => {
+        const pending = documentsRef.current?.find((item) => item.spec.group_id === groupId);
+        if (pending?.status === "dirty") void saveGroup(groupId);
+      }, 0);
     }
   }
 
@@ -392,18 +446,27 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     return () => window.removeEventListener("beforeunload", warnBeforeUnload);
   }, [hasPendingChanges]);
 
-  const annotationDocument = documents?.find(
-    (document) => document.spec.fields.some((field) => field.name === "annotation_kind")
-  );
+  const annotationDocument = project?.annotation_profile
+    ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
+    : documents?.find(
+        (document) => document.spec.fields.some((field) => field.name === "annotation_kind")
+      );
+  const profileDocument = project?.annotation_profile
+    ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
+    : undefined;
+  const isProfile = Boolean(project?.annotation_profile && profileDocument);
 
   function activateAnnotationMode(mode: AnnotationMode, reclassify: boolean): void {
     if (!annotationDocument?.spec.editable || annotationDocument.status === "conflict") return;
-    const properties =
+    if (isProfile && mode === "body") return;
+    const properties: Record<string, AnnotationValue> =
       mode === "nucleus"
-        ? { annotation_kind: "Nucleus", cell_type: "Uncertain" }
+        ? isProfile
+          ? { annotation_kind: "Nucleus", cell_type: null, cell_type_candidates: [], parent_cell_id: null }
+          : { annotation_kind: "Nucleus", cell_type: "Uncertain" }
         : {
             annotation_kind:
-              mode === "body" ? "Cell without visible nucleus" : "Cell with visible nucleus",
+              isProfile ? "Cell" : mode === "body" ? "Cell without visible nucleus" : "Cell with visible nucleus",
             cell_type: defaultCellType
           };
     if (reclassify) {
@@ -423,6 +486,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setActiveGroupId(annotationDocument.spec.group_id);
     setAnnotationMode(mode);
     setDrawMode("polygon");
+    setLassoMode(false);
     setPolygonOperation(null);
     setVertexDeleteMode(false);
     setOperationError(null);
@@ -432,9 +496,64 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent): void {
       const target = event.target as HTMLElement | null;
-      if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
       const key = event.key.toLowerCase();
       if (key === "escape") {
+        event.preventDefault();
+        if (!isProfile) {
+          setDrawMode(null);
+          setAnnotationMode(null);
+          setPolygonOperation(null);
+          setVertexDeleteMode(false);
+          setOperationError(null);
+          return;
+        }
+        if (typeCommand) {
+          setTypeCommand(null);
+          return;
+        }
+        if (drawMode || lassoMode || polygonOperation || vertexDeleteMode || annotationMode) {
+          setDrawMode(null);
+          setLassoMode(false);
+          setAnnotationMode(null);
+          setPolygonOperation(null);
+          setVertexDeleteMode(false);
+          setOperationError(null);
+          return;
+        }
+        mapEditorRef.current?.clearSelection();
+        return;
+      }
+      if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
+      if (isProfile && typeCommand) {
+        const step = advanceTypeCommand(typeCommand, event.key, cellTypeChoices(profileDocument!.spec).length);
+        if (step.command !== typeCommand || event.key === "Enter") event.preventDefault();
+        setTypeCommand(step.command);
+        if (step.command === null && step.value !== undefined) {
+          const choices = cellTypeChoices(profileDocument!.spec);
+          if (typeCommand.candidate) {
+            if (step.value === null) mapEditorRef.current?.clearSelectedCandidates();
+            else mapEditorRef.current?.toggleSelectedCandidate(choices[step.value]);
+          } else {
+            const value = step.value === null ? null : choices[step.value];
+            if (selections.length > 0) mapEditorRef.current?.classifySelected(value);
+            else setDefaultCellType(value);
+          }
+        }
+        return;
+      }
+      if (isProfile && key === "t" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        setTypeCommand({ candidate: event.shiftKey, digits: "" });
+        return;
+      }
+      if (isProfile && key === "/") {
+        event.preventDefault();
+        cellTypeSearchRef.current?.focus();
+        return;
+      }
+      if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        setLassoMode(true);
         setDrawMode(null);
         setAnnotationMode(null);
         setPolygonOperation(null);
@@ -459,6 +578,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         event.preventDefault();
         setDrawMode(null);
         setAnnotationMode(null);
+        setLassoMode(false);
         setPolygonOperation(null);
         setVertexDeleteMode(false);
         setOperationError(null);
@@ -469,13 +589,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         mapEditorRef.current?.zoomToSelected();
         return;
       }
-      if (["c", "n", "b"].includes(key) && annotationDocument) {
+      if (["c", "n", ...(isProfile ? [] : ["b"])].includes(key) && annotationDocument) {
         event.preventDefault();
         const mode = key === "c" ? "cell" : key === "n" ? "nucleus" : "body";
         activateAnnotationMode(mode, event.shiftKey);
         return;
       }
-      if (/^[0-9]$/.test(key) && annotationDocument) {
+      if (!isProfile && /^[0-9]$/.test(key) && annotationDocument) {
         const index = key === "0" ? 9 : Number(key) - 1;
         const cellType = cellTypeChoices(annotationDocument.spec)[index];
         if (!cellType) return;
@@ -510,7 +630,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeGroupId, documents, selections, annotationDocument, defaultCellType, historyRevision]);
+  }, [activeGroupId, annotationMode, documents, drawMode, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, typeCommand, vertexDeleteMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -523,13 +643,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     historiesRef.current[groupId] = history;
     setHistoryRevision((revision) => revision + 1);
 
+    const profileResult = project?.annotation_profile?.group_id === groupId
+      ? reconcileCellNucleusGeoJson(geojson)
+      : null;
     const next = existing.map((document) =>
       document.spec.group_id === groupId
         ? {
             ...document,
             payload: {
               ...document.payload,
-              geojson: { ...document.payload.geojson, ...geojson }
+              geojson: {
+                ...document.payload.geojson,
+                ...(profileResult?.geojson ?? geojson)
+              },
+              diagnostics: profileResult?.diagnostics ?? document.payload.diagnostics
             },
             status: document.conflict ? "conflict" as const : "dirty" as const,
             version: document.version + 1,
@@ -599,8 +726,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }
 
   function chooseSelection(next: SelectedAnnotation[]): void {
-    const previousSingle = selections.length === 1 ? selections[0] : null;
-    const nextSingle = next.length === 1 ? next[0] : null;
+    const previousSingle = selections.find((item) => item.focused) ?? (selections.length === 1 ? selections[0] : null);
+    const nextSingle = next.find((item) => item.focused) ?? (next.length === 1 ? next[0] : null);
     setSelections(next);
     setOperationError(null);
     if (
@@ -788,21 +915,33 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const activeHistory = activeGroupId ? historiesRef.current[activeGroupId] : undefined;
   const canUndo = Boolean(activeHistory?.undo.length && activeDocument?.status !== "conflict");
   const canRedo = Boolean(activeHistory?.redo.length && activeDocument?.status !== "conflict");
-  const drawProperties: Record<string, JsonPrimitive> =
+  const selectedProfileUnitCount = isProfile
+    ? selections.filter((item) =>
+        item.properties.annotation_kind === "Cell" ||
+        (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id) ||
+        !["Cell", "Nucleus"].includes(String(item.properties.annotation_kind ?? ""))
+      ).length
+    : 0;
+  const drawProperties: Record<string, AnnotationValue> =
     activeDocument?.spec.group_id === annotationDocument?.spec.group_id && annotationMode
       ? annotationMode === "nucleus"
-        ? { annotation_kind: "Nucleus", cell_type: "Uncertain" }
+        ? isProfile
+          ? { annotation_kind: "Nucleus", cell_type: null, cell_type_candidates: [], parent_cell_id: null }
+          : { annotation_kind: "Nucleus", cell_type: "Uncertain" }
         : {
             annotation_kind:
-              annotationMode === "body"
+              isProfile
+                ? "Cell"
+                : annotationMode === "body"
                 ? "Cell without visible nucleus"
                 : "Cell with visible nucleus",
-            cell_type: defaultCellType
+            cell_type: defaultCellType,
+            ...(isProfile ? { cell_type_candidates: [], parent_cell_id: null } : {})
           }
       : {};
 
   return (
-    <main className="workbench">
+    <main className={`workbench ${isProfile ? "profile-workbench" : ""}`}>
       <header className="workbench-header">
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
           <span>Bruegel</span>
@@ -917,7 +1056,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     }}
                     onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
                   />
-                  {active && choices.length > 0 && (
+                  {active && choices.length > 0 && !isProfile && (
                     <div className="cell-type-legend" aria-label="Cell type colours">
                       {choices.map((choice, index) => (
                         <span key={choice}>
@@ -952,6 +1091,53 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
         <section className="map-column">
           <div className="map-toolbar" aria-label="Drawing tools">
+            {isProfile ? (
+              <div className="tool-group profile-tools">
+                <Button
+                  active={!drawMode && !lassoMode && !polygonOperation && !vertexDeleteMode}
+                  title="Select and edit biological units (V)"
+                  aria-keyshortcuts="V"
+                  onClick={() => {
+                    setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                    setPolygonOperation(null); setVertexDeleteMode(false);
+                  }}
+                ><ToolIcon name="select" />Select</Button>
+                <Button
+                  active={annotationMode === "cell"}
+                  title="Draw a cell polygon (C)"
+                  aria-keyshortcuts="C"
+                  onClick={() => activateAnnotationMode("cell", false)}
+                ><ToolIcon name="cell" />Cell</Button>
+                <Button
+                  active={annotationMode === "nucleus"}
+                  title="Draw a nucleus polygon (N)"
+                  aria-keyshortcuts="N"
+                  onClick={() => activateAnnotationMode("nucleus", false)}
+                ><ToolIcon name="nucleus" />Nucleus</Button>
+                <Button
+                  active={lassoMode}
+                  title="Freehand-select fully contained cells (R)"
+                  aria-keyshortcuts="R"
+                  onClick={() => {
+                    setLassoMode(!lassoMode); setDrawMode(null); setAnnotationMode(null);
+                    setPolygonOperation(null); setVertexDeleteMode(false);
+                  }}
+                ><ToolIcon name="lasso" />Lasso</Button>
+                <span className="profile-tool-divider" />
+                <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
+                  <ToolIcon name="undo" />Undo
+                </Button>
+                <Button disabled={!canRedo} title="Redo (Ctrl/Command+Shift+Z)" onClick={() => moveThroughHistory("redo")}>
+                  <ToolIcon name="redo" />Redo
+                </Button>
+                {typeCommand && (
+                  <span className="type-command" role="status">
+                    {typeCommand.candidate ? "Candidate" : "Primary"}: T{typeCommand.digits || "…"} Enter
+                  </span>
+                )}
+              </div>
+            ) : (
+              <>
             <div className="tool-group">
               {annotationDocument && (
                 <div className="annotation-mode-tools" aria-label="Annotation modes">
@@ -1100,8 +1286,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 Delete{editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}
               </Button>
             </div>
+              </>
+            )}
           </div>
-          {operationError && <div className="operation-error" role="alert">{operationError}</div>}
+          {!isProfile && operationError && <div className="operation-error" role="alert">{operationError}</div>}
           <div className="map-frame">
             <MapEditor
               ref={mapEditorRef}
@@ -1113,9 +1301,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               activeGroupId={activeGroupId}
               drawMode={drawMode}
               drawProperties={drawProperties}
+              lassoMode={lassoMode}
               polygonOperation={polygonOperation}
               vertexDeleteMode={vertexDeleteMode}
               bulkSelectMode={bulkSelectMode}
+              profileGroupId={project.annotation_profile?.group_id ?? null}
+              profileDisplayMode={profileDisplayMode}
+              profileLineWeight={profileLineWeight}
               lockedGroupIds={documents
                 .filter((document) => document.status === "conflict")
                 .map((document) => document.spec.group_id)}
@@ -1124,7 +1316,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onCoordinateChange={setCoordinate}
               onOperationError={setOperationError}
             />
-            {selectedEditablePolygon && !drawMode && !polygonOperation && (
+            {!isProfile && selectedEditablePolygon && !drawMode && !polygonOperation && (
               <div className="vertex-help">
                 <span>Drag a handle to move it or an edge handle to add a point.</span>
                 <Button
@@ -1144,14 +1336,49 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           <PanelHeader
             title="Inspector"
             meta={
-              selections.length > 1
+              isProfile && selections.length > 0
+                ? <Badge>{selectedProfileUnitCount} {selectedProfileUnitCount === 1 ? "unit" : "units"}</Badge>
+                : selections.length > 1
                 ? <Badge>{selections.length} selected</Badge>
                 : selection
                   ? <Badge>{selection.geometryType}</Badge>
                   : undefined
             }
           />
-          {selections.length > 1 ? (
+          {isProfile && profileDocument ? (
+            <ProfileInspector
+              document={profileDocument}
+              selections={selections}
+              focused={selection}
+              nextPrimary={defaultCellType}
+              displayMode={profileDisplayMode}
+              lineWeight={profileLineWeight}
+              searchRef={cellTypeSearchRef}
+              selectedEditablePolygon={selectedEditablePolygon}
+              vertexDeleteMode={vertexDeleteMode}
+              polygonOperation={polygonOperation}
+              operationError={operationError}
+              onPrimary={(value) => {
+                if (selections.length > 0) mapEditorRef.current?.classifySelected(value);
+                else setDefaultCellType(value);
+              }}
+              onToggleCandidate={(value) => mapEditorRef.current?.toggleSelectedCandidate(value)}
+              onClearCandidates={() => mapEditorRef.current?.clearSelectedCandidates()}
+              onKind={(kind) => mapEditorRef.current?.setFocusedProfileKind(kind)}
+              onDisplayMode={setProfileDisplayMode}
+              onLineWeight={setProfileLineWeight}
+              onLocate={() => mapEditorRef.current?.zoomToSelected()}
+              onClear={() => mapEditorRef.current?.clearSelection()}
+              onDelete={() => mapEditorRef.current?.deleteSelected()}
+              onVertexDelete={() => {
+                setVertexDeleteMode(!vertexDeleteMode); setPolygonOperation(null); setDrawMode(null); setLassoMode(false);
+              }}
+              onPolygonOperation={(operation) => {
+                setPolygonOperation(polygonOperation === operation ? null : operation);
+                setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+              }}
+            />
+          ) : selections.length > 1 ? (
             <BulkInspector
               selections={selections}
               documents={documents}
@@ -1264,6 +1491,258 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   );
 }
 
+function ToolIcon({ name }: { name: "select" | "cell" | "nucleus" | "lasso" | "undo" | "redo" }) {
+  if (name === "cell" || name === "nucleus") {
+    return (
+      <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+        {name === "cell"
+          ? <path d="M3 5.5 7 2l6 1 4 5-2 7-6 3-6-4Z" fill="none" stroke="currentColor" strokeWidth="1.7" />
+          : <ellipse cx="10" cy="10" rx="6" ry="5" fill="none" stroke="currentColor" strokeWidth="1.7" strokeDasharray="3 2" />}
+      </svg>
+    );
+  }
+  const paths = {
+    select: "M4 2.5 15.5 11 10 12l-2.5 5.5Z",
+    lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
+    undo: "M8 5 3.5 9 8 13M4 9h7c3 0 5 1.5 5 5",
+    redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5"
+  } as const;
+  return (
+    <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d={paths[name]} fill={name === "select" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+function ProfileInspector({
+  document,
+  selections,
+  focused,
+  nextPrimary,
+  displayMode,
+  lineWeight,
+  searchRef,
+  selectedEditablePolygon,
+  vertexDeleteMode,
+  polygonOperation,
+  operationError,
+  onPrimary,
+  onToggleCandidate,
+  onClearCandidates,
+  onKind,
+  onDisplayMode,
+  onLineWeight,
+  onLocate,
+  onClear,
+  onDelete,
+  onVertexDelete,
+  onPolygonOperation
+}: {
+  document: GroupDocument;
+  selections: SelectedAnnotation[];
+  focused: SelectedAnnotation | null;
+  nextPrimary: string | null;
+  displayMode: ProfileDisplayMode;
+  lineWeight: ProfileLineWeight;
+  searchRef: React.RefObject<HTMLInputElement | null>;
+  selectedEditablePolygon: boolean;
+  vertexDeleteMode: boolean;
+  polygonOperation: PolygonOperation | null;
+  operationError: string | null;
+  onPrimary: (value: string | null) => void;
+  onToggleCandidate: (value: string) => void;
+  onClearCandidates: () => void;
+  onKind: (kind: "Cell" | "Nucleus") => void;
+  onDisplayMode: (mode: ProfileDisplayMode) => void;
+  onLineWeight: (weight: ProfileLineWeight) => void;
+  onLocate: () => void;
+  onClear: () => void;
+  onDelete: () => void;
+  onVertexDelete: () => void;
+  onPolygonOperation: (operation: PolygonOperation) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [activeResult, setActiveResult] = useState(0);
+  const choices = cellTypeChoices(document.spec);
+  const normalizedQuery = query.trim().toLowerCase();
+  const visibleChoices = choices.filter((choice) => choice.toLowerCase().includes(normalizedQuery));
+  const cells = selections.filter((item) => item.properties.annotation_kind === "Cell");
+  const nuclei = selections.filter((item) => item.properties.annotation_kind === "Nucleus");
+  const standaloneNuclei = nuclei.filter((item) => !item.properties.parent_cell_id);
+  const unclassified = selections.filter((item) =>
+    !["Cell", "Nucleus"].includes(String(item.properties.annotation_kind ?? ""))
+  );
+  const contextProperties = selections.length > 0
+    ? selections.map((item) => item.properties)
+    : document.payload.geojson.features.map((item) => (item.properties ?? {}) as Record<string, AnnotationValue>);
+  const contextCells = contextProperties.filter((item) => item.annotation_kind === "Cell");
+  const contextNuclei = contextProperties.filter((item) => item.annotation_kind === "Nucleus");
+  const contextStandalone = contextNuclei.filter((item) => !item.parent_cell_id);
+  const classifiable = selections.length === 0 || cells.length > 0;
+  const primaryValues = new Set(cells.map((item) => item.properties.cell_type ?? null));
+  const currentPrimary = selections.length === 0
+    ? nextPrimary
+    : primaryValues.size === 1
+      ? [...primaryValues][0]
+      : undefined;
+  const candidateSets = cells.map((item) => new Set(
+    Array.isArray(item.properties.cell_type_candidates)
+      ? item.properties.cell_type_candidates.filter((value): value is string => typeof value === "string")
+      : []
+  ));
+  const incompleteCells = contextCells.filter((item) =>
+    !item.cell_type &&
+    (!Array.isArray(item.cell_type_candidates) || item.cell_type_candidates.length === 0)
+  );
+  const selectedIds = new Set(selections.map((item) => item.id));
+  const diagnostics = document.payload.diagnostics.filter((item) =>
+    selectedIds.size === 0 || selectedIds.has(item.nucleus_id) || item.containing_cell_ids.some((id) => selectedIds.has(id))
+  );
+  const target = selections.length === 0
+    ? "Next annotation"
+    : cells.length > 0
+      ? `${cells.length} biological ${cells.length === 1 ? "unit" : "units"}${standaloneNuclei.length ? ` · ${standaloneNuclei.length} standalone skipped` : ""}`
+      : standaloneNuclei.length > 0
+        ? `${standaloneNuclei.length} standalone ${standaloneNuclei.length === 1 ? "nucleus" : "nuclei"}`
+        : `${unclassified.length} unclassified ${unclassified.length === 1 ? "polygon" : "polygons"}`;
+
+  function handleSearchKey(event: React.KeyboardEvent<HTMLInputElement>): void {
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const direction = event.key === "ArrowDown" ? 1 : -1;
+      setActiveResult((index) => (index + direction + visibleChoices.length) % Math.max(1, visibleChoices.length));
+    } else if (event.key === "Enter" && visibleChoices[activeResult] && classifiable) {
+      event.preventDefault();
+      onPrimary(visibleChoices[activeResult]);
+    }
+  }
+
+  useEffect(() => setActiveResult(0), [query]);
+
+  return (
+    <div className="profile-inspector">
+      <section className="profile-target" aria-label="Classification target">
+        <span>Target</span><strong>{target}</strong>
+        {focused && <small>Editing geometry {focused.id}</small>}
+        {focused && !["Cell", "Nucleus"].includes(String(focused.properties.annotation_kind ?? "")) && (
+          <div className="profile-role-choice">
+            <span>Choose its role before classification</span>
+            <Button onClick={() => onKind("Cell")}>Cell</Button>
+            <Button onClick={() => onKind("Nucleus")}>Nucleus</Button>
+          </div>
+        )}
+        {!classifiable && standaloneNuclei.length > 0 && (
+          <p>Standalone nuclei cannot imply a cell identity.</p>
+        )}
+      </section>
+
+      <section className="profile-classification">
+        <div className="profile-section-heading">
+          <h3>Cell type</h3>
+          <span><kbd>T</kbd> index <kbd>Enter</kbd></span>
+        </div>
+        <input
+          ref={searchRef}
+          className="pt-input profile-type-search"
+          type="search"
+          value={query}
+          placeholder="Search cell types (/)"
+          aria-label="Search cell types"
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={handleSearchKey}
+        />
+        <div className="profile-type-list" role="listbox" aria-label="Cell types">
+          {visibleChoices.map((choice, index) => {
+            const choiceNumber = choices.indexOf(choice) + 1;
+            const primary = currentPrimary === choice;
+            const eligibleCandidates = cells.flatMap((cell, cellIndex) =>
+              cell.properties.cell_type === choice ? [] : [candidateSets[cellIndex]]
+            );
+            const candidateForAll = eligibleCandidates.length > 0 && eligibleCandidates.every((items) => items.has(choice));
+            const candidateForSome = !candidateForAll && eligibleCandidates.some((items) => items.has(choice));
+            return (
+              <div className={`profile-type-row ${index === activeResult ? "active" : ""}`} key={choice}>
+                <button
+                  type="button"
+                  className="profile-primary-choice"
+                  disabled={!classifiable}
+                  aria-selected={primary}
+                  onClick={() => onPrimary(choice)}
+                >
+                  <i style={{ backgroundColor: cellTypeColor(document.spec, choice) }} />
+                  <span><strong>{choice}</strong><small>{choiceNumber}</small></span>
+                  {primary && <b aria-label="Primary cell type">Primary</b>}
+                </button>
+                <button
+                  type="button"
+                  className={`profile-candidate-toggle ${candidateForAll ? "checked" : candidateForSome ? "mixed" : ""}`}
+                  disabled={selections.length === 0 || eligibleCandidates.length === 0}
+                  aria-label={`${candidateForAll ? "Remove" : "Add"} ${choice} candidate`}
+                  aria-pressed={candidateForAll}
+                  title="Toggle candidate (Shift+T, index, Enter)"
+                  onClick={() => onToggleCandidate(choice)}
+                >{candidateForAll ? "✓" : candidateForSome ? "−" : "+"}</button>
+              </div>
+            );
+          })}
+          {visibleChoices.length === 0 && <p>No matching cell types</p>}
+        </div>
+        <div className="profile-clear-types">
+          <Button disabled={!classifiable} onClick={() => onPrimary(null)}>Clear primary</Button>
+          <Button disabled={cells.length === 0} onClick={onClearCandidates}>Clear candidates</Button>
+        </div>
+      </section>
+
+      <section className="profile-context">
+        <h3>Context</h3>
+        <dl>
+          <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone</dd></div>
+          <div><dt>Completeness</dt><dd className={incompleteCells.length ? "warning-text" : ""}>{incompleteCells.length ? `${incompleteCells.length} ${selections.length ? "selected " : ""}cells need a type` : `${selections.length ? "Selected" : "All"} cells complete`}</dd></div>
+        </dl>
+        {diagnostics.map((item) => (
+          <Notice tone="warning" key={item.nucleus_id}>
+            Nucleus {item.nucleus_id} is inside {item.containing_cell_ids.length} cells; paired to {item.parent_cell_id}.
+          </Notice>
+        ))}
+        <div className="profile-context-actions">
+          <Button disabled={selections.length === 0} onClick={onLocate}>Locate</Button>
+          <Button disabled={selections.length === 0} onClick={onClear}>Clear selection</Button>
+          <Button tone="danger" disabled={selections.length === 0 || !document.spec.editable} onClick={onDelete}>Delete unit</Button>
+        </div>
+        {selectedEditablePolygon && (
+          <div className="profile-geometry-tools">
+            <span>Focused polygon</span>
+            <Button active={vertexDeleteMode} onClick={onVertexDelete}>Delete vertex</Button>
+            {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
+              <Button key={operation} active={polygonOperation === operation} onClick={() => onPolygonOperation(operation)}>
+                {operation === "intersection" ? "Intersect" : operation === "difference" ? "Subtract" : "Union"}
+              </Button>
+            ))}
+          </div>
+        )}
+        {operationError && <p className="operation-error profile-operation-error" role="alert">{operationError}</p>}
+      </section>
+
+      <section className="profile-display">
+        <h3>Display</h3>
+        <div className="profile-display-modes">
+          {(["type", "uncertainty", "uniform"] as ProfileDisplayMode[]).map((mode) => (
+            <Button key={mode} active={displayMode === mode} onClick={() => onDisplayMode(mode)}>
+              {mode[0].toUpperCase() + mode.slice(1)}
+            </Button>
+          ))}
+        </div>
+        <div className="profile-line-weight" aria-label="Boundary weight">
+          <span>Boundary weight</span>
+          <Button active={lineWeight === "standard"} onClick={() => onLineWeight("standard")}>Standard</Button>
+          <Button active={lineWeight === "bold"} onClick={() => onLineWeight("bold")}>Bold</Button>
+        </div>
+        <small>Cells use solid outlines; nuclei use dashed outlines.</small>
+      </section>
+    </div>
+  );
+}
+
 function BulkInspector({
   selections,
   documents,
@@ -1274,7 +1753,7 @@ function BulkInspector({
 }: {
   selections: SelectedAnnotation[];
   documents: GroupDocument[];
-  onChange: (name: string, value: JsonPrimitive) => void;
+  onChange: (name: string, value: AnnotationValue) => void;
   onLocate: () => void;
   onClear: () => void;
   onDelete: () => void;
@@ -1336,14 +1815,38 @@ function BulkFieldControl({
   onChange
 }: {
   field: AnnotationField;
-  values: JsonPrimitive[];
+  values: AnnotationValue[];
   disabled: boolean;
-  onChange: (value: JsonPrimitive) => void;
+  onChange: (value: AnnotationValue) => void;
 }) {
   const first = values[0] ?? null;
-  const mixed = values.some((value) => !Object.is(value, first));
+  const mixed = values.some((value) => JSON.stringify(value) !== JSON.stringify(first));
   const label = field.label ?? field.name.replaceAll("_", " ");
   const kind = field.value_type ?? field.type ?? "str";
+
+  if (field.multiple && field.choices?.length) {
+    const selected = Array.isArray(first) ? first : [];
+    return (
+      <fieldset className="bulk-field-control multiple-field" disabled={disabled}>
+        <legend>{label}{mixed ? " · mixed" : ""}</legend>
+        {field.choices.map((choice) => {
+          const checked = !mixed && selected.some((value) => Object.is(value, choice));
+          return (
+            <label key={JSON.stringify(choice)}>
+              <input
+                type="checkbox"
+                checked={checked}
+                onChange={() => onChange(checked
+                  ? selected.filter((value) => !Object.is(value, choice))
+                  : [...selected, choice])}
+              />
+              {String(choice)}
+            </label>
+          );
+        })}
+      </fieldset>
+    );
+  }
 
   if (field.choices?.length) {
     return (
@@ -1452,7 +1955,7 @@ function AnnotationTable({
       .filter(Boolean)
   );
   const rawRows = document.payload.geojson.features.map((feature, index) => {
-    const properties = (feature.properties ?? {}) as Record<string, JsonPrimitive>;
+    const properties = (feature.properties ?? {}) as Record<string, AnnotationValue>;
     const rawId = feature.id ?? properties.instance_id;
     return {
       rawId: rawId === null || rawId === undefined ? null : String(rawId),
@@ -2112,7 +2615,7 @@ function FeatureInspector({
 }: {
   selection: SelectedAnnotation;
   document: GroupDocument;
-  onChange: (name: string, value: JsonPrimitive) => void;
+  onChange: (name: string, value: AnnotationValue) => void;
 }) {
   const missing = missingRequiredFields(document.spec, selection.properties);
   return (
@@ -2161,13 +2664,59 @@ function FieldControl({
   onChange
 }: {
   field: AnnotationField;
-  value: JsonPrimitive;
+  value: AnnotationValue;
   disabled: boolean;
-  onChange: (value: JsonPrimitive) => void;
+  onChange: (value: AnnotationValue) => void;
 }) {
   const kind = field.value_type ?? field.type ?? "str";
-  const incomplete = field.required && (value === null || value === "");
+  const incomplete = field.required && (value === null || value === "" || (Array.isArray(value) && value.length === 0));
   const label = field.label ?? field.name.replaceAll("_", " ");
+
+  if (field.multiple) {
+    const values = Array.isArray(value) ? value : [];
+    if (field.choices?.length) {
+      return (
+        <fieldset className={`field-control multiple-field ${incomplete ? "incomplete" : ""}`} disabled={disabled}>
+          <legend>{label}{field.required && <sup>required</sup>}</legend>
+          {field.description && <small>{field.description}</small>}
+          {field.choices.map((choice) => {
+            const checked = values.some((item) => Object.is(item, choice));
+            return (
+              <label key={JSON.stringify(choice)}>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => onChange(checked
+                    ? values.filter((item) => !Object.is(item, choice))
+                    : [...values, choice])}
+                />
+                {String(choice)}
+              </label>
+            );
+          })}
+        </fieldset>
+      );
+    }
+    return (
+      <label className={`field-control ${incomplete ? "incomplete" : ""}`}>
+        <span className="field-label"><strong>{label}</strong></span>
+        <input
+          className="pt-input"
+          type="text"
+          disabled={disabled}
+          value={values.join(", ")}
+          placeholder="Comma-separated values"
+          onChange={(event) => onChange(event.target.value === "" ? [] : event.target.value.split(",").map((item) => {
+            const raw = item.trim();
+            if (kind === "int") return Number.parseInt(raw, 10);
+            if (kind === "float") return Number(raw);
+            if (kind === "bool") return raw.toLowerCase() === "true";
+            return raw;
+          }))}
+        />
+      </label>
+    );
+  }
 
   if (kind === "bool") {
     return (

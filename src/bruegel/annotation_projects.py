@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .annotations import AnnotationField
 
 JsonScalar = str | int | float | bool | None
+JsonFieldValue = JsonScalar | list[JsonScalar]
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
 
 
@@ -94,14 +95,18 @@ class ExpressionConfig(StrictModel):
 class FieldConfig(StrictModel):
     name: str = Field(pattern=_ID_PATTERN)
     value_type: Literal["str", "int", "float", "bool"]
-    default: JsonScalar = None
+    default: JsonFieldValue = None
     choices: list[JsonScalar] = Field(default_factory=list)
+    choices_from: str | None = Field(default=None, pattern=_ID_PATTERN)
     required: bool = False
+    multiple: bool = False
     minimum: int | float | None = None
     maximum: int | float | None = None
 
     @model_validator(mode="after")
     def validate_annotation_field(self) -> FieldConfig:
+        if self.multiple and not (self.choices or self.choices_from):
+            raise ValueError("multiple annotation fields require choices or choices_from")
         try:
             AnnotationField(
                 name=self.name,
@@ -109,6 +114,7 @@ class FieldConfig(StrictModel):
                 default=self.default,
                 choices=tuple(self.choices),
                 required=self.required,
+                multiple=self.multiple,
                 minimum=self.minimum,
                 maximum=self.maximum,
             )
@@ -123,6 +129,7 @@ class FieldConfig(StrictModel):
             default=self.default,
             choices=tuple(self.choices),
             required=self.required,
+            multiple=self.multiple,
             minimum=self.minimum,
             maximum=self.maximum,
         )
@@ -168,7 +175,120 @@ class VectorGroupConfig(StrictModel):
             raise ValueError("read-only groups require reviewed_path")
         if self.reviewed_field is not None and self.reviewed_field not in field_names:
             raise ValueError("reviewed_field must name a declared field")
+        self.fields = _resolve_field_choices(self.fields)
         return self
+
+
+class AnnotationProfileConfig(StrictModel):
+    type: Literal["cell_nucleus"]
+    group_id: str = Field(pattern=_ID_PATTERN)
+
+
+def _resolve_field_choices(fields: list[FieldConfig]) -> list[FieldConfig]:
+    by_name = {field.name: field for field in fields}
+    positions = {field.name: index for index, field in enumerate(fields)}
+    for field in fields:
+        reference = field.choices_from
+        if reference is None:
+            continue
+        if field.choices:
+            raise ValueError(f"field {field.name!r} cannot declare choices and choices_from")
+        if reference == field.name:
+            raise ValueError(f"field {field.name!r} choices_from cannot reference itself")
+        if reference not in by_name:
+            raise ValueError(f"field {field.name!r} choices_from names unknown field {reference!r}")
+
+    visiting: set[str] = set()
+    visited: set[str] = set()
+
+    def visit(name: str) -> None:
+        if name in visiting:
+            raise ValueError("annotation field choices_from references must not be cyclic")
+        if name in visited:
+            return
+        visiting.add(name)
+        reference = by_name[name].choices_from
+        if reference is not None and reference in by_name:
+            visit(reference)
+        visiting.remove(name)
+        visited.add(name)
+
+    for field in fields:
+        visit(field.name)
+
+    resolved: list[FieldConfig] = []
+    for index, field in enumerate(fields):
+        reference = field.choices_from
+        if reference is None:
+            resolved.append(field)
+            continue
+        if positions[reference] >= index:
+            raise ValueError(f"field {field.name!r} choices_from must reference an earlier field")
+        source = resolved[positions[reference]]
+        if source.value_type != field.value_type:
+            raise ValueError(f"field {field.name!r} choices_from has incompatible element type")
+        if not source.choices:
+            raise ValueError(
+                f"field {field.name!r} choices_from source {reference!r} has no choices"
+            )
+        field = field.model_copy(update={"choices": list(source.choices)})
+        field.runtime_field()
+        resolved.append(field)
+    return resolved
+
+
+def _validate_annotation_profile(
+    profile: AnnotationProfileConfig, groups: list[VectorGroupConfig]
+) -> None:
+    group = next((item for item in groups if item.group_id == profile.group_id), None)
+    if group is None:
+        raise ValueError(f"annotation_profile names unknown group {profile.group_id!r}")
+    if not group.editable or group.geometry_types != ["polygon"]:
+        raise ValueError(
+            "cell_nucleus annotation profile group must be editable and polygon-only"
+        )
+    fields = {field.name: field for field in group.fields}
+    required_names = {
+        "annotation_kind",
+        "cell_type",
+        "cell_type_candidates",
+        "parent_cell_id",
+    }
+    missing = sorted(required_names.difference(fields))
+    if missing:
+        raise ValueError(f"cell_nucleus annotation profile is missing fields: {missing}")
+
+    annotation_kind = fields["annotation_kind"]
+    if (
+        annotation_kind.value_type != "str"
+        or annotation_kind.multiple
+        or not annotation_kind.required
+        or annotation_kind.choices != ["Cell", "Nucleus"]
+    ):
+        raise ValueError(
+            "annotation_kind must be a required scalar string with choices ['Cell', 'Nucleus']"
+        )
+    cell_type = fields["cell_type"]
+    if (
+        cell_type.value_type != "str"
+        or cell_type.multiple
+        or cell_type.required
+        or not cell_type.choices
+    ):
+        raise ValueError("cell_type must be an optional scalar string with choices")
+    candidates = fields["cell_type_candidates"]
+    if (
+        candidates.value_type != "str"
+        or not candidates.multiple
+        or candidates.required
+        or candidates.choices != cell_type.choices
+    ):
+        raise ValueError(
+            "cell_type_candidates must be an optional multiple string with cell_type choices"
+        )
+    parent = fields["parent_cell_id"]
+    if parent.value_type != "str" or parent.multiple or parent.required or parent.choices:
+        raise ValueError("parent_cell_id must be an optional scalar string")
 
 
 class ProjectConfig(StrictModel):
@@ -184,6 +304,7 @@ class ProjectConfig(StrictModel):
     overlays: list[OverlayConfig] = Field(default_factory=list)
     expressions: list[ExpressionConfig] = Field(default_factory=list)
     groups: list[VectorGroupConfig] = Field(default_factory=list)
+    annotation_profile: AnnotationProfileConfig | None = None
 
     @model_validator(mode="after")
     def validate_project(self) -> ProjectConfig:
@@ -198,6 +319,8 @@ class ProjectConfig(StrictModel):
         ):
             if len(set(values)) != len(values):
                 raise ValueError(f"duplicate {label} IDs in project {self.project_id!r}")
+        if self.annotation_profile is not None:
+            _validate_annotation_profile(self.annotation_profile, self.groups)
         return self
 
 

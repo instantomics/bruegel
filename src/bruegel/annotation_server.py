@@ -43,6 +43,7 @@ from .direct_view import DirectViewError, resolve_direct_view
 EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
 TILE_SIZE = 512
+RASTER_RENDERER_VERSION = "jpeg-raster-v2"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
 _OVERLAY_RENDERER_VERSION = 2
@@ -860,7 +861,7 @@ def create_annotation_app(
         etag = _asset_etag(
             raster.path,
             {
-                "renderer": "jpeg-raster-v1",
+                "renderer": RASTER_RENDERER_VERSION,
                 "tile_size": TILE_SIZE,
                 "quality": 88,
                 "channels": raster.config.channels,
@@ -898,7 +899,7 @@ def create_annotation_app(
         etag = _asset_etag(
             raster.path,
             {
-                "renderer": "jpeg-raster-v1",
+                "renderer": RASTER_RENDERER_VERSION,
                 "tile_size": TILE_SIZE,
                 "quality": 88,
                 "channels": raster.config.channels,
@@ -1354,6 +1355,19 @@ def _describe_project(
                     f"Raster {raster.config.raster_id!r} selects a missing channel.",
                     status_code=422,
                 )
+        raster_query_suffix = query_suffix
+        if available:
+            version = _asset_etag(
+                raster.path,
+                {
+                    "renderer": RASTER_RENDERER_VERSION,
+                    "tile_size": TILE_SIZE,
+                    "quality": 88,
+                    "channels": channels,
+                },
+            )[:16]
+            separator = "&" if query_suffix else "?"
+            raster_query_suffix = f"{query_suffix}{separator}v={version}"
         rasters.append(
             RasterDescriptor(
                 raster_id=raster.config.raster_id,
@@ -1369,7 +1383,7 @@ def _describe_project(
                 tile_size=TILE_SIZE,
                 tile_url=(
                     f"{api_root}/rasters/"
-                    f"{raster.config.raster_id}/{{z}}/{{x}}/{{y}}.jpg{query_suffix}"
+                    f"{raster.config.raster_id}/{{z}}/{{x}}/{{y}}.jpg{raster_query_suffix}"
                 ),
             )
         )
@@ -2210,11 +2224,25 @@ def _overlay_cache_key(overlay: ResolvedOverlay) -> tuple[Any, ...]:
 
 def _asset_etag(path: Path, rendering: dict[str, Any]) -> str:
     stat = path.stat()
+    metadata = []
+    if path.is_dir():
+        markers = [path / ".zattrs", path / ".zgroup", *sorted(path.glob("*/.zarray"))]
+        for marker in markers:
+            if marker.is_file():
+                marker_stat = marker.stat()
+                metadata.append(
+                    {
+                        "path": str(marker.relative_to(path)),
+                        "mtime_ns": marker_stat.st_mtime_ns,
+                        "size": marker_stat.st_size,
+                    }
+                )
     return _identity_etag(
         {
             "path": str(path),
             "mtime_ns": stat.st_mtime_ns,
             "size": stat.st_size,
+            "metadata": metadata,
             "rendering": rendering,
         }
     )

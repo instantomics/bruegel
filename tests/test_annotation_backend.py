@@ -151,7 +151,7 @@ def project_client(tmp_path: Path) -> tuple[TestClient, Path]:
 def test_recursive_discovery_descriptor_and_duplicate_rejection(
     project_client: tuple[TestClient, Path], tmp_path: Path
 ) -> None:
-    client, _ = project_client
+    client, root = project_client
     dashboard = client.get("/api/v1/annotations")
     assert dashboard.status_code == 200
     assert [item["project_id"] for item in dashboard.json()["projects"]] == ["sample"]
@@ -166,6 +166,13 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
     assert descriptor["overlays"][1]["category_search_url"].endswith(
         "/overlays/parquet_score/categories"
     )
+    first_raster_url = descriptor["rasters"][0]["tile_url"]
+    assert "?v=" in first_raster_url
+    metadata = root / "input" / "image.ome.zarr" / ".zattrs"
+    current_mtime = metadata.stat().st_mtime_ns
+    os.utime(metadata, ns=(current_mtime + 1, current_mtime + 1))
+    second_raster_url = client.get("/api/v1/annotations/sample").json()["rasters"][0]["tile_url"]
+    assert second_raster_url != first_raster_url
     assert response.headers["etag"]
     assert response.headers["x-content-type-options"] == "nosniff"
 

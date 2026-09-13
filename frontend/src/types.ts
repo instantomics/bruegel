@@ -175,7 +175,7 @@ export interface SelectedAnnotation {
   id: string;
   geometryType: string;
   properties: Record<string, JsonPrimitive>;
-  feature: Feature<Geometry, GeoJsonProperties>;
+  feature: Feature<Geometry | null, GeoJsonProperties>;
 }
 
 export interface LayerSetting {

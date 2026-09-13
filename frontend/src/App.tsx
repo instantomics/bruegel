@@ -243,8 +243,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [defaultCellType, setDefaultCellType] = useState("Uncertain");
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
   const [vertexDeleteMode, setVertexDeleteMode] = useState(false);
+  const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
-  const [selection, setSelection] = useState<SelectedAnnotation | null>(null);
+  const [selections, setSelections] = useState<SelectedAnnotation[]>([]);
+  const [tableOpen, setTableOpen] = useState(true);
   const [coordinate, setCoordinate] = useState("x --  y --");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
@@ -254,6 +256,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const mapEditorRef = useRef<MapEditorHandle>(null);
   const historiesRef = useRef<Record<string, GroupHistory>>({});
   documentsRef.current = documents;
+  const selection = selections.length === 1 ? selections[0] : null;
 
   useEffect(() => {
     let active = true;
@@ -404,8 +407,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             cell_type: defaultCellType
           };
     if (reclassify) {
-      if (selection?.groupId === annotationDocument.spec.group_id) {
-        mapEditorRef.current?.updateSelectedProperties(properties);
+      if (selections.some((item) => item.groupId === annotationDocument.spec.group_id)) {
+        mapEditorRef.current?.updateSelectedProperties(
+          properties,
+          annotationDocument.spec.group_id
+        );
       }
       setDrawMode(null);
       setAnnotationMode(null);
@@ -458,7 +464,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setOperationError(null);
         return;
       }
-      if (key === "l" && selection) {
+      if (key === "l" && selections.length > 0) {
         event.preventDefault();
         mapEditorRef.current?.zoomToSelected();
         return;
@@ -476,10 +482,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         event.preventDefault();
         setDefaultCellType(cellType);
         if (
-          selection?.groupId === annotationDocument.spec.group_id &&
-          selection.properties.annotation_kind !== "Nucleus"
+          selections.some(
+            (item) =>
+              item.groupId === annotationDocument.spec.group_id &&
+              item.properties.annotation_kind !== "Nucleus"
+          )
         ) {
-          mapEditorRef.current?.updateSelectedProperty("cell_type", cellType);
+          mapEditorRef.current?.updateSelectedProperty(
+            "cell_type",
+            cellType,
+            annotationDocument.spec.group_id
+          );
         }
         return;
       }
@@ -497,7 +510,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeGroupId, documents, selection, annotationDocument, defaultCellType, historyRevision]);
+  }, [activeGroupId, documents, selections, annotationDocument, defaultCellType, historyRevision]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -542,7 +555,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (target.length > HISTORY_LIMIT) target.shift();
     const restored = structuredClone(previous);
     mapEditorRef.current?.replaceGroup(activeGroupId, restored);
-    setSelection(null);
     setVertexDeleteMode(false);
     const next = existing.map((document) =>
       document.spec.group_id === activeGroupId
@@ -586,15 +598,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }));
   }
 
-  function chooseSelection(next: SelectedAnnotation | null): void {
-    setSelection(next);
+  function chooseSelection(next: SelectedAnnotation[]): void {
+    const previousSingle = selections.length === 1 ? selections[0] : null;
+    const nextSingle = next.length === 1 ? next[0] : null;
+    setSelections(next);
     setOperationError(null);
-    if (!next || !["Polygon", "MultiPolygon"].includes(next.geometryType)) {
+    if (
+      !nextSingle ||
+      !["Polygon", "MultiPolygon"].includes(nextSingle.geometryType) ||
+      previousSingle?.groupId !== nextSingle.groupId ||
+      previousSingle.id !== nextSingle.id
+    ) {
       setPolygonOperation(null);
       setVertexDeleteMode(false);
     }
-    if (next) {
-      setActiveGroupId(next.groupId);
+    if (next.length > 0) {
+      setActiveGroupId(next[next.length - 1].groupId);
       if (!annotationMode) setDrawMode(null);
     }
   }
@@ -603,7 +622,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     const ids = incompleteFeatureIds(document);
     if (ids.length === 0) return;
     const currentIndex =
-      selection?.groupId === document.spec.group_id ? ids.indexOf(selection.id) : -1;
+      selections.length === 1 && selections[0].groupId === document.spec.group_id
+        ? ids.indexOf(selections[0].id)
+        : -1;
     const nextId = ids[(currentIndex + 1) % ids.length];
     setActiveGroupId(document.spec.group_id);
     setDrawMode(null);
@@ -616,7 +637,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   function useServerVersion(document: GroupDocument): void {
     if (!document.conflict) return;
     mapEditorRef.current?.replaceGroup(document.spec.group_id, document.conflict.geojson);
-    setSelection(null);
     clearHistory(document.spec.group_id);
     setDocuments((existing) =>
       existing?.map((item) =>
@@ -743,6 +763,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   const activeDocument = documents.find((document) => document.spec.group_id === activeGroupId) ?? null;
   const selectedDocument = documents.find((document) => document.spec.group_id === selection?.groupId) ?? null;
+  const editableSelectionCount = selections.filter((item) =>
+    documents.some(
+      (document) =>
+        document.spec.group_id === item.groupId &&
+        document.spec.editable &&
+        document.status !== "conflict"
+    )
+  ).length;
   const conflicts = documents.filter((document) => document.status === "conflict");
   const errors = documents.filter((document) => document.status === "error");
   const canImportInitial = Boolean(
@@ -754,6 +782,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const selectedEditablePolygon = Boolean(
     selection &&
     selectedDocument?.spec.editable &&
+    selectedDocument.status !== "conflict" &&
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const activeHistory = activeGroupId ? historiesRef.current[activeGroupId] : undefined;
@@ -816,7 +845,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         </section>
       )}
 
-      <div className="workbench-grid">
+      <div className={`workbench-grid ${tableOpen ? "table-open" : "table-closed"}`}>
         <aside className="layers-panel panel">
           <PanelHeader
             title="Layers"
@@ -876,6 +905,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     active={active}
                     setting={layerSettings[`group:${document.spec.group_id}`]}
                     onActivate={() => {
+                      if (document.spec.group_id !== activeGroupId) {
+                        mapEditorRef.current?.clearSelection();
+                      }
                       setActiveGroupId(document.spec.group_id);
                       setDrawMode(null);
                       setAnnotationMode(null);
@@ -965,6 +997,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 Select
               </Button>
               <Button
+                active={bulkSelectMode}
+                aria-pressed={bulkSelectMode}
+                title="Toggle several annotations by tapping them; Shift-click works without this mode"
+                onClick={() => {
+                  setBulkSelectMode(!bulkSelectMode);
+                  setDrawMode(null);
+                  setAnnotationMode(null);
+                  setPolygonOperation(null);
+                  setVertexDeleteMode(false);
+                }}
+              >
+                Bulk select
+              </Button>
+              <Button
                 active={vertexDeleteMode}
                 disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
                 title="Select a polygon, then tap or click one of its red vertex handles"
@@ -1037,7 +1083,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 Redo
               </Button>
               <Button
-                disabled={!selection}
+                disabled={selections.length === 0}
                 aria-keyshortcuts="L"
                 title="Locate selected feature (L)"
                 onClick={() => mapEditorRef.current?.zoomToSelected()}
@@ -1046,12 +1092,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </Button>
               <Button
                 tone="danger"
-                disabled={!selection || !selectedDocument?.spec.editable}
+                disabled={editableSelectionCount === 0}
                 aria-keyshortcuts="Delete Backspace"
-                title="Delete selected feature (Delete or Backspace)"
+                title="Delete selected annotations (Delete or Backspace)"
                 onClick={() => mapEditorRef.current?.deleteSelected()}
               >
-                Delete
+                Delete{editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}
               </Button>
             </div>
           </div>
@@ -1069,6 +1115,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               drawProperties={drawProperties}
               polygonOperation={polygonOperation}
               vertexDeleteMode={vertexDeleteMode}
+              bulkSelectMode={bulkSelectMode}
+              lockedGroupIds={documents
+                .filter((document) => document.status === "conflict")
+                .map((document) => document.spec.group_id)}
               onGroupChange={updateGeojson}
               onSelectionChange={chooseSelection}
               onCoordinateChange={setCoordinate}
@@ -1093,9 +1143,26 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         <aside className="inspector-panel panel">
           <PanelHeader
             title="Inspector"
-            meta={selection ? <Badge>{selection.geometryType}</Badge> : undefined}
+            meta={
+              selections.length > 1
+                ? <Badge>{selections.length} selected</Badge>
+                : selection
+                  ? <Badge>{selection.geometryType}</Badge>
+                  : undefined
+            }
           />
-          {selection && selectedDocument ? (
+          {selections.length > 1 ? (
+            <BulkInspector
+              selections={selections}
+              documents={documents}
+              onChange={(name, value) =>
+                mapEditorRef.current?.updateSelectedProperty(name, value)
+              }
+              onLocate={() => mapEditorRef.current?.zoomToSelected()}
+              onClear={() => mapEditorRef.current?.clearSelection()}
+              onDelete={() => mapEditorRef.current?.deleteSelected()}
+            />
+          ) : selection && selectedDocument ? (
             <FeatureInspector
               selection={selection}
               document={selectedDocument}
@@ -1170,8 +1237,383 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             </div>
           )}
         </aside>
+
+        {activeDocument && (
+          <AnnotationTable
+            key={activeDocument.spec.group_id}
+            document={activeDocument}
+            selections={selections}
+            open={tableOpen}
+            bulkSelectMode={bulkSelectMode}
+            onToggleOpen={() => setTableOpen(!tableOpen)}
+            onToggleBulk={() => {
+              setBulkSelectMode(!bulkSelectMode);
+              setDrawMode(null);
+              setAnnotationMode(null);
+              setPolygonOperation(null);
+              setVertexDeleteMode(false);
+            }}
+            onSelect={(ids, mode) =>
+              mapEditorRef.current?.selectFeatures(activeDocument.spec.group_id, ids, mode)
+            }
+            onClear={() => mapEditorRef.current?.clearSelection()}
+          />
+        )}
       </div>
     </main>
+  );
+}
+
+function BulkInspector({
+  selections,
+  documents,
+  onChange,
+  onLocate,
+  onClear,
+  onDelete
+}: {
+  selections: SelectedAnnotation[];
+  documents: GroupDocument[];
+  onChange: (name: string, value: JsonPrimitive) => void;
+  onLocate: () => void;
+  onClear: () => void;
+  onDelete: () => void;
+}) {
+  const selectedDocuments = selections.flatMap((selection) => {
+    const document = documents.find((item) => item.spec.group_id === selection.groupId);
+    return document ? [document] : [];
+  });
+  const firstDocument = selectedDocuments[0];
+  const fields = (firstDocument?.spec.fields ?? []).filter((field) =>
+    selectedDocuments.every((document) =>
+      document.spec.fields.some(
+        (candidate) =>
+          candidate.name === field.name && JSON.stringify(candidate) === JSON.stringify(field)
+      )
+    )
+  );
+  const editable =
+    selectedDocuments.length === selections.length &&
+    selectedDocuments.every(
+      (document) => document.spec.editable && document.status !== "conflict"
+    );
+
+  return (
+    <div className="bulk-inspector">
+      <div className="bulk-summary">
+        <strong>{selections.length} annotations selected</strong>
+        <span>Changes below apply immediately to the whole selection.</span>
+      </div>
+      {!editable && (
+        <div className="readonly-banner">The selection contains read-only or conflicted annotations.</div>
+      )}
+      <div className="bulk-fields">
+        {fields.map((field) => (
+          <BulkFieldControl
+            key={field.name}
+            field={field}
+            values={selections.map((selection) => selection.properties[field.name] ?? null)}
+            disabled={!editable}
+            onChange={(value) => onChange(field.name, value)}
+          />
+        ))}
+      </div>
+      <div className="bulk-inspector-actions">
+        <Button onClick={onLocate}>Locate all</Button>
+        <Button onClick={onClear}>Clear selection</Button>
+        <Button tone="danger" disabled={!editable} onClick={onDelete}>
+          Delete {selections.length}
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function BulkFieldControl({
+  field,
+  values,
+  disabled,
+  onChange
+}: {
+  field: AnnotationField;
+  values: JsonPrimitive[];
+  disabled: boolean;
+  onChange: (value: JsonPrimitive) => void;
+}) {
+  const first = values[0] ?? null;
+  const mixed = values.some((value) => !Object.is(value, first));
+  const label = field.label ?? field.name.replaceAll("_", " ");
+  const kind = field.value_type ?? field.type ?? "str";
+
+  if (field.choices?.length) {
+    return (
+      <label className="bulk-field-control">
+        <span>{label}</span>
+        <select
+          className="pt-input"
+          value={mixed ? "__mixed__" : JSON.stringify(first)}
+          disabled={disabled}
+          onChange={(event) => onChange(JSON.parse(event.target.value))}
+        >
+          {mixed && <option value="__mixed__" disabled>Mixed values</option>}
+          {!mixed && first === null && field.required && (
+            <option value="null" disabled>Not set</option>
+          )}
+          {!field.required && <option value="null">Clear value</option>}
+          {field.choices.map((choice) => (
+            <option key={JSON.stringify(choice)} value={JSON.stringify(choice)}>
+              {String(choice)}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
+  }
+
+  if (kind === "bool") {
+    return (
+      <label className="bulk-field-control">
+        <span>{label}</span>
+        <select
+          className="pt-input"
+          value={mixed ? "__mixed__" : String(first)}
+          disabled={disabled}
+          onChange={(event) =>
+            onChange(event.target.value === "null" ? null : event.target.value === "true")
+          }
+        >
+          {mixed && <option value="__mixed__" disabled>Mixed values</option>}
+          {!mixed && first === null && <option value="null" disabled={field.required}>Not set</option>}
+          {!field.required && (mixed || first !== null) && <option value="null">Clear value</option>}
+          <option value="true">Yes</option>
+          <option value="false">No</option>
+        </select>
+      </label>
+    );
+  }
+
+  return (
+    <label className="bulk-field-control">
+      <span>{label}</span>
+      <input
+        key={`${field.name}:${String(first)}:${mixed}`}
+        className="pt-input"
+        type={kind === "int" || kind === "float" ? "number" : "text"}
+        min={kind === "int" || kind === "float" ? field.minimum ?? field.min : undefined}
+        max={kind === "int" || kind === "float" ? field.maximum ?? field.max : undefined}
+        step={kind === "int" || kind === "float" ? field.step ?? (kind === "int" ? 1 : "any") : undefined}
+        defaultValue={mixed || first === null ? "" : String(first)}
+        placeholder={mixed ? "Mixed values" : field.required ? "Required" : "Optional"}
+        disabled={disabled}
+        onBlur={(event) => {
+          if (event.target.value === "") {
+            if (!field.required && (mixed || first !== null)) onChange(null);
+            return;
+          }
+          const value =
+            kind === "int"
+              ? Number.parseInt(event.target.value, 10)
+              : kind === "float"
+                ? Number(event.target.value)
+                : event.target.value;
+          if (mixed || !Object.is(value, first)) onChange(value);
+        }}
+      />
+    </label>
+  );
+}
+
+function AnnotationTable({
+  document,
+  selections,
+  open,
+  bulkSelectMode,
+  onToggleOpen,
+  onToggleBulk,
+  onSelect,
+  onClear
+}: {
+  document: GroupDocument;
+  selections: SelectedAnnotation[];
+  open: boolean;
+  bulkSelectMode: boolean;
+  onToggleOpen: () => void;
+  onToggleBulk: () => void;
+  onSelect: (ids: string[], mode: "replace" | "add" | "toggle") => void;
+  onClear: () => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [kindFilter, setKindFilter] = useState("");
+  const [cellTypeFilter, setCellTypeFilter] = useState("");
+  const selectedIds = new Set(
+    selections
+      .filter((selection) => selection.groupId === document.spec.group_id)
+      .map((selection) => selection.id)
+      .filter(Boolean)
+  );
+  const rawRows = document.payload.geojson.features.map((feature, index) => {
+    const properties = (feature.properties ?? {}) as Record<string, JsonPrimitive>;
+    const rawId = feature.id ?? properties.instance_id;
+    return {
+      rawId: rawId === null || rawId === undefined ? null : String(rawId),
+      displayId: rawId === null || rawId === undefined ? `Row ${index + 1}` : String(rawId),
+      geometryType: feature.geometry?.type ?? "Unknown",
+      properties,
+      index
+    };
+  });
+  const idCounts = new Map<string, number>();
+  for (const row of rawRows) {
+    if (row.rawId !== null) idCounts.set(row.rawId, (idCounts.get(row.rawId) ?? 0) + 1);
+  }
+  const rows = rawRows.map((row) => ({
+    ...row,
+    id:
+      row.rawId !== null && idCounts.get(row.rawId) === 1
+        ? row.rawId
+        : `__bruegel_row__:${document.spec.group_id}:${row.index}`
+  }));
+  const normalizedQuery = query.trim().toLowerCase();
+  const matchingRows = rows.filter((row) => {
+    const kind = String(row.properties.annotation_kind ?? "");
+    const cellType = String(row.properties.cell_type ?? "");
+    return (
+      (!normalizedQuery ||
+        [row.displayId, row.geometryType, ...Object.values(row.properties).map(String)]
+          .join(" ")
+          .toLowerCase()
+          .includes(normalizedQuery)) &&
+      (!kindFilter || kind === kindFilter) &&
+      (!cellTypeFilter || cellType === cellTypeFilter)
+    );
+  });
+  const matchingIds = new Set(matchingRows.map((row) => row.id));
+  const visibleRows = rows
+    .filter((row) => matchingIds.has(row.id) || selectedIds.has(row.id))
+    .sort((left, right) => {
+      const selectedOrder = Number(selectedIds.has(right.id)) - Number(selectedIds.has(left.id));
+      return selectedOrder || left.index - right.index;
+    });
+  const kindChoices = document.spec.fields.find(
+    (field) => field.name === "annotation_kind"
+  )?.choices;
+  const cellTypeOptions = document.spec.fields.find(
+    (field) => field.name === "cell_type"
+  )?.choices;
+
+  return (
+    <section className="annotation-table-panel" aria-label="Annotations table">
+      <header className="annotation-table-header">
+        <div>
+          <strong>Annotations</strong>
+          <Badge>{selectedIds.size} selected · {rows.length} total</Badge>
+        </div>
+        <div>
+          <Button active={bulkSelectMode} aria-pressed={bulkSelectMode} onClick={onToggleBulk}>
+            Bulk select
+          </Button>
+          <Button
+            aria-expanded={open}
+            aria-controls="annotation-table-content"
+            onClick={onToggleOpen}
+          >
+            {open ? "Hide table" : "Show table"}
+          </Button>
+        </div>
+      </header>
+      {open && (
+        <>
+          <div id="annotation-table-content" className="annotation-table-tools">
+            <input
+              className="pt-input"
+              type="search"
+              value={query}
+              placeholder="Filter ID or fields"
+              aria-label="Filter annotations"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            {kindChoices && (
+              <select
+                className="pt-input"
+                value={kindFilter}
+                aria-label="Filter annotation kind"
+                onChange={(event) => setKindFilter(event.target.value)}
+              >
+                <option value="">All annotation kinds</option>
+                {kindChoices.map((choice) => <option key={String(choice)}>{String(choice)}</option>)}
+              </select>
+            )}
+            {cellTypeOptions && (
+              <select
+                className="pt-input"
+                value={cellTypeFilter}
+                aria-label="Filter cell type"
+                onChange={(event) => setCellTypeFilter(event.target.value)}
+              >
+                <option value="">All cell types</option>
+                {cellTypeOptions.map((choice) => <option key={String(choice)}>{String(choice)}</option>)}
+              </select>
+            )}
+            <Button
+              disabled={matchingRows.length === 0}
+              onClick={() => onSelect(matchingRows.map((row) => row.id).filter(Boolean), "replace")}
+            >
+              Select visible ({matchingRows.length})
+            </Button>
+            <Button disabled={selectedIds.size === 0} onClick={onClear}>Clear selection</Button>
+          </div>
+          <div className="annotation-table-scroll">
+            <table>
+              <thead>
+                <tr>
+                  <th aria-label="Selected" />
+                  <th>Instance</th>
+                  <th>Geometry</th>
+                  {document.spec.fields.map((field) => (
+                    <th key={field.name}>{field.label ?? field.name.replaceAll("_", " ")}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {visibleRows.map((row) => {
+                  const selected = selectedIds.has(row.id);
+                  return (
+                    <tr
+                      key={row.id || row.displayId}
+                      className={selected ? "selected" : ""}
+                      aria-selected={selected}
+                      onClick={(event) => {
+                        if (!row.id) return;
+                        onSelect([row.id], bulkSelectMode || event.shiftKey ? "toggle" : "replace");
+                      }}
+                    >
+                      <td>
+                        <input
+                          type="checkbox"
+                          checked={selected}
+                          disabled={!row.id}
+                          aria-label={`Select ${row.displayId}`}
+                          onClick={(event) => event.stopPropagation()}
+                          onChange={() => row.id && onSelect([row.id], "toggle")}
+                        />
+                      </td>
+                      <td><code title={row.displayId}>{row.displayId}</code></td>
+                      <td>{row.geometryType}</td>
+                      {document.spec.fields.map((field) => (
+                        <td key={field.name}>{String(row.properties[field.name] ?? "-")}</td>
+                      ))}
+                    </tr>
+                  );
+                })}
+                {visibleRows.length === 0 && (
+                  <tr><td className="annotation-table-empty" colSpan={document.spec.fields.length + 3}>No matching annotations</td></tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </>
+      )}
+    </section>
   );
 }
 
@@ -1696,7 +2138,7 @@ function FeatureInspector({
             key={field.name}
             field={field}
             value={selection.properties[field.name] ?? null}
-            disabled={!document.spec.editable}
+            disabled={!document.spec.editable || document.status === "conflict"}
             onChange={(value) => onChange(field.name, value)}
           />
         ))}

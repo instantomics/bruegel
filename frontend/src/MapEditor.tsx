@@ -1,5 +1,6 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import type { Feature as GeoJsonFeature, FeatureCollection } from "geojson";
+import Collection from "ol/Collection";
 import OlFeature, { type FeatureLike } from "ol/Feature";
 import GeoJSON from "ol/format/GeoJSON";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
@@ -8,7 +9,8 @@ import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
-import { altKeyOnly, primaryAction, singleClick } from "ol/events/condition";
+import { altKeyOnly, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
+import { createEmpty, extend } from "ol/extent";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
@@ -52,20 +54,33 @@ interface MapEditorProps {
   drawProperties: Record<string, string | number | boolean | null>;
   polygonOperation: PolygonOperation | null;
   vertexDeleteMode: boolean;
+  bulkSelectMode: boolean;
+  lockedGroupIds: string[];
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
-  onSelectionChange: (selection: SelectedAnnotation | null) => void;
+  onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
   onOperationError: (message: string | null) => void;
 }
 
 export interface MapEditorHandle {
   deleteSelected: () => void;
-  updateSelectedProperty: (name: string, value: string | number | boolean | null) => void;
+  updateSelectedProperty: (
+    name: string,
+    value: string | number | boolean | null,
+    groupId?: string
+  ) => void;
   updateSelectedProperties: (
-    properties: Record<string, string | number | boolean | null>
+    properties: Record<string, string | number | boolean | null>,
+    groupId?: string
   ) => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
   selectFeature: (groupId: string, featureId: string) => void;
+  selectFeatures: (
+    groupId: string,
+    featureIds: string[],
+    mode: "replace" | "add" | "toggle"
+  ) => void;
+  clearSelection: () => void;
   zoomToSelected: () => void;
 }
 
@@ -207,6 +222,7 @@ function cleanClone(feature: VectorFeature): VectorFeature {
   const clone = feature.clone();
   clone.setId(feature.getId());
   clone.unset("_bruegel_group", true);
+  clone.unset("_bruegel_selection_id", true);
   return clone;
 }
 
@@ -232,7 +248,9 @@ function normalizeProperties(feature: VectorFeature): Record<string, string | nu
 }
 
 function featureIdentifier(feature: VectorFeature): string {
-  return String(feature.getId() ?? feature.get("instance_id") ?? "");
+  return String(
+    feature.get("_bruegel_selection_id") ?? feature.getId() ?? feature.get("instance_id") ?? ""
+  );
 }
 
 export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function MapEditor(
@@ -247,6 +265,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     drawProperties,
     polygonOperation,
     vertexDeleteMode,
+    bulkSelectMode,
+    lockedGroupIds,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -262,8 +282,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const expressionSourcesRef = useRef(new globalThis.Map<string, TileImage>());
   const sourcesRef = useRef(new globalThis.Map<string, VectorSource<VectorFeature>>());
   const groupSpecsRef = useRef(new globalThis.Map(groups.map((group) => [group.spec.group_id, group.spec])));
+  const lockedGroupIdsRef = useRef(new Set(lockedGroupIds));
   const selectRef = useRef<Select | null>(null);
-  const selectedRef = useRef<VectorFeature | null>(null);
+  const modifyFeaturesRef = useRef(new Collection<VectorFeature>());
   const activeGroupRef = useRef(activeGroupId);
   const drawPropertiesRef = useRef(drawProperties);
   const onGroupChangeRef = useRef(onGroupChange);
@@ -271,6 +292,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onCoordinateChangeRef = useRef(onCoordinateChange);
   const onOperationErrorRef = useRef(onOperationError);
   const vertexDeleteModeRef = useRef(vertexDeleteMode);
+  const bulkSelectModeRef = useRef(bulkSelectMode);
 
   activeGroupRef.current = activeGroupId;
   drawPropertiesRef.current = drawProperties;
@@ -279,6 +301,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   onCoordinateChangeRef.current = onCoordinateChange;
   onOperationErrorRef.current = onOperationError;
   vertexDeleteModeRef.current = vertexDeleteMode;
+  bulkSelectModeRef.current = bulkSelectMode;
+  lockedGroupIdsRef.current = new Set(lockedGroupIds);
+  const lockedGroupIdsKey = lockedGroupIds.join("\0");
+
+  function groupIsEditable(groupId: string): boolean {
+    return Boolean(groupSpecsRef.current.get(groupId)?.editable) && !lockedGroupIdsRef.current.has(groupId);
+  }
 
   function serializeSource(groupId: string): FeatureCollection {
     const source = sourcesRef.current.get(groupId);
@@ -293,17 +322,22 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }) as FeatureCollection;
   }
 
-  function selectionFor(feature: VectorFeature): SelectedAnnotation | null {
+  function selectionFor(feature: VectorFeature, includeGeometry: boolean): SelectedAnnotation | null {
     const groupId = String(feature.get("_bruegel_group") ?? "");
     const canonicalProjection = canonicalProjectionRef.current;
     const mapProjection = mapProjectionRef.current;
     const geometry = feature.getGeometry();
     if (!groupId || !geometry || !canonicalProjection || !mapProjection) return null;
-    const clean = cleanClone(feature);
-    const serialized = geojsonFormat.writeFeatureObject(clean, {
-      dataProjection: canonicalProjection,
-      featureProjection: mapProjection
-    }) as GeoJsonFeature;
+    const serialized = includeGeometry
+      ? geojsonFormat.writeFeatureObject(cleanClone(feature), {
+          dataProjection: canonicalProjection,
+          featureProjection: mapProjection
+        }) as GeoJsonFeature
+      : {
+          type: "Feature" as const,
+          geometry: null,
+          properties: normalizeProperties(feature)
+        };
     return {
       groupId,
       id: featureIdentifier(feature),
@@ -313,14 +347,31 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     };
   }
 
-  function emitSelection(feature: VectorFeature | null): void {
-    selectedRef.current = feature;
-    onSelectionChangeRef.current(feature ? selectionFor(feature) : null);
+  function selectedFeatures(): VectorFeature[] {
+    return (selectRef.current?.getFeatures().getArray() as VectorFeature[] | undefined) ?? [];
+  }
+
+  function emitSelection(): void {
+    const features = selectedFeatures();
+    const modifyFeatures = modifyFeaturesRef.current;
+    modifyFeatures.clear();
+    if (features.length === 1) {
+      const groupId = String(features[0].get("_bruegel_group") ?? "");
+      if (groupIsEditable(groupId)) modifyFeatures.push(features[0]);
+    }
+    onSelectionChangeRef.current(
+      features.flatMap((feature) => {
+        const selection = selectionFor(feature, features.length === 1);
+        return selection ? [selection] : [];
+      })
+    );
   }
 
   function emitGroup(groupId: string): void {
     onGroupChangeRef.current(groupId, serializeSource(groupId));
-    if (selectedRef.current?.get("_bruegel_group") === groupId) emitSelection(selectedRef.current);
+    if (selectedFeatures().some((feature) => feature.get("_bruegel_group") === groupId)) {
+      emitSelection();
+    }
   }
 
   function readGroupFeatures(groupId: string, geojson: FeatureCollection): VectorFeature[] {
@@ -331,9 +382,20 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       dataProjection: canonicalProjection,
       featureProjection: mapProjection
     }) as VectorFeature[];
-    for (const feature of features) {
+    const rawIds = features.map((feature) => feature.getId() ?? feature.get("instance_id"));
+    const idCounts = new globalThis.Map<string, number>();
+    for (const value of rawIds) {
+      if (value !== null && value !== undefined) {
+        const id = String(value);
+        idCounts.set(id, (idCounts.get(id) ?? 0) + 1);
+      }
+    }
+    for (const [index, feature] of features.entries()) {
       feature.set("_bruegel_group", groupId, true);
-      if (feature.getId() === undefined && feature.get("instance_id")) {
+      const rawId = rawIds[index];
+      if (rawId === null || rawId === undefined || idCounts.get(String(rawId)) !== 1) {
+        feature.set("_bruegel_selection_id", `__bruegel_row__:${groupId}:${index}`, true);
+      } else if (feature.getId() === undefined) {
         feature.setId(String(feature.get("instance_id")));
       }
     }
@@ -342,37 +404,63 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   useImperativeHandle(ref, () => ({
     deleteSelected() {
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
-      sourcesRef.current.get(groupId)?.removeFeature(feature);
+      const changedGroups = new Set<string>();
+      for (const feature of selectedFeatures()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        if (!groupIsEditable(groupId)) continue;
+        sourcesRef.current.get(groupId)?.removeFeature(feature);
+        changedGroups.add(groupId);
+      }
       selectRef.current?.getFeatures().clear();
-      emitSelection(null);
-      emitGroup(groupId);
+      emitSelection();
+      for (const groupId of changedGroups) emitGroup(groupId);
     },
-    updateSelectedProperty(name, value) {
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
-      feature.set(name, value);
-      emitGroup(groupId);
+    updateSelectedProperty(name, value, targetGroupId) {
+      const changedGroups = new Set<string>();
+      for (const feature of selectedFeatures()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        const spec = groupSpecsRef.current.get(groupId);
+        if (targetGroupId && groupId !== targetGroupId) continue;
+        if (!groupIsEditable(groupId) || !spec?.fields.some((field) => field.name === name)) continue;
+        if (name === "cell_type" && feature.get("annotation_kind") === "Nucleus") continue;
+        if (Object.is(feature.get(name), value)) continue;
+        feature.set(name, value);
+        changedGroups.add(groupId);
+      }
+      for (const groupId of changedGroups) emitGroup(groupId);
     },
-    updateSelectedProperties(properties) {
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
-      feature.setProperties(properties);
-      emitGroup(groupId);
+    updateSelectedProperties(properties, targetGroupId) {
+      const changedGroups = new Set<string>();
+      for (const feature of selectedFeatures()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        const spec = groupSpecsRef.current.get(groupId);
+        if (targetGroupId && groupId !== targetGroupId) continue;
+        if (!groupIsEditable(groupId) || !spec) continue;
+        const allowed = Object.fromEntries(
+          Object.entries(properties).filter(([name]) => {
+            if (!spec.fields.some((field) => field.name === name)) return false;
+            const resultingKind = properties.annotation_kind ?? feature.get("annotation_kind");
+            return (
+              (name !== "cell_type" || resultingKind !== "Nucleus") &&
+              !Object.is(feature.get(name), properties[name])
+            );
+          })
+        );
+        if (Object.keys(allowed).length === 0) continue;
+        feature.setProperties(allowed);
+        changedGroups.add(groupId);
+      }
+      for (const groupId of changedGroups) emitGroup(groupId);
     },
     replaceGroup(groupId, geojson) {
       const source = sourcesRef.current.get(groupId);
       if (!source) return;
-      if (selectedRef.current?.get("_bruegel_group") === groupId) {
-        selectRef.current?.getFeatures().clear();
-        emitSelection(null);
+      const selection = selectRef.current?.getFeatures();
+      if (selection) {
+        for (const feature of [...selection.getArray()]) {
+          if (feature.get("_bruegel_group") === groupId) selection.remove(feature);
+        }
+        emitSelection();
       }
       source.clear(true);
       source.addFeatures(readGroupFeatures(groupId, geojson));
@@ -385,7 +473,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       if (!feature) return;
       selectRef.current?.getFeatures().clear();
       selectRef.current?.getFeatures().push(feature);
-      emitSelection(feature);
+      emitSelection();
       const geometry = feature.getGeometry();
       if (geometry) {
         mapRef.current?.getView().fit(geometry.getExtent(), {
@@ -395,10 +483,35 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         });
       }
     },
+    selectFeatures(groupId, featureIds, mode) {
+      const source = sourcesRef.current.get(groupId);
+      const selection = selectRef.current?.getFeatures();
+      if (!source || !selection) return;
+      const requested = new Set(featureIds);
+      const features = source
+        .getFeatures()
+        .filter((feature) => requested.has(featureIdentifier(feature)));
+      if (mode === "replace") selection.clear();
+      for (const feature of features) {
+        const selected = selection.getArray().includes(feature);
+        if (mode === "toggle" && selected) selection.remove(feature);
+        else if (!selected) selection.push(feature);
+      }
+      emitSelection();
+    },
+    clearSelection() {
+      selectRef.current?.getFeatures().clear();
+      emitSelection();
+    },
     zoomToSelected() {
-      const geometry = selectedRef.current?.getGeometry();
-      if (geometry) {
-        mapRef.current?.getView().fit(geometry.getExtent(), {
+      const geometries = selectedFeatures().flatMap((feature) => {
+        const geometry = feature.getGeometry();
+        return geometry ? [geometry] : [];
+      });
+      if (geometries.length > 0) {
+        const selectionExtent = createEmpty();
+        for (const geometry of geometries) extend(selectionExtent, geometry.getExtent());
+        mapRef.current?.getView().fit(selectionExtent, {
           padding: [90, 90, 90, 90],
           duration: 220,
           maxZoom: 8
@@ -550,7 +663,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
-      hitTolerance: coarsePointer ? 14 : 7
+      hitTolerance: coarsePointer ? 14 : 7,
+      toggleCondition: (event) => shiftKeyOnly(event) || bulkSelectModeRef.current
     });
     const modifyStyle = new Style({
       image: new CircleStyle({
@@ -567,12 +681,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       })
     });
     const modify = new Modify({
-      features: select.getFeatures(),
+      features: modifyFeaturesRef.current,
       pixelTolerance: coarsePointer ? 22 : 10,
       condition: (event) => {
-        const feature = selectedRef.current;
+        const feature = modifyFeaturesRef.current.item(0);
         const groupId = String(feature?.get("_bruegel_group") ?? "");
-        return Boolean(groupSpecsRef.current.get(groupId)?.editable) && primaryAction(event);
+        return groupIsEditable(groupId) && primaryAction(event);
       },
       deleteCondition: (event) =>
         singleClick(event) && (vertexDeleteModeRef.current || altKeyOnly(event)),
@@ -580,7 +694,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       style: () => (vertexDeleteModeRef.current ? deleteVertexStyle : modifyStyle)
     });
     select.on("select", () => {
-      emitSelection((select.getFeatures().item(0) as VectorFeature | undefined) ?? null);
+      emitSelection();
     });
     modify.on("modifyend", (event) => {
       const groupIds = new Set(
@@ -602,11 +716,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     mapRef.current = map;
     selectRef.current = select;
     return () => {
-      emitSelection(null);
+      select.getFeatures().clear();
+      emitSelection();
       map.setTarget(undefined);
       mapRef.current = null;
       selectRef.current = null;
-      selectedRef.current = null;
+      modifyFeaturesRef.current.clear();
       layersRef.current.clear();
       expressionSourcesRef.current.clear();
       sourcesRef.current.clear();
@@ -652,7 +767,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!map || !groupId || !drawMode) return;
     const spec = groupSpecsRef.current.get(groupId);
     const source = sourcesRef.current.get(groupId);
-    if (!spec?.editable || !source || !spec.geometry_types.includes(drawMode)) return;
+    if (!spec || !groupIsEditable(groupId) || !source || !spec.geometry_types.includes(drawMode)) return;
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
     const draw = new Draw({ source, type: olType });
     const snap = new Snap({ source });
@@ -670,7 +785,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       queueMicrotask(() => {
         selectRef.current?.getFeatures().clear();
         selectRef.current?.getFeatures().push(event.feature);
-        emitSelection(event.feature);
+        emitSelection();
         emitGroup(groupId);
       });
     });
@@ -680,16 +795,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };
-  }, [activeGroupId, drawMode]);
+  }, [activeGroupId, drawMode, lockedGroupIdsKey]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !polygonOperation) return;
-    const selected = selectedRef.current;
+    const selected = selectedFeatures().length === 1 ? selectedFeatures()[0] : null;
     const groupId = String(selected?.get("_bruegel_group") ?? "");
     const source = sourcesRef.current.get(groupId);
     const subject = selected?.getGeometry();
-    if (!selected || !source || !groupSpecsRef.current.get(groupId)?.editable || !subject) return;
+    if (!selected || !source || !groupIsEditable(groupId) || !subject) return;
     if (!polygonCoordinates(subject)) return;
 
     const draw = new Draw({ type: "Polygon" });
@@ -715,7 +830,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             ? new OlPolygon(result[0] as number[][][])
             : new OlMultiPolygon(result as number[][][][])
         );
-        emitSelection(selected);
+        emitSelection();
         emitGroup(groupId);
       } catch (error) {
         onOperationErrorRef.current(
@@ -729,22 +844,29 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };
-  }, [polygonOperation]);
+  }, [polygonOperation, lockedGroupIdsKey]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {
       if (event.key !== "Delete" && event.key !== "Backspace") return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("input, select, textarea, button")) return;
-      const feature = selectedRef.current;
-      if (!feature) return;
-      const groupId = String(feature.get("_bruegel_group") ?? "");
-      if (!groupSpecsRef.current.get(groupId)?.editable) return;
+      const features = selectedFeatures();
+      if (!features.some((feature) => {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        return groupIsEditable(groupId);
+      })) return;
       event.preventDefault();
-      sourcesRef.current.get(groupId)?.removeFeature(feature);
+      const changedGroups = new Set<string>();
+      for (const feature of features) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        if (!groupIsEditable(groupId)) continue;
+        sourcesRef.current.get(groupId)?.removeFeature(feature);
+        changedGroups.add(groupId);
+      }
       selectRef.current?.getFeatures().clear();
-      emitSelection(null);
-      emitGroup(groupId);
+      emitSelection();
+      for (const groupId of changedGroups) emitGroup(groupId);
     }
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);

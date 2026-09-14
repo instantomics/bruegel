@@ -930,8 +930,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
               overlayLevels,
               coordinate
             ),
+          transition: 0,
           wrapX: false
         }),
+        preload: 1,
         visible: overlay.visible,
         opacity: overlay.opacity,
         zIndex: 30
@@ -1126,7 +1128,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       source.setTileUrlFunction((coordinate) =>
         overlayTileUrl(overlay, state, overlayLevelCount(project), coordinate)
       );
-      source.refresh();
     }
   }, [overlayViewStates, project]);
 

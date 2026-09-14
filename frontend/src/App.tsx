@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
 import type { FeatureCollection } from "geojson";
 import {
   ApiError,
@@ -310,6 +310,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const selection = project?.annotation_profile
     ? selections.find((item) => item.focused) ?? (selections.length === 1 ? selections[0] : null)
     : selections.length === 1 ? selections[0] : null;
+  const renderableOverlayViewStates = useMemo(
+    () => Object.fromEntries(
+      Object.entries(overlayViewStates).map(([overlayId, state]) => [
+        overlayId,
+        pendingOverlayScaling.has(overlayId) ? { groups: [] } : state
+      ])
+    ),
+    [overlayViewStates, pendingOverlayScaling]
+  );
 
   useEffect(() => {
     let active = true;
@@ -1182,12 +1191,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   if (!project || !documents) return <Loading label={`Opening ${projectId}`} fullPage />;
 
   const rasterPresentation = inferRasterPresentation(project.rasters);
-  const renderableOverlayViewStates = Object.fromEntries(
-    Object.entries(overlayViewStates).map(([overlayId, state]) => [
-      overlayId,
-      pendingOverlayScaling.has(overlayId) ? { groups: [] } : state
-    ])
-  );
   const activeDocument = documents.find((document) => document.spec.group_id === activeGroupId) ?? null;
   const selectedDocument = documents.find((document) => document.spec.group_id === selection?.groupId) ?? null;
   const editableSelectionCount = selections.filter((item) =>

@@ -433,6 +433,7 @@ code,
 }
 
 .visibility-toggle {
+  position: relative;
   width: 17px;
   height: 17px;
   display: block;
@@ -441,6 +442,10 @@ code,
 
 .visibility-toggle input {
   position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
   opacity: 0;
 }
 

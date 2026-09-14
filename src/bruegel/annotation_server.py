@@ -122,6 +122,7 @@ class OverlayDescriptor(ApiModel):
     opacity: float
     tile_url: str
     category_column: str | None = None
+    category_scaling_required: bool = False
     category_search_url: str | None = None
     category_tile_url: str | None = None
 
@@ -129,6 +130,7 @@ class OverlayDescriptor(ApiModel):
 class OverlayCategory(ApiModel):
     name: str
     count: int
+    scaling_count: int | None = None
 
 
 class OverlayCategorySearchResponse(ApiModel):
@@ -953,6 +955,7 @@ def create_annotation_app(
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
     ] = OrderedDict()
     category_index_cache: OrderedDict[tuple[Any, ...], tuple[OverlayCategory, ...]] = OrderedDict()
+    grouped_category_index_cache: OrderedDict[tuple[Any, ...], dict[str, int]] = OrderedDict()
     category_selection_cache: OrderedDict[
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]
     ] = OrderedDict()
@@ -1513,17 +1516,53 @@ def create_annotation_app(
         overlay_id: str,
         query: str,
         limit: int,
+        *,
+        grouped_scaling: bool,
     ) -> OverlayCategorySearchResponse:
         overlay = _categorical_overlay(project, overlay_id)
+
+        def cached_category_index(
+            item: ResolvedOverlay, key: tuple[Any, ...]
+        ) -> tuple[OverlayCategory, ...]:
+            categories = category_index_cache.get(key)
+            if categories is None:
+                categories = _load_overlay_category_index(item)
+                category_index_cache[key] = categories
+                if len(category_index_cache) > _CATEGORY_INDEX_CACHE_SIZE:
+                    category_index_cache.popitem(last=False)
+            else:
+                category_index_cache.move_to_end(key)
+            return categories
+
         key = (*_overlay_cache_key(overlay), "category-index", overlay.config.category_column)
-        categories = category_index_cache.get(key)
-        if categories is None:
-            categories = _load_overlay_category_index(overlay)
-            category_index_cache[key] = categories
-            if len(category_index_cache) > _CATEGORY_INDEX_CACHE_SIZE:
-                category_index_cache.popitem(last=False)
-        else:
-            category_index_cache.move_to_end(key)
+        categories = cached_category_index(overlay, key)
+        scaling_counts: dict[str, int] | None = None
+        scaling_group = overlay.config.category_scaling_group if grouped_scaling else None
+        if scaling_group is not None:
+            members = tuple(
+                _categorical_overlay(member_project, member.config.overlay_id)
+                for member_project in catalog
+                for member in member_project.overlays
+                if member.config.category_scaling_group == scaling_group
+            )
+            member_keys = tuple(
+                (*_overlay_cache_key(member), "category-index", member.config.category_column)
+                for member in members
+            )
+            group_key = ("category-scaling-group", scaling_group, member_keys)
+            scaling_counts = grouped_category_index_cache.get(group_key)
+            if scaling_counts is None:
+                scaling_counts = {}
+                for member, member_key in zip(members, member_keys, strict=True):
+                    for category in cached_category_index(member, member_key):
+                        scaling_counts[category.name] = (
+                            scaling_counts.get(category.name, 0) + category.count
+                        )
+                grouped_category_index_cache[group_key] = scaling_counts
+                if len(grouped_category_index_cache) > _CATEGORY_INDEX_CACHE_SIZE:
+                    grouped_category_index_cache.popitem(last=False)
+            else:
+                grouped_category_index_cache.move_to_end(group_key)
         folded_query = query.casefold()
 
         def rank(item: OverlayCategory) -> tuple[int, int, str]:
@@ -1538,6 +1577,11 @@ def create_annotation_app(
 
         matches = [item for item in categories if folded_query in item.name.casefold()]
         matches.sort(key=rank)
+        if scaling_counts is not None:
+            matches = [
+                item.model_copy(update={"scaling_count": scaling_counts[item.name]})
+                for item in matches
+            ]
         return OverlayCategorySearchResponse(
             overlay_id=overlay_id,
             query=query,
@@ -1599,6 +1643,7 @@ def create_annotation_app(
     @app.get(
         "/api/v1/annotations/{project_id}/overlays/{overlay_id}/categories",
         response_model=OverlayCategorySearchResponse,
+        response_model_exclude_none=True,
     )
     def overlay_category_search(
         project_id: str,
@@ -1606,11 +1651,14 @@ def create_annotation_app(
         q: str = Query(min_length=1, max_length=256),
         limit: int = Query(default=20, ge=1, le=100),
     ) -> OverlayCategorySearchResponse:
-        return category_search_payload(_project(catalog, project_id), overlay_id, q, limit)
+        return category_search_payload(
+            _project(catalog, project_id), overlay_id, q, limit, grouped_scaling=True
+        )
 
     @app.get(
         "/api/v1/view/overlays/{overlay_id}/categories",
         response_model=OverlayCategorySearchResponse,
+        response_model_exclude_none=True,
     )
     def direct_overlay_category_search(
         overlay_id: str,
@@ -1619,7 +1667,11 @@ def create_annotation_app(
         limit: int = Query(default=20, ge=1, le=100),
     ) -> OverlayCategorySearchResponse:
         return category_search_payload(
-            _direct_project(descriptor, app.state.view_roots), overlay_id, q, limit
+            _direct_project(descriptor, app.state.view_roots),
+            overlay_id,
+            q,
+            limit,
+            grouped_scaling=False,
         )
 
     @app.get("/api/v1/annotations/{project_id}/overlays/{overlay_id}/categories/{z}/{x}/{y}.png")
@@ -1889,6 +1941,7 @@ def _describe_project(
                     f"{overlay.config.overlay_id}/{{z}}/{{x}}/{{y}}.png{query_suffix}"
                 ),
                 category_column=overlay.config.category_column,
+                category_scaling_required=overlay.config.category_scaling_group is not None,
                 category_search_url=(
                     f"{api_root}/overlays/{overlay.config.overlay_id}/categories{query_suffix}"
                     if overlay.config.category_column is not None

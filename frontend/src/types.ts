@@ -40,6 +40,7 @@ export interface OverlayLayerSpec {
   opacity: number;
   tile_url: string;
   category_column?: string | null;
+  category_scaling_required?: boolean;
   category_search_url?: string | null;
   category_tile_url?: string | null;
 }
@@ -47,6 +48,7 @@ export interface OverlayLayerSpec {
 export interface OverlayCategory {
   name: string;
   count: number;
+  scaling_count?: number;
 }
 
 export interface OverlayCategorySearchResponse {

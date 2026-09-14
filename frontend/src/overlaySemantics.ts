@@ -1,3 +1,24 @@
+interface CategoryCount {
+  count: number;
+  scaling_count?: number;
+}
+
+function categoryScalingCount(category: CategoryCount): number {
+  return category.scaling_count ?? category.count;
+}
+
+export function autoscaledCategoryDotSize(
+  category: CategoryCount,
+  allCategories: CategoryCount[],
+  baseSize: number
+): number {
+  return autoscaledDotSize(
+    categoryScalingCount(category),
+    allCategories.map(categoryScalingCount),
+    baseSize
+  );
+}
+
 export function autoscaledDotSize(
   count: number,
   allCounts: number[],

@@ -49,6 +49,7 @@ class OverlayConfig(StrictModel):
     coordinates_key: str | None = None
     value_column: str | None = None
     category_column: str | None = None
+    category_scaling_group: str | None = Field(default=None, pattern=_ID_PATTERN)
     values_key: str | None = None
     visible: bool = False
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
@@ -74,6 +75,10 @@ class OverlayConfig(StrictModel):
                 raise ValueError("NPZ overlays cannot declare Parquet columns")
             if self.category_column is not None:
                 raise ValueError("NPZ overlays cannot declare category_column")
+        if self.category_scaling_group is not None and (
+            self.format != "parquet" or self.category_column is None
+        ):
+            raise ValueError("category_scaling_group requires a categorical Parquet overlay")
         if self.coordinate_transform_xy is not None:
             if len(self.coordinate_transform_xy) != 4 or not all(
                 math.isfinite(value) for value in self.coordinate_transform_xy

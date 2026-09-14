@@ -139,6 +139,29 @@ reviewed_path = "annotations/reviewed.geojson"
     )
 
 
+def _write_category_scaling_project(root: Path, project_id: str, genes: list[str]) -> None:
+    _write_project(root)
+    manifest = root / "bruegel.toml"
+    text = manifest.read_text(encoding="utf-8")
+    text = text.replace('project_id = "sample"', f'project_id = "{project_id}"')
+    text = text.replace(
+        'category_column = "gene"',
+        'category_column = "gene"\ncategory_scaling_group = "transcript-panel"',
+    )
+    manifest.write_text(text, encoding="utf-8")
+    pq.write_table(
+        pa.table(
+            {
+                "y": [float(index) for index in range(len(genes))],
+                "x": [float(index) for index in range(len(genes))],
+                "value": [1.0] * len(genes),
+                "gene": genes,
+            }
+        ),
+        root / "input" / "points.parquet",
+    )
+
+
 @pytest.fixture
 def project_client(tmp_path: Path) -> tuple[TestClient, Path]:
     root = tmp_path / "nested" / "source"
@@ -540,6 +563,28 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
         ],
     )
     assert many_genes.status_code == 200
+
+
+def test_category_scaling_group_aggregates_distinct_overlay_counts(tmp_path: Path) -> None:
+    first = tmp_path / "first"
+    second = tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    _write_category_scaling_project(first, "panel-a", ["ACTB", "ACTB", "EPCAM"])
+    _write_category_scaling_project(second, "panel-b", ["ACTB", "COL1A1", "COL1A1"])
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([tmp_path])))
+    descriptor = client.get("/api/v1/annotations/panel-a").json()
+
+    first_result = client.get(
+        "/api/v1/annotations/panel-a/overlays/parquet_score/categories", params={"q": "ACTB"}
+    )
+    second_result = client.get(
+        "/api/v1/annotations/panel-b/overlays/parquet_score/categories", params={"q": "ACTB"}
+    )
+
+    assert first_result.json()["categories"] == [{"name": "ACTB", "count": 2, "scaling_count": 3}]
+    assert second_result.json()["categories"] == [{"name": "ACTB", "count": 1, "scaling_count": 3}]
+    assert descriptor["overlays"][1]["category_scaling_required"] is True
 
 
 def test_same_file_overlay_selectors_have_distinct_cache_and_etag(

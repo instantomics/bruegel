@@ -38,6 +38,9 @@ import {
 import {
   loadProfileViewPreferences,
   loadOverlayViewStates,
+  mergeRestoredOverlayCategories,
+  refreshRestoredOverlayCategories,
+  restoredGeneNames,
   saveProfileViewPreferences,
   saveOverlayViewStates
 } from "./viewPreferences";
@@ -270,6 +273,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
   const [overlayViewStates, setOverlayViewStates] = useState<OverlayViewStates>({});
   const [overlayPreferencesReady, setOverlayPreferencesReady] = useState(false);
+  const [pendingOverlayScaling, setPendingOverlayScaling] = useState<Set<string>>(new Set());
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [drawMode, setDrawMode] = useState<GeometryKind | null>(null);
   const [lassoMode, setLassoMode] = useState(false);
@@ -309,6 +313,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   useEffect(() => {
     let active = true;
+    const controller = new AbortController();
     setOverlayPreferencesReady(false);
     (descriptor ? getDirectView(descriptor) : getProject(projectId))
       .then(async (detail) => {
@@ -322,6 +327,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         if (!active) return;
         const restoredOverlayStates = loadOverlayViewStates(detail);
+        const scalingRefreshes = detail.overlays.flatMap((overlay) => {
+          const state = restoredOverlayStates[overlay.overlay_id];
+          const names = state ? restoredGeneNames(state) : [];
+          return overlay.category_scaling_required && overlay.category_search_url && names.length > 0
+            ? [{ overlay, names }]
+            : [];
+        });
         const profilePreferences = loadProfileViewPreferences(detail);
         setProject(detail);
         setDocuments(groups);
@@ -351,16 +363,48 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setFillEmptyRegionType(null);
         setExpressionViewStates(initialExpressionViewStates(detail));
         setOverlayViewStates(restoredOverlayStates);
-        setOverlayPreferencesReady(true);
+        setPendingOverlayScaling(new Set(
+          scalingRefreshes.map(({ overlay }) => overlay.overlay_id)
+        ));
         historiesRef.current = {};
         setHistoryRevision((revision) => revision + 1);
         setActiveGroupId(detail.groups.find((group) => group.editable)?.group_id ?? detail.groups[0]?.group_id ?? null);
+        if (scalingRefreshes.length > 0) {
+          const refreshed = await Promise.all(
+            scalingRefreshes.map(async ({ overlay, names }) => {
+              const categories = await refreshRestoredOverlayCategories(
+                names,
+                async (name) => {
+                  const response = await searchOverlayCategories(
+                    overlay.category_search_url!, name, controller.signal
+                  );
+                  return response.categories.find((category) => category.name === name) ?? null;
+                }
+              );
+              return { overlayId: overlay.overlay_id, names, categories };
+            })
+          );
+          if (!active) return;
+          setOverlayViewStates((current) => {
+            const next = { ...current };
+            for (const refresh of refreshed) {
+              next[refresh.overlayId] = mergeRestoredOverlayCategories(
+                current[refresh.overlayId], refresh.names, refresh.categories
+              );
+            }
+            return next;
+          });
+        }
+        if (!active) return;
+        setPendingOverlayScaling(new Set());
+        setOverlayPreferencesReady(true);
       })
       .catch((error) => {
         if (active) setLoadError(messageFrom(error));
       });
     return () => {
       active = false;
+      controller.abort();
     };
   }, [descriptor, projectId]);
 
@@ -1138,6 +1182,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   if (!project || !documents) return <Loading label={`Opening ${projectId}`} fullPage />;
 
   const rasterPresentation = inferRasterPresentation(project.rasters);
+  const renderableOverlayViewStates = Object.fromEntries(
+    Object.entries(overlayViewStates).map(([overlayId, state]) => [
+      overlayId,
+      pendingOverlayScaling.has(overlayId) ? { groups: [] } : state
+    ])
+  );
   const activeDocument = documents.find((document) => document.spec.group_id === activeGroupId) ?? null;
   const selectedDocument = documents.find((document) => document.spec.group_id === selection?.groupId) ?? null;
   const editableSelectionCount = selections.filter((item) =>
@@ -1680,7 +1730,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               groups={documents}
               layerSettings={layerSettings}
               expressionViewStates={expressionViewStates}
-              overlayViewStates={overlayViewStates}
+              overlayViewStates={renderableOverlayViewStates}
               activeGroupId={activeGroupId}
               drawMode={drawMode}
               drawProperties={drawProperties}

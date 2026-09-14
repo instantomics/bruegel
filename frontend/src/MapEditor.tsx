@@ -24,7 +24,7 @@ import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
 import { enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
-import { autoscaledDotSize } from "./overlaySemantics";
+import { autoscaledCategoryDotSize } from "./overlaySemantics";
 import { fullyContains } from "./profileSemantics";
 import type {
   AnnotationValue,
@@ -193,14 +193,14 @@ function overlayTileUrl(
   tileCoordinate: number[] | null
 ): string | undefined {
   const visibleGroups = (state?.groups ?? []).filter((group) => group.enabled);
-  const allCounts = visibleGroups.flatMap((group) =>
-    group.genes.filter((gene) => gene.enabled).map((gene) => gene.count)
+  const visibleGenes = visibleGroups.flatMap((group) =>
+    group.genes.filter((gene) => gene.enabled)
   );
   const categories = visibleGroups.flatMap((group) =>
     group.genes.filter((gene) => gene.enabled).map((gene) => ({
       ...gene,
       color: group.color,
-      size: autoscaledDotSize(gene.count, allCounts, gene.size)
+      size: autoscaledCategoryDotSize(gene, visibleGenes, gene.size)
     }))
   );
   if (overlay.category_tile_url && categories.length === 0) return undefined;

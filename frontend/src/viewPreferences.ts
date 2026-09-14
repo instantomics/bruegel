@@ -36,12 +36,19 @@ function normalizeGene(value: unknown, groupSize: number): TranscriptGene | null
   )) return null;
   if (gene.enabled !== undefined && typeof gene.enabled !== "boolean") return null;
   if (
+    gene.scaling_count !== undefined &&
+    (typeof gene.scaling_count !== "number" ||
+      !Number.isFinite(gene.scaling_count) ||
+      gene.scaling_count < 0)
+  ) return null;
+  if (
     gene.size !== undefined &&
     (typeof gene.size !== "number" || !Number.isFinite(gene.size) || gene.size < 1 || gene.size > 10)
   ) return null;
   return {
     name: gene.name,
     count: gene.count,
+    ...(gene.scaling_count === undefined ? {} : { scaling_count: gene.scaling_count }),
     enabled: gene.enabled ?? true,
     size: gene.size ?? groupSize
   };
@@ -95,6 +102,54 @@ export function normalizeOverlayViewState(value: unknown): OverlayViewState | nu
   return { groups: normalized };
 }
 
+export function restoredGeneNames(state: OverlayViewState): string[] {
+  return [...new Set(state.groups.flatMap((group) => group.genes.map((gene) => gene.name)))];
+}
+
+export async function refreshRestoredOverlayCategories(
+  restoredNames: Iterable<string>,
+  loadCategory: (name: string) => Promise<OverlayCategory | null>
+): Promise<OverlayCategory[]> {
+  try {
+    const categories = await Promise.all([...new Set(restoredNames)].map(loadCategory));
+    return categories.filter((category): category is OverlayCategory => category !== null);
+  } catch {
+    return [];
+  }
+}
+
+export function mergeRestoredOverlayCategories(
+  current: OverlayViewState,
+  restoredNames: Iterable<string>,
+  categories: OverlayCategory[]
+): OverlayViewState {
+  const restored = new Set(restoredNames);
+  const fresh = new Map(
+    categories
+      .filter((category) => category.scaling_count !== undefined)
+      .map((category) => [category.name, category])
+  );
+  return {
+    groups: current.groups.map((group) => ({
+      ...group,
+      genes: group.genes.flatMap((gene) => {
+        if (!restored.has(gene.name)) return [gene];
+        const category = fresh.get(gene.name);
+        if (!category) return [];
+        return [{
+          name: category.name,
+          count: category.count,
+          ...(category.scaling_count === undefined
+            ? {}
+            : { scaling_count: category.scaling_count }),
+          enabled: gene.enabled,
+          size: gene.size
+        }];
+      })
+    }))
+  };
+}
+
 export function emptyOverlayViewStates(project: ProjectDetail): OverlayViewStates {
   return Object.fromEntries(
     project.overlays.map((overlay) => [overlay.overlay_id, { groups: [] }])
@@ -119,9 +174,29 @@ export function loadOverlayViewStates(project: ProjectDetail): OverlayViewStates
   return empty;
 }
 
+export function persistableOverlayViewStates(states: OverlayViewStates): OverlayViewStates {
+  return Object.fromEntries(
+    Object.entries(states).map(([overlayId, state]) => [
+      overlayId,
+      {
+        groups: state.groups.map((group) => ({
+          ...group,
+          genes: group.genes.map((gene) => {
+            const persisted = { ...gene };
+            delete persisted.scaling_count;
+            return persisted;
+          })
+        }))
+      }
+    ])
+  );
+}
+
 export function saveOverlayViewStates(projectId: string, states: OverlayViewStates): void {
   try {
-    window.localStorage.setItem(preferenceKey(projectId), JSON.stringify(states));
+    window.localStorage.setItem(
+      preferenceKey(projectId), JSON.stringify(persistableOverlayViewStates(states))
+    );
   } catch {
     // Annotation must remain usable when storage is disabled or full.
   }

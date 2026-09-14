@@ -15,6 +15,19 @@ export const ANNOTATION_PALETTE = [
   "#8f6bb3"
 ];
 
+const NAMED_CELL_TYPE_COLORS: Record<string, string> = {
+  "Hepatocytes": "#59a14f",
+  "Endothelial cells": "#4e79a7",
+  "Hepatic stellate cells": "#e15759",
+  "Kupffer cells": "#76b7b2",
+  "Monocytes/macrophages": "#b07aa1",
+  "T/NK cells": "#edc949",
+  "B cells": "#f28e2b",
+  "Cholangiocytes": "#ff9da7",
+  "Dendritic cells": "#9c755f",
+  "Neutrophils": "#d37295"
+};
+
 export function cellTypeChoices(spec: VectorGroupSpec): string[] {
   const field = spec.fields.find((item) => item.name === "cell_type");
   return (field?.choices ?? []).filter((value): value is string => typeof value === "string");
@@ -26,6 +39,9 @@ export function emptyRegionTypeChoices(spec: VectorGroupSpec): string[] {
 }
 
 export function cellTypeColor(spec: VectorGroupSpec, value: unknown): string {
+  if (typeof value === "string" && NAMED_CELL_TYPE_COLORS[value]) {
+    return NAMED_CELL_TYPE_COLORS[value];
+  }
   const choices = cellTypeChoices(spec);
   const index = typeof value === "string" ? choices.indexOf(value) : -1;
   return index >= 0 ? ANNOTATION_PALETTE[index % ANNOTATION_PALETTE.length] : spec.color;

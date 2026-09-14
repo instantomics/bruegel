@@ -86,6 +86,7 @@ interface GroupHistory {
 }
 
 const HISTORY_LIMIT = 50;
+const DIRECT_TYPE_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
 
 function routeProjectId(): string | null {
   const route = window.location.pathname.slice(basePath.length);
@@ -766,6 +767,27 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             if (selections.length > 0) mapEditorRef.current?.classifySelected(value);
             else setDefaultCellType(value);
           }
+        }
+        return;
+      }
+      if (
+        isProfile &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey &&
+        DIRECT_TYPE_KEYS.includes(event.key) &&
+        selections.some((item) =>
+          item.groupId === profileDocument?.spec.group_id && (
+            item.properties.annotation_kind === "Cell" ||
+            (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id)
+          )
+        )
+      ) {
+        const choice = cellTypeChoices(profileDocument!.spec)[DIRECT_TYPE_KEYS.indexOf(event.key)];
+        if (choice) {
+          event.preventDefault();
+          mapEditorRef.current?.classifySelected(choice);
         }
         return;
       }
@@ -2206,7 +2228,7 @@ function ProfileInspector({
       <section className="profile-classification">
         <div className="profile-section-heading">
           <h3>Cell type</h3>
-          <span><kbd>T</kbd> index <kbd>Enter</kbd></span>
+          <span><kbd>1</kbd>–<kbd>9</kbd> <kbd>0</kbd> <kbd>-</kbd> assign</span>
         </div>
         <input
           ref={searchRef}
@@ -2221,6 +2243,7 @@ function ProfileInspector({
         <div className="profile-type-list" role="listbox" aria-label="Cell types">
           {visibleChoices.map((choice, index) => {
             const choiceNumber = choices.indexOf(choice) + 1;
+            const shortcut = DIRECT_TYPE_KEYS[choiceNumber - 1];
             const primary = currentPrimary === choice;
             const eligibleCandidates = classifiableUnits.flatMap((unit, unitIndex) =>
               unit.properties.cell_type === choice ? [] : [candidateSets[unitIndex]]
@@ -2234,10 +2257,11 @@ function ProfileInspector({
                   className="profile-primary-choice"
                   disabled={!classifiable}
                   aria-selected={primary}
+                  aria-keyshortcuts={shortcut}
                   onClick={() => onPrimary(choice)}
                 >
                   <i style={{ backgroundColor: cellTypeColor(document.spec, choice) }} />
-                  <span><strong>{choice}</strong><small>{choiceNumber}</small></span>
+                  <span><strong>{choice}</strong><small>{shortcut ?? choiceNumber}</small></span>
                   {primary && <b aria-label="Primary cell type">Primary</b>}
                 </button>
                 <button

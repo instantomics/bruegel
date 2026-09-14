@@ -1810,20 +1810,20 @@ code,
   line-height: 1.4;
 }
 
-.profile-role-choice {
+.profile-kind-choice {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto auto;
-  gap: 7px;
-  align-items: center;
+  gap: 5px;
   margin-top: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--pt-border, #d9dde2);
 }
 
-.profile-role-choice > span {
-  color: #7b5518;
+.profile-kind-choice > span {
+  color: var(--pt-text-muted, #68717d);
   font-size: 11px;
 }
+
+.profile-kind-choice select { min-height: 34px; }
 
 .profile-section-heading {
   display: flex;
@@ -1859,20 +1859,6 @@ code,
 
 .profile-empty-regions select {
   min-height: 34px;
-}
-
-.profile-empty-regions > small {
-  display: block;
-  margin-top: 7px;
-  color: var(--pt-text-muted, #68717d);
-  line-height: 1.35;
-}
-
-.empty-region-type {
-  width: auto;
-  min-width: 72px;
-  height: 30px;
-  font-size: 10px;
 }
 
 .profile-type-search {

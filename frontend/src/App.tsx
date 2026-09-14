@@ -514,15 +514,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
 
-  async function addNucleusProposals(
-    extent: [number, number, number, number] | null,
-    proposalInstanceIds?: string[]
-  ): Promise<void> {
+  async function transferNucleusProposals(proposalInstanceIds: string[]): Promise<void> {
     const profile = project?.annotation_profile;
     const target = profileDocument;
     const proposals = nucleusProposalDocument;
-    if (!project || !profile?.accept_nucleus_proposals_url || !target || !proposals || !extent) return;
-    if (proposalInstanceIds && proposalInstanceIds.length === 0) return;
+    if (!project || !profile?.accept_nucleus_proposals_url || !target || !proposals) return;
+    if (proposalInstanceIds.length === 0) return;
     if (target.status !== "clean") {
       setNucleusProposalState({
         pending: false,
@@ -537,7 +534,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         profile.accept_nucleus_proposals_url,
         target.payload.revision,
         proposals.payload.revision,
-        extent,
+        project.coordinate_extent,
         project.csrf_token,
         proposalInstanceIds
       );
@@ -547,21 +544,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (!latest || latest.version !== target.version || latest.status !== "clean") {
         await loadConflict(
           target.spec.group_id,
-          "Cellpose proposals were accepted while the annotation draft was being edited"
+          "Cellpose proposals were transferred while the annotation draft was being edited"
         );
         setNucleusProposalState({
           pending: false,
-          message: "The draft changed while Cellpose proposals were being added. Resolve the conflict before continuing.",
+          message: "The draft changed while Cellpose proposals were being transferred. Resolve the conflict before continuing.",
           error: true
         });
         return;
       }
       const skipped = result.skipped_occupied + result.skipped_overlap + result.skipped_empty;
-      const selectedTransfer = proposalInstanceIds !== undefined;
       if (result.added === 0) {
         setNucleusProposalState({
           pending: false,
-          message: `No ${selectedTransfer ? "selected " : ""}nuclei added${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+          message: `No selected proposals transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
           error: false
         });
         return;
@@ -593,10 +589,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ) ?? null;
       documentsRef.current = next;
       setDocuments(next);
-      if (selectedTransfer) mapEditorRef.current?.clearSelection();
+      mapEditorRef.current?.clearSelection();
       setNucleusProposalState({
         pending: false,
-        message: `${result.added} ${selectedTransfer ? "selected " : ""}nuclei added${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+        message: `${result.added} selected ${result.added === 1 ? "proposal" : "proposals"} transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
         error: false
       });
     } catch (error) {
@@ -1471,17 +1467,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ><ToolIcon name="nucleus" />Nucleus</Button>
                 {emptyRegionTypes.length > 0 && (
                   <>
-                    <select
-                      className="pt-input empty-region-type"
-                      value={emptyRegionType ?? ""}
-                      aria-label="Empty region type"
-                      onChange={(event) => {
-                        setEmptyRegionType(event.target.value);
-                        if (fillEmptyRegionType) setFillEmptyRegionType(event.target.value);
-                      }}
-                    >
-                      {emptyRegionTypes.map((value) => <option value={value} key={value}>{value}</option>)}
-                    </select>
                     <Button
                       active={annotationMode === "empty"}
                       title="Draw an empty-region polygon (E)"
@@ -1784,17 +1769,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onToggleCandidate={(value) => mapEditorRef.current?.toggleSelectedCandidate(value)}
               onClearCandidates={() => mapEditorRef.current?.clearSelectedCandidates()}
               onKind={(kind) => {
-                mapEditorRef.current?.setFocusedProfileKind(kind);
-                if (kind === "Empty" && emptyRegionType) {
-                  mapEditorRef.current?.updateSelectedProperty(
-                    "empty_region_type",
-                    emptyRegionType,
-                    profileDocument.spec.group_id
-                  );
-                }
+                mapEditorRef.current?.setFocusedProfileKind(kind, emptyRegionType);
               }}
               onEmptyRegionType={(value) => {
                 setEmptyRegionType(value);
+                if (fillEmptyRegionType) setFillEmptyRegionType(value);
                 if (selections.some((item) => item.properties.annotation_kind === "Empty")) {
                   mapEditorRef.current?.updateSelectedProperty(
                     "empty_region_type",
@@ -1819,11 +1798,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 setSplitNucleusMode(!splitNucleusMode);
                 setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
                }}
-               onAddNuclei={() => void addNucleusProposals(mapEditorRef.current?.getViewportExtent() ?? null)}
-               onAddSelectedNuclei={() => void addNucleusProposals(
-                 project.coordinate_extent,
-                 selectedProposalInstanceIds
-               )}
+               onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
             />
           ) : selections.length > 1 ? (
             <BulkInspector
@@ -2012,7 +1987,6 @@ function ProfileInspector({
   onVertexDelete,
   onPolygonOperation,
   onSplitNucleus,
-  onAddNuclei,
   onAddSelectedNuclei
 }: {
   document: GroupDocument;
@@ -2047,7 +2021,6 @@ function ProfileInspector({
   onVertexDelete: () => void;
   onPolygonOperation: (operation: PolygonOperation) => void;
   onSplitNucleus: () => void;
-  onAddNuclei: () => void;
   onAddSelectedNuclei: () => void;
 }) {
   const [query, setQuery] = useState("");
@@ -2122,13 +2095,22 @@ function ProfileInspector({
       <section className="profile-target" aria-label="Classification target">
         <span>Target</span><strong>{target}</strong>
         {focused && <small>Editing geometry {focused.id}</small>}
-        {focused && !["Cell", "Nucleus", "Empty"].includes(String(focused.properties.annotation_kind ?? "")) && (
-          <div className="profile-role-choice">
-            <span>Choose its role before classification</span>
-            <Button onClick={() => onKind("Cell")}>Cell</Button>
-            <Button onClick={() => onKind("Nucleus")}>Nucleus</Button>
-            {emptyRegionTypes.length > 0 && <Button onClick={() => onKind("Empty")}>Empty</Button>}
-          </div>
+        {focused && (
+          <label className="profile-kind-choice">
+            <span>Annotation kind</span>
+            <select
+              className="pt-input"
+              aria-label="Annotation kind"
+              value={String(focused.properties.annotation_kind ?? "")}
+              disabled={!document.spec.editable || document.status === "conflict"}
+              onChange={(event) => onKind(event.target.value as "Cell" | "Nucleus" | "Empty")}
+            >
+              <option value="" disabled>Choose kind</option>
+              <option value="Cell">Cell</option>
+              <option value="Nucleus">Nucleus</option>
+              {emptyRegionTypes.length > 0 && <option value="Empty">Empty</option>}
+            </select>
+          </label>
         )}
         {!classifiable && standaloneNuclei.length > 0 && (
           <p>Standalone nuclei cannot imply a cell identity.</p>
@@ -2145,6 +2127,7 @@ function ProfileInspector({
             <span>{emptyRegions.length > 0 ? "Selected subtype" : "Next subtype"}</span>
             <select
               className="pt-input"
+              aria-label="Empty region subtype"
               value={
                 emptyRegions.length === 1 && typeof emptyRegions[0].properties.empty_region_type === "string"
                   ? emptyRegions[0].properties.empty_region_type as string
@@ -2155,7 +2138,6 @@ function ProfileInspector({
               {emptyRegionTypes.map((value) => <option value={value} key={value}>{value}</option>)}
             </select>
           </label>
-          <small>Draw Empty polygons or use Fill empty for a completely enclosed gap.</small>
         </section>
       )}
 
@@ -2225,16 +2207,10 @@ function ProfileInspector({
              onClick={onAddSelectedNuclei}
            >
              {nucleusProposalPending
-               ? "Adding nuclei..."
-               : `Transfer selected proposals${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
+               ? "Transferring..."
+               : `Transfer selected${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
            </Button>
-           <Button
-            disabled={!nucleusProposalsAvailable || nucleusProposalPending}
-            onClick={onAddNuclei}
-          >
-            {nucleusProposalPending ? "Adding nuclei..." : "Add Cellpose nuclei in view"}
-          </Button>
-          {!nucleusProposalsAvailable && <small>No Cellpose proposals are available yet.</small>}
+           {!nucleusProposalsAvailable && <small>No Cellpose proposals are available yet.</small>}
           {nucleusProposalMessage && (
             <small className={nucleusProposalError ? "warning-text" : ""}>{nucleusProposalMessage}</small>
           )}
@@ -2284,7 +2260,6 @@ function ProfileInspector({
           <Button active={lineWeight === "standard"} onClick={() => onLineWeight("standard")}>Standard</Button>
           <Button active={lineWeight === "bold"} onClick={() => onLineWeight("bold")}>Bold</Button>
         </div>
-        <small>Cells use solid outlines; nuclei use dashed outlines.</small>
       </section>
     </div>
   );

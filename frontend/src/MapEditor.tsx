@@ -90,7 +90,10 @@ export interface MapEditorHandle {
   classifySelected: (value: string | null) => void;
   toggleSelectedCandidate: (value: string) => void;
   clearSelectedCandidates: () => void;
-  setFocusedProfileKind: (kind: "Cell" | "Nucleus" | "Empty") => void;
+  setFocusedProfileKind: (
+    kind: "Cell" | "Nucleus" | "Empty",
+    emptyRegionType: string | null
+  ) => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
   selectFeature: (groupId: string, featureId: string) => void;
   selectFeatures: (
@@ -100,7 +103,6 @@ export interface MapEditorHandle {
   ) => void;
   clearSelection: () => void;
   zoomToSelected: () => void;
-  getViewportExtent: () => [number, number, number, number] | null;
 }
 
 type VectorFeature = OlFeature<Geometry>;
@@ -741,15 +743,22 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     clearSelectedCandidates() {
       applySelectedProfileClassification({ type: "clear_candidates" });
     },
-    setFocusedProfileKind(kind) {
-      const focused = focusedFeatureRef.current;
+    setFocusedProfileKind(kind, emptyRegionType) {
+      const selected = selectedFeatures().filter(
+        (feature) => feature.get("_bruegel_group") === profileGroupId
+      );
+      const focused = focusedFeatureRef.current ?? (selected.length === 1 ? selected[0] : null);
       if (
         !focused ||
         !profileGroupId ||
         focused.get("_bruegel_group") !== profileGroupId ||
         !groupIsEditable(profileGroupId)
       ) return;
-      focused.set("annotation_kind", kind);
+      if (kind === "Empty" && !emptyRegionType) return;
+      focused.setProperties({
+        annotation_kind: kind,
+        empty_region_type: kind === "Empty" ? emptyRegionType : null
+      });
       emitGroup(profileGroupId, true);
     },
     replaceGroup(groupId, geojson) {
@@ -845,19 +854,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         });
       }
     },
-    getViewportExtent() {
-      const map = mapRef.current;
-      const size = map?.getSize();
-      if (!map || !size) return null;
-      const [xmin, ymin, xmax, ymax] = map.getView().calculateExtent(size);
-      const [projectXmin, projectYmin, projectXmax, projectYmax] = project.coordinate_extent;
-      return [
-        Math.max(projectXmin, xmin),
-        Math.max(projectYmin, -ymax),
-        Math.min(projectXmax, xmax),
-        Math.min(projectYmax, -ymin)
-      ];
-    }
   }));
 
   useEffect(() => {

@@ -577,6 +577,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!annotationDocument?.spec.editable || annotationDocument.status === "conflict") return;
     if (isProfile && mode === "body") return;
     if (mode === "empty" && (!isProfile || !emptyRegionType)) return;
+    if (mode === "empty" && reclassify) return;
     const properties: Record<string, AnnotationValue> =
       mode === "nucleus"
         ? isProfile
@@ -758,7 +759,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (["c", "n", ...(isProfile ? ["e"] : ["b"])].includes(key) && annotationDocument) {
         event.preventDefault();
         const mode = key === "c" ? "cell" : key === "n" ? "nucleus" : key === "e" ? "empty" : "body";
-        activateAnnotationMode(mode, event.shiftKey);
+        activateAnnotationMode(mode, mode === "empty" ? false : event.shiftKey);
         return;
       }
       if (!isProfile && /^[0-9]$/.test(key) && annotationDocument) {

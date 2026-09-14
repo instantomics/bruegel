@@ -182,6 +182,7 @@ class VectorGroupConfig(StrictModel):
 class AnnotationProfileConfig(StrictModel):
     type: Literal["cell_nucleus"]
     group_id: str = Field(pattern=_ID_PATTERN)
+    nucleus_proposal_group_id: str | None = Field(default=None, pattern=_ID_PATTERN)
 
 
 def _resolve_field_choices(fields: list[FieldConfig]) -> list[FieldConfig]:
@@ -244,9 +245,7 @@ def _validate_annotation_profile(
     if group is None:
         raise ValueError(f"annotation_profile names unknown group {profile.group_id!r}")
     if not group.editable or group.geometry_types != ["polygon"]:
-        raise ValueError(
-            "cell_nucleus annotation profile group must be editable and polygon-only"
-        )
+        raise ValueError("cell_nucleus annotation profile group must be editable and polygon-only")
     fields = {field.name: field for field in group.fields}
     required_names = {
         "annotation_kind",
@@ -263,10 +262,11 @@ def _validate_annotation_profile(
         annotation_kind.value_type != "str"
         or annotation_kind.multiple
         or not annotation_kind.required
-        or annotation_kind.choices != ["Cell", "Nucleus"]
+        or annotation_kind.choices not in (["Cell", "Nucleus"], ["Cell", "Nucleus", "Empty"])
     ):
         raise ValueError(
-            "annotation_kind must be a required scalar string with choices ['Cell', 'Nucleus']"
+            "annotation_kind must be a required scalar string with choices ['Cell', 'Nucleus'] "
+            "or ['Cell', 'Nucleus', 'Empty']"
         )
     cell_type = fields["cell_type"]
     if (
@@ -289,6 +289,34 @@ def _validate_annotation_profile(
     parent = fields["parent_cell_id"]
     if parent.value_type != "str" or parent.multiple or parent.required or parent.choices:
         raise ValueError("parent_cell_id must be an optional scalar string")
+    if "Empty" in annotation_kind.choices:
+        empty_region_type = fields.get("empty_region_type")
+        if (
+            empty_region_type is None
+            or empty_region_type.value_type != "str"
+            or empty_region_type.multiple
+            or empty_region_type.required
+            or not empty_region_type.choices
+        ):
+            raise ValueError(
+                "profiles with Empty annotations require an optional scalar empty_region_type "
+                "field with choices"
+            )
+    if profile.nucleus_proposal_group_id is None:
+        return
+    proposals = next(
+        (item for item in groups if item.group_id == profile.nucleus_proposal_group_id),
+        None,
+    )
+    if proposals is None:
+        raise ValueError(
+            "annotation_profile names unknown nucleus proposal group "
+            f"{profile.nucleus_proposal_group_id!r}"
+        )
+    if proposals.editable or proposals.geometry_types != ["polygon"]:
+        raise ValueError("cell_nucleus proposal group must be read-only and polygon-only")
+    if proposals.fixed_properties.get("annotation_kind") != "Nucleus":
+        raise ValueError("cell_nucleus proposal group must fix annotation_kind to 'Nucleus'")
 
 
 class ProjectConfig(StrictModel):

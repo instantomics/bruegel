@@ -31,6 +31,7 @@ def _annotation(
     cell_type: str | None = None,
     candidates: list[str] | None = None,
     parent: str | None = None,
+    empty_region_type: str | None = None,
 ) -> VectorAnnotation:
     return VectorAnnotation(
         geometry,
@@ -40,6 +41,7 @@ def _annotation(
             "cell_type": cell_type,
             "cell_type_candidates": candidates or [],
             "parent_cell_id": parent,
+            "empty_region_type": empty_region_type,
         },
     )
 
@@ -73,6 +75,7 @@ coordinate_extent = [0.0, 0.0, 16.0, 16.0]
 [projects.annotation_profile]
 type = "cell_nucleus"
 group_id = "annotations"
+nucleus_proposal_group_id = "cellpose_nuclei"
 
 [[projects.rasters]]
 raster_id = "image"
@@ -90,7 +93,7 @@ reviewed_value = "reviewed"
 [[projects.groups.fields]]
 name = "annotation_kind"
 value_type = "str"
-choices = ["Cell", "Nucleus"]
+choices = ["Cell", "Nucleus", "Empty"]
 required = true
 
 [[projects.groups.fields]]
@@ -108,6 +111,21 @@ default = []
 [[projects.groups.fields]]
 name = "parent_cell_id"
 value_type = "str"
+
+[[projects.groups.fields]]
+name = "empty_region_type"
+value_type = "str"
+choices = ["Vein", "Air", "Other"]
+
+[[projects.groups]]
+group_id = "cellpose_nuclei"
+geometry_types = ["polygon"]
+editable = false
+reviewed_path = "output/profile/cellpose-nuclei.geojson"
+visible = false
+
+[projects.groups.fixed_properties]
+annotation_kind = "Nucleus"
 """.strip()
         + "\n",
         encoding="utf-8",
@@ -143,6 +161,10 @@ def test_profile_manifest_resolves_choices_and_exposes_opt_in_descriptor(tmp_pat
     assert body["annotation_profile"] == {
         "type": "cell_nucleus",
         "group_id": "annotations",
+        "nucleus_proposal_group_id": "cellpose_nuclei",
+        "accept_nucleus_proposals_url": (
+            "/api/v1/annotations/profile/groups/annotations/nucleus-proposals/accept"
+        ),
     }
     assert body["groups"][0]["fields"][2]["multiple"] is True
     assert body["groups"][0]["fields"][2]["choices"] == ["Alpha", "Beta", "Other"]
@@ -236,6 +258,31 @@ def test_reconciliation_uses_full_containment_smallest_parent_and_syncs_classifi
     assert standalone.properties["cell_type_candidates"] == []
 
 
+def test_empty_regions_require_a_subtype_and_cannot_imply_cell_identity():
+    empty = _annotation(
+        "vein",
+        "Empty",
+        _polygon(0, 0, 4, 4),
+        cell_type="Alpha",
+        candidates=["Beta"],
+        parent="cell",
+        empty_region_type="Vein",
+    )
+    reconciled = reconcile_cell_nucleus_annotations([empty]).annotations
+    assert reconciled[0].properties == {
+        "annotation_kind": "Empty",
+        "cell_type": None,
+        "cell_type_candidates": [],
+        "parent_cell_id": None,
+        "empty_region_type": "Vein",
+    }
+    validate_cell_nucleus_annotations(reconciled, final=True)
+
+    missing_subtype = _annotation("gap", "Empty", _polygon(5, 5, 6, 6))
+    with pytest.raises(ValueError, match="requires empty_region_type"):
+        validate_cell_nucleus_annotations([missing_subtype])
+
+
 def test_profile_invariants_reject_primary_candidate_overlap_and_tie_break_by_id():
     cell_b = _annotation("cell-b", "Cell", _polygon(0, 0, 5, 5), cell_type="Alpha")
     cell_a = _annotation("cell-a", "Cell", _polygon(0, 0, 5, 5), cell_type="Alpha")
@@ -274,12 +321,14 @@ def test_legacy_profile_upgrade_preserves_geometry_without_guessing_missing_role
         "cell_type": None,
         "cell_type_candidates": [],
         "parent_cell_id": None,
+        "empty_region_type": None,
     }
     assert upgraded[1].properties == {
         "annotation_kind": None,
         "cell_type": None,
         "cell_type_candidates": [],
         "parent_cell_id": None,
+        "empty_region_type": None,
     }
 
     known = VectorAnnotation(
@@ -381,3 +430,172 @@ def test_profile_server_allows_drafts_enforces_final_cells_and_preserves_failed_
     final_by_id = {item["id"]: item for item in final["features"]}
     assert final_by_id["nucleus"]["properties"]["cell_type_candidates"] == ["Beta"]
     assert final_by_id["standalone"]["properties"]["parent_cell_id"] is None
+
+
+def test_profile_accepts_viewport_proposals_without_filling_occupied_cells(tmp_path: Path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    proposals = [
+        _annotation("occupied", "Nucleus", _polygon(4, 4, 5, 5)),
+        _annotation("overlap", "Nucleus", _polygon(1, 1, 2, 2)),
+        _annotation("empty-cell", "Nucleus", _polygon(10, 1, 11, 2)),
+        _annotation("standalone", "Nucleus", _polygon(6, 10, 7, 11)),
+        _annotation("outside", "Nucleus", _polygon(14, 14, 15, 15)),
+    ]
+    proposal_path = root / "output/profile/cellpose-nuclei.geojson"
+    proposal_path.parent.mkdir(parents=True)
+    proposal_path.write_text(
+        json.dumps(
+            {"type": "FeatureCollection", "features": [_feature(item) for item in proposals]}
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    current = client.get(url).json()
+    proposal_group = client.get("/api/v1/annotations/profile/groups/cellpose_nuclei").json()
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+    initial = [
+        _annotation("occupied-cell", "Cell", _polygon(0, 0, 8, 8), cell_type="Alpha"),
+        _annotation("existing", "Nucleus", _polygon(1, 1, 2, 2)),
+        _annotation("empty", "Cell", _polygon(8, 0, 13, 6), cell_type="Beta"),
+        _annotation(
+            "vein",
+            "Empty",
+            _polygon(5, 9, 8, 12),
+            empty_region_type="Vein",
+        ),
+    ]
+    saved = client.put(
+        url,
+        json={
+            "geojson": {
+                "type": "FeatureCollection",
+                "features": [_feature(item) for item in initial],
+            }
+        },
+        headers={"If-Match": current["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    accepted = client.post(
+        url + "/nucleus-proposals/accept",
+        json={
+            "proposal_revision": proposal_group["revision"],
+            "viewport_extent": [0.0, 0.0, 14.0, 14.0],
+        },
+        headers={"If-Match": saved.json()["revision"], "X-Bruegel-CSRF": csrf},
+    )
+
+    assert accepted.status_code == 200, accepted.text
+    assert {
+        key: accepted.json()[key]
+        for key in (
+            "added",
+            "skipped_occupied",
+            "skipped_overlap",
+            "skipped_empty",
+            "skipped_outside_viewport",
+        )
+    } == {
+        "added": 1,
+        "skipped_occupied": 1,
+        "skipped_overlap": 1,
+        "skipped_empty": 1,
+        "skipped_outside_viewport": 1,
+    }
+    nuclei = [
+        item
+        for item in accepted.json()["geojson"]["features"]
+        if item["properties"]["annotation_kind"] == "Nucleus"
+    ]
+    assert len(nuclei) == 2
+    assert {
+        item["properties"]["parent_cell_id"] for item in nuclei if item["id"] != "existing"
+    } == {"empty"}
+
+
+def test_noop_proposal_acceptance_does_not_create_a_draft(tmp_path: Path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    proposal_path = root / "output/profile/cellpose-nuclei.geojson"
+    proposal_path.parent.mkdir(parents=True)
+    proposal_path.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [_feature(_annotation("outside", "Nucleus", _polygon(10, 10, 11, 11)))],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(create_annotation_app([root]))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    current = client.get(url).json()
+    proposal_group = client.get("/api/v1/annotations/profile/groups/cellpose_nuclei").json()
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+
+    response = client.post(
+        url + "/nucleus-proposals/accept",
+        json={
+            "proposal_revision": proposal_group["revision"],
+            "viewport_extent": [0.0, 0.0, 2.0, 2.0],
+        },
+        headers={"If-Match": current["revision"], "X-Bruegel-CSRF": csrf},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["added"] == 0
+    assert not (root / "output/profile/draft.geojson").exists()
+    assert client.get(url).json()["origin"] == "empty"
+
+
+def test_central_color_profiles_are_revision_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    library_path = tmp_path / "preferences/color_profiles.json"
+    monkeypatch.setenv("BRUEGEL_COLOR_PROFILES_PATH", str(library_path))
+    client = TestClient(create_annotation_app([root]))
+    dashboard = client.get("/api/v1/annotations").json()
+    headers = {"X-Bruegel-CSRF": dashboard["csrf_token"]}
+    initial = client.get("/api/v1/color-profiles").json()
+
+    saved = client.put(
+        "/api/v1/color-profiles/Liver panel",
+        headers={**headers, "If-Match": f'"{initial["revision"]}"'},
+        json={
+            "groups": [
+                {
+                    "name": "Kupffer",
+                    "color": "#4e79a7",
+                    "size": 4.5,
+                    "enabled": True,
+                    "genes": [
+                        {"name": "Clec4f", "enabled": True},
+                        {"name": "Lrat", "enabled": False},
+                    ],
+                }
+            ]
+        },
+    )
+    assert saved.status_code == 200
+    assert saved.json()["profiles"][0]["name"] == "Liver panel"
+    assert library_path.is_file()
+
+    stale = client.delete(
+        "/api/v1/color-profiles/Liver panel",
+        headers={**headers, "If-Match": f'"{initial["revision"]}"'},
+    )
+    assert stale.status_code == 412
+    assert stale.json()["error"]["code"] == "color_profiles_changed"
+
+    deleted = client.delete(
+        "/api/v1/color-profiles/Liver panel",
+        headers={**headers, "If-Match": f'"{saved.json()["revision"]}"'},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["profiles"] == []

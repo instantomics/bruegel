@@ -38,6 +38,7 @@ def upgrade_legacy_cell_nucleus_annotations(
             properties["cell_type"] = None
         properties.setdefault("cell_type_candidates", [])
         properties.setdefault("parent_cell_id", None)
+        properties.setdefault("empty_region_type", None)
         properties.pop("review_status", None)
         upgraded.append(VectorAnnotation(annotation.geometry, annotation.instance_id, properties))
     return tuple(upgraded)
@@ -59,7 +60,9 @@ def reconcile_cell_nucleus_annotations(
         kind = properties.get("annotation_kind")
         if kind == "Cell":
             properties["parent_cell_id"] = None
+            properties["empty_region_type"] = None
         elif kind == "Nucleus":
+            properties["empty_region_type"] = None
             containing = sorted(
                 (cell for cell in cells if cell.geometry.covers(annotation.geometry)),
                 key=lambda cell: (cell.geometry.area, cell.instance_id),
@@ -87,6 +90,7 @@ def reconcile_cell_nucleus_annotations(
                 properties["cell_type_candidates"] = []
         elif kind is None:
             properties["parent_cell_id"] = None
+            properties["empty_region_type"] = None
             candidates = properties.get("cell_type_candidates")
             candidate_values = list(candidates) if isinstance(candidates, list) else []
             primary = properties.get("cell_type")
@@ -115,9 +119,30 @@ def validate_cell_nucleus_annotations(
         kind = properties.get("annotation_kind")
         if kind is None and not final:
             continue
-        if kind not in {"Cell", "Nucleus"}:
+        if kind not in {"Cell", "Nucleus", "Empty"}:
             raise ValueError(
-                f"Annotation {annotation.instance_id!r} must have annotation_kind Cell or Nucleus"
+                f"Annotation {annotation.instance_id!r} must have annotation_kind Cell, Nucleus, or Empty"
+            )
+        empty_region_type = properties.get("empty_region_type")
+        if kind == "Empty":
+            if not isinstance(empty_region_type, str) or not empty_region_type.strip():
+                raise ValueError(
+                    f"Empty annotation {annotation.instance_id!r} requires empty_region_type"
+                )
+            if properties.get("parent_cell_id") is not None:
+                raise ValueError(
+                    f"Empty annotation {annotation.instance_id!r} cannot have parent_cell_id"
+                )
+            if properties.get("cell_type") is not None or properties.get(
+                "cell_type_candidates"
+            ) not in (None, []):
+                raise ValueError(
+                    f"Empty annotation {annotation.instance_id!r} cannot imply cell identity"
+                )
+            continue
+        if empty_region_type is not None:
+            raise ValueError(
+                f"{kind} annotation {annotation.instance_id!r} cannot have empty_region_type"
             )
         primary = properties.get("cell_type")
         candidates = properties.get("cell_type_candidates")

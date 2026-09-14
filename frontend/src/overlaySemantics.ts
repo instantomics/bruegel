@@ -1,0 +1,18 @@
+export function autoscaledDotSize(
+  count: number,
+  allCounts: number[],
+  baseSize: number
+): number {
+  const positive = allCounts.filter((value) => Number.isFinite(value) && value > 0).sort((a, b) => a - b);
+  if (!Number.isFinite(count) || count <= 0 || positive.length < 2) return clampSize(baseSize);
+  const middle = Math.floor(positive.length / 2);
+  const median = positive.length % 2
+    ? positive[middle]
+    : Math.sqrt(positive[middle - 1] * positive[middle]);
+  const multiplier = Math.min(2.5, Math.max(0.65, Math.sqrt(median / count)));
+  return clampSize(Math.round(baseSize * multiplier * 2) / 2);
+}
+
+function clampSize(value: number): number {
+  return Math.min(10, Math.max(1, value));
+}

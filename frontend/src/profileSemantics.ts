@@ -92,6 +92,7 @@ export function reconcileCellNucleusGeoJson(
     const properties = feature.properties;
     if (properties.annotation_kind === "Cell") {
       properties.parent_cell_id = null;
+      properties.empty_region_type = null;
       properties.cell_type_candidates = stringArray(properties.cell_type_candidates);
       if (properties.cell_type !== null && properties.cell_type !== undefined) {
         properties.cell_type_candidates = stringArray(properties.cell_type_candidates).filter(
@@ -113,6 +114,7 @@ export function reconcileCellNucleusGeoJson(
       properties.cell_type_candidates = [];
       continue;
     }
+    properties.empty_region_type = null;
     const containing = cells
       .filter((cell) => fullyContains(cell.geometry, feature.geometry))
       .sort((left, right) => geometryArea(left.geometry) - geometryArea(right.geometry) || compareIds(featureId(left), featureId(right)));

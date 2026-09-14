@@ -22,7 +22,9 @@ from fastapi import FastAPI, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from shapely.geometry import box
+from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .annotation_profiles import (
@@ -201,6 +203,8 @@ class ExpressionSearchResponse(ApiModel):
 class AnnotationProfileDescriptor(ApiModel):
     type: Literal["cell_nucleus"]
     group_id: str
+    nucleus_proposal_group_id: str | None = None
+    accept_nucleus_proposals_url: str | None = None
 
 
 class ProjectDescriptor(ApiModel):
@@ -250,6 +254,46 @@ class GroupWriteResponse(ApiModel):
     revision: str
     geojson: dict[str, Any]
     diagnostics: list[AnnotationDiagnostic]
+
+
+class NucleusProposalAcceptRequest(ApiModel):
+    proposal_revision: str = Field(min_length=1)
+    viewport_extent: list[float] = Field(min_length=4, max_length=4)
+
+
+class NucleusProposalAcceptResponse(GroupWriteResponse):
+    added: int
+    skipped_occupied: int
+    skipped_overlap: int
+    skipped_empty: int
+    skipped_outside_viewport: int
+
+
+class ColorProfileGene(ApiModel):
+    name: str = Field(min_length=1, max_length=256)
+    enabled: bool
+
+
+class ColorProfileGroup(ApiModel):
+    name: str = Field(min_length=1, max_length=80)
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    size: float = Field(ge=1, le=10)
+    enabled: bool
+    genes: list[ColorProfileGene] = Field(max_length=_MAX_SELECTED_CATEGORIES)
+
+
+class ColorProfile(ApiModel):
+    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$")
+    groups: list[ColorProfileGroup] = Field(max_length=_MAX_SELECTED_CATEGORIES)
+
+
+class ColorProfileLibrary(ApiModel):
+    revision: str
+    profiles: list[ColorProfile]
+
+
+class ColorProfilePutRequest(ApiModel):
+    groups: list[ColorProfileGroup] = Field(max_length=_MAX_SELECTED_CATEGORIES)
 
 
 class ExportResponse(ApiModel):
@@ -359,6 +403,156 @@ class FilesystemGroupStore:
                 raise BackendError("annotation_invalid", str(error), status_code=422) from error
             saved = self.current(project, group)
             return _CurrentGroup(saved.payload, "draft", saved.revision, saved.diagnostics)
+
+    def accept_nucleus_proposals(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        proposals: ResolvedVectorGroup,
+        *,
+        expected_revision: str,
+        proposal_revision: str,
+        viewport_extent: list[float],
+    ) -> tuple[_CurrentGroup, dict[str, int]]:
+        if not group.config.editable or group.draft_path is None:
+            raise BackendError(
+                "annotation_group_read_only",
+                f"Annotation group {group.config.group_id!r} is read-only.",
+                status_code=409,
+            )
+        xmin, ymin, xmax, ymax = viewport_extent
+        if (
+            not all(math.isfinite(value) for value in viewport_extent)
+            or xmin >= xmax
+            or ymin >= ymax
+        ):
+            raise BackendError(
+                "viewport_invalid",
+                "Viewport extent must contain finite [xmin, ymin, xmax, ymax] bounds.",
+                status_code=422,
+            )
+        project_xmin, project_ymin, project_xmax, project_ymax = project.config.coordinate_extent
+        clipped = (
+            max(xmin, project_xmin),
+            max(ymin, project_ymin),
+            min(xmax, project_xmax),
+            min(ymax, project_ymax),
+        )
+        if clipped[0] >= clipped[2] or clipped[1] >= clipped[3]:
+            raise BackendError(
+                "viewport_invalid", "Viewport does not intersect the project.", status_code=422
+            )
+        viewport = box(*clipped)
+
+        with self._project_lock(project):
+            current = self.current(project, group)
+            proposal_group = self.current(project, proposals)
+            self._check_revision(group, expected_revision, current.revision)
+            self._check_revision(proposals, proposal_revision, proposal_group.revision)
+            normalized = self._normalize(project, group, current.payload, require_complete=False)
+            proposal_annotations = self._normalize(
+                project, proposals, proposal_group.payload, require_complete=False
+            ).annotations
+            cells = tuple(
+                annotation
+                for annotation in normalized.annotations
+                if annotation.properties.get("annotation_kind") == "Cell"
+            )
+            nuclei = tuple(
+                annotation
+                for annotation in normalized.annotations
+                if annotation.properties.get("annotation_kind") == "Nucleus"
+            )
+            empty_regions = tuple(
+                annotation
+                for annotation in normalized.annotations
+                if annotation.properties.get("annotation_kind") == "Empty"
+            )
+            cell_tree = STRtree([item.geometry for item in cells]) if cells else None
+            nucleus_tree = STRtree([item.geometry for item in nuclei]) if nuclei else None
+            empty_tree = (
+                STRtree([item.geometry for item in empty_regions]) if empty_regions else None
+            )
+            added_nuclei: list[VectorAnnotation] = []
+            occupied = {
+                str(annotation.properties["parent_cell_id"])
+                for annotation in nuclei
+                if annotation.properties.get("parent_cell_id")
+            }
+            accepted = list(normalized.annotations)
+            counts = {
+                "added": 0,
+                "skipped_occupied": 0,
+                "skipped_overlap": 0,
+                "skipped_empty": 0,
+                "skipped_outside_viewport": 0,
+            }
+            for proposal in sorted(proposal_annotations, key=lambda item: item.instance_id):
+                if not viewport.covers(proposal.geometry):
+                    counts["skipped_outside_viewport"] += 1
+                    continue
+                if (
+                    nucleus_tree is not None
+                    and nucleus_tree.query(proposal.geometry, predicate="intersects").size > 0
+                ) or any(
+                    proposal.geometry.intersects(nucleus.geometry) for nucleus in added_nuclei
+                ):
+                    counts["skipped_overlap"] += 1
+                    continue
+                if (
+                    empty_tree is not None
+                    and empty_tree.query(proposal.geometry, predicate="intersects").size > 0
+                ):
+                    counts["skipped_empty"] += 1
+                    continue
+                containing = sorted(
+                    (
+                        cells[int(index)]
+                        for index in (
+                            cell_tree.query(proposal.geometry) if cell_tree is not None else []
+                        )
+                        if cells[int(index)].geometry.covers(proposal.geometry)
+                    ),
+                    key=lambda cell: (cell.geometry.area, cell.instance_id),
+                )
+                parent_id = containing[0].instance_id if containing else None
+                if parent_id is not None and parent_id in occupied:
+                    counts["skipped_occupied"] += 1
+                    continue
+                identifier = f"annotation-{secrets.token_hex(16)}"
+                candidate = VectorAnnotation(
+                    proposal.geometry,
+                    identifier,
+                    {
+                        "annotation_kind": "Nucleus",
+                        "cell_type": None,
+                        "cell_type_candidates": [],
+                        "parent_cell_id": parent_id,
+                    },
+                )
+                accepted.append(candidate)
+                added_nuclei.append(candidate)
+                if parent_id is not None:
+                    occupied.add(parent_id)
+                counts["added"] += 1
+
+            if counts["added"] == 0:
+                return current, counts
+            try:
+                reconciled = reconcile_cell_nucleus_annotations(accepted).annotations
+                _assert_runtime_path(project, group.draft_path)
+                write_annotations_geojson(
+                    reconciled,
+                    group.draft_path,
+                    fields=group.fields,
+                    fixed_properties=group.config.fixed_properties,
+                    require_complete=False,
+                    geometry_types=group.config.geometry_types,
+                )
+            except (TypeError, ValueError, OSError) as error:
+                raise BackendError("annotation_invalid", str(error), status_code=422) from error
+            saved = self.current(project, group)
+            return _CurrentGroup(saved.payload, "draft", saved.revision, saved.diagnostics), counts
 
     def import_initial(
         self,
@@ -632,6 +826,86 @@ def canonical_revision(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
+def _color_profiles_path() -> Path:
+    override = os.environ.get("BRUEGEL_COLOR_PROFILES_PATH")
+    if override:
+        return Path(override).expanduser().resolve()
+    config_home = os.environ.get("XDG_CONFIG_HOME")
+    root = Path(config_home).expanduser() if config_home else Path.home() / ".config"
+    return (root / "bruegel/color_profiles.json").resolve()
+
+
+def _validate_color_profile(profile: ColorProfile) -> None:
+    genes = [gene.name for group in profile.groups for gene in group.genes]
+    if len(genes) > _MAX_SELECTED_CATEGORIES:
+        raise BackendError(
+            "color_profile_invalid",
+            f"A color profile may select at most {_MAX_SELECTED_CATEGORIES} genes.",
+            status_code=422,
+        )
+    if len(genes) != len(set(genes)):
+        raise BackendError(
+            "color_profile_invalid",
+            "A gene may occur only once in a color profile.",
+            status_code=422,
+        )
+
+
+def _read_color_profiles(path: Path) -> list[ColorProfile]:
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
+            raise TypeError("root must contain a profiles array")
+        profiles = [ColorProfile.model_validate(item) for item in raw["profiles"]]
+        if len({profile.name for profile in profiles}) != len(profiles):
+            raise ValueError("profile names must be unique")
+        for profile in profiles:
+            _validate_color_profile(profile)
+        return profiles
+    except (OSError, TypeError, ValueError, ValidationError) as error:
+        raise BackendError(
+            "color_profiles_invalid",
+            f"Cannot read the central color profile library: {error}",
+            status_code=500,
+        ) from error
+
+
+def _color_profile_library(path: Path) -> ColorProfileLibrary:
+    profiles = _read_color_profiles(path)
+    payload = {"profiles": [profile.model_dump(mode="json") for profile in profiles]}
+    return ColorProfileLibrary(revision=canonical_revision(payload), profiles=profiles)
+
+
+@contextmanager
+def _color_profile_lock(path: Path) -> Iterator[None]:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    lock_path = path.with_name(f".{path.name}.lock")
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
+
+
+def _write_color_profiles(path: Path, profiles: list[ColorProfile]) -> None:
+    payload = {"profiles": [profile.model_dump(mode="json") for profile in profiles]}
+    staging = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
 def create_annotation_app(
     roots: list[str | Path] | None = None,
     *,
@@ -666,6 +940,7 @@ def create_annotation_app(
     app.state.catalog = catalog
     app.state.external_origin = _normalize_external_origin(external_origin)
     app.state.view_roots = tuple(Path(root).resolve() for root in (view_roots or roots or []))
+    app.state.color_profiles_path = _color_profiles_path()
     normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
 
     @app.middleware("http")
@@ -743,6 +1018,85 @@ def create_annotation_app(
     @app.get("/healthz")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/api/v1/color-profiles", response_model=ColorProfileLibrary)
+    def get_color_profiles(request: Request) -> Response:
+        library = _color_profile_library(app.state.color_profiles_path)
+        if _etag_matches(request, library.revision):
+            return Response(status_code=304, headers={"ETag": f'"{library.revision}"'})
+        return JSONResponse(
+            library.model_dump(mode="json"),
+            headers={"ETag": f'"{library.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.put("/api/v1/color-profiles/{profile_name}", response_model=ColorProfileLibrary)
+    def put_color_profile(
+        profile_name: str,
+        body: ColorProfilePutRequest,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}", profile_name):
+            raise BackendError(
+                "color_profile_name_invalid",
+                "Profile names may contain letters, numbers, spaces, dots, underscores, and hyphens.",
+                status_code=422,
+            )
+        profile = ColorProfile(name=profile_name, groups=body.groups)
+        _validate_color_profile(profile)
+        path = app.state.color_profiles_path
+        with _color_profile_lock(path):
+            library = _color_profile_library(path)
+            expected_revision = _expected_revision(if_match)
+            if expected_revision != library.revision:
+                raise BackendError(
+                    "color_profiles_changed",
+                    "The central color profile library changed. Reload it and try again.",
+                    status_code=412,
+                    details={"current_revision": library.revision},
+                )
+            profiles = list(library.profiles)
+            position = next(
+                (index for index, item in enumerate(profiles) if item.name == profile_name),
+                None,
+            )
+            if position is None:
+                profiles.append(profile)
+            else:
+                profiles[position] = profile
+            _write_color_profiles(path, profiles)
+            saved = _color_profile_library(path)
+        return JSONResponse(
+            saved.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.delete("/api/v1/color-profiles/{profile_name}", response_model=ColorProfileLibrary)
+    def delete_color_profile(
+        profile_name: str,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        path = app.state.color_profiles_path
+        with _color_profile_lock(path):
+            library = _color_profile_library(path)
+            expected_revision = _expected_revision(if_match)
+            if expected_revision != library.revision:
+                raise BackendError(
+                    "color_profiles_changed",
+                    "The central color profile library changed. Reload it and try again.",
+                    status_code=412,
+                    details={"current_revision": library.revision},
+                )
+            profiles = [item for item in library.profiles if item.name != profile_name]
+            if len(profiles) == len(library.profiles):
+                raise BackendError(
+                    "color_profile_not_found", "Unknown color profile.", status_code=404
+                )
+            _write_color_profiles(path, profiles)
+            saved = _color_profile_library(path)
+        return JSONResponse(
+            saved.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
 
     @app.post("/api/v1/restart")
     def restart() -> dict[str, bool]:
@@ -855,6 +1209,50 @@ def create_annotation_app(
             revision=saved.revision,
             geojson=saved.payload,
             diagnostics=_diagnostic_descriptors(saved.diagnostics),
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.post(
+        "/api/v1/annotations/{project_id}/groups/{group_id}/nucleus-proposals/accept",
+        response_model=NucleusProposalAcceptResponse,
+    )
+    def accept_nucleus_proposals(
+        project_id: str,
+        group_id: str,
+        body: NucleusProposalAcceptRequest,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        profile = project.config.annotation_profile
+        if (
+            profile is None
+            or profile.group_id != group_id
+            or profile.nucleus_proposal_group_id is None
+        ):
+            raise BackendError(
+                "nucleus_proposals_unavailable",
+                "This annotation group has no nucleus proposal source.",
+                status_code=409,
+            )
+        group = _group(project, group_id)
+        proposals = _group(project, profile.nucleus_proposal_group_id)
+        saved, counts = store.accept_nucleus_proposals(
+            project,
+            group,
+            proposals,
+            expected_revision=_expected_revision(if_match),
+            proposal_revision=body.proposal_revision,
+            viewport_extent=body.viewport_extent,
+        )
+        payload = NucleusProposalAcceptResponse(
+            group_id=group_id,
+            revision=saved.revision,
+            geojson=saved.payload,
+            diagnostics=_diagnostic_descriptors(saved.diagnostics),
+            **counts,
         )
         return JSONResponse(
             payload.model_dump(mode="json"),
@@ -1556,6 +1954,13 @@ def _describe_project(
             AnnotationProfileDescriptor(
                 type=config.annotation_profile.type,
                 group_id=config.annotation_profile.group_id,
+                nucleus_proposal_group_id=config.annotation_profile.nucleus_proposal_group_id,
+                accept_nucleus_proposals_url=(
+                    f"{api_root}/groups/{config.annotation_profile.group_id}/"
+                    "nucleus-proposals/accept"
+                    if config.annotation_profile.nucleus_proposal_group_id is not None
+                    else None
+                ),
             )
             if config.annotation_profile is not None
             else None

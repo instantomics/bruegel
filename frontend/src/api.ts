@@ -1,10 +1,13 @@
 import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 import type {
+  ColorProfileLibrary,
   ExpressionSearchResponse,
   GroupPayload,
+  NucleusProposalAcceptResponse,
   OverlayCategorySearchResponse,
   ProjectDetail,
-  ProjectIndex
+  ProjectIndex,
+  SavedColorProfileGroup
 } from "./types";
 
 export const basePath =
@@ -126,6 +129,48 @@ export function searchOverlayCategories(
   }).then(readResponse<OverlayCategorySearchResponse>);
 }
 
+export function getColorProfiles(): Promise<ColorProfileLibrary> {
+  return fetch(publicUrl("/api/v1/color-profiles"), {
+    headers: { Accept: "application/json" },
+    cache: "no-store"
+  }).then(readResponse<ColorProfileLibrary>);
+}
+
+export async function putColorProfile(
+  name: string,
+  groups: SavedColorProfileGroup[],
+  revision: string,
+  csrfToken: string
+): Promise<ColorProfileLibrary> {
+  const response = await fetch(publicUrl(`/api/v1/color-profiles/${encodeURIComponent(name)}`), {
+    method: "PUT",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "If-Match": revision,
+      "X-Bruegel-CSRF": csrfToken
+    },
+    body: JSON.stringify({ groups })
+  });
+  return readResponse<ColorProfileLibrary>(response);
+}
+
+export async function deleteColorProfile(
+  name: string,
+  revision: string,
+  csrfToken: string
+): Promise<ColorProfileLibrary> {
+  const response = await fetch(publicUrl(`/api/v1/color-profiles/${encodeURIComponent(name)}`), {
+    method: "DELETE",
+    headers: {
+      Accept: "application/json",
+      "If-Match": revision,
+      "X-Bruegel-CSRF": csrfToken
+    }
+  });
+  return readResponse<ColorProfileLibrary>(response);
+}
+
 export async function importGeneratedInitial(
   url: string,
   initialRevision: string,
@@ -161,6 +206,29 @@ export async function putGroup(
   const payload = await readResponse<Pick<GroupPayload, "group_id" | "revision" | "geojson" | "diagnostics">>(response);
   const etag = response.headers.get("ETag")?.replace(/^W\//, "").replace(/^"|"$/g, "");
   return { ...payload, revision: payload.revision ?? etag ?? revision };
+}
+
+export async function acceptNucleusProposals(
+  url: string,
+  revision: string,
+  proposalRevision: string,
+  viewportExtent: [number, number, number, number],
+  csrfToken: string
+): Promise<NucleusProposalAcceptResponse> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "If-Match": revision,
+      "X-Bruegel-CSRF": csrfToken
+    },
+    body: JSON.stringify({
+      proposal_revision: proposalRevision,
+      viewport_extent: viewportExtent
+    })
+  });
+  return readResponse<NucleusProposalAcceptResponse>(response);
 }
 
 export async function exportReviewed(

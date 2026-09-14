@@ -6,7 +6,8 @@ import type {
   ProfileDisplayMode,
   ProfileLineWeight,
   ProjectDetail,
-  TranscriptColorGroup
+  TranscriptColorGroup,
+  TranscriptGene
 } from "./types";
 
 const MAX_GENES = 64;
@@ -22,23 +23,25 @@ function preferenceKey(projectId: string): string {
   return `bruegel.ui.transcript-colors.v1:${projectId}`;
 }
 
-function validGene(value: unknown): value is OverlayCategory {
-  if (!value || typeof value !== "object") return false;
-  const gene = value as Partial<OverlayCategory>;
-  return (
+function normalizeGene(value: unknown): TranscriptGene | null {
+  if (!value || typeof value !== "object") return null;
+  const gene = value as Partial<OverlayCategory> & { enabled?: unknown };
+  if (!(
     typeof gene.name === "string" &&
     gene.name.length > 0 &&
     gene.name.length <= 256 &&
     typeof gene.count === "number" &&
     Number.isFinite(gene.count) &&
     gene.count >= 0
-  );
+  )) return null;
+  if (gene.enabled !== undefined && typeof gene.enabled !== "boolean") return null;
+  return { name: gene.name, count: gene.count, enabled: gene.enabled ?? true };
 }
 
-function validGroup(value: unknown): value is TranscriptColorGroup {
-  if (!value || typeof value !== "object") return false;
-  const group = value as Partial<TranscriptColorGroup>;
-  return (
+function normalizeGroup(value: unknown, index: number): TranscriptColorGroup | null {
+  if (!value || typeof value !== "object") return null;
+  const group = value as Partial<TranscriptColorGroup> & { name?: unknown; enabled?: unknown };
+  if (!(
     typeof group.id === "string" &&
     group.id.length > 0 &&
     typeof group.color === "string" &&
@@ -47,26 +50,40 @@ function validGroup(value: unknown): value is TranscriptColorGroup {
     Number.isFinite(group.size) &&
     group.size >= 1 &&
     group.size <= 10 &&
-    Array.isArray(group.genes) &&
-    group.genes.every(validGene)
-  );
+    Array.isArray(group.genes)
+  )) return null;
+  if (
+    group.name !== undefined &&
+    (typeof group.name !== "string" || group.name.trim().length === 0 || group.name.length > 80)
+  ) return null;
+  if (group.enabled !== undefined && typeof group.enabled !== "boolean") return null;
+  const genes = group.genes.map(normalizeGene);
+  if (genes.some((gene) => gene === null)) return null;
+  return {
+    id: group.id,
+    name: typeof group.name === "string" ? group.name.trim() : `Colour ${index + 1}`,
+    color: group.color,
+    size: group.size,
+    enabled: group.enabled ?? true,
+    genes: genes as TranscriptGene[]
+  };
 }
 
-function validOverlayState(value: unknown): value is OverlayViewState {
-  if (!value || typeof value !== "object") return false;
+export function normalizeOverlayViewState(value: unknown): OverlayViewState | null {
+  if (!value || typeof value !== "object") return null;
   const state = value as Partial<OverlayViewState>;
+  if (!Array.isArray(state.groups) || state.groups.length > MAX_GENES) return null;
+  const groups = state.groups.map(normalizeGroup);
+  if (groups.some((group) => group === null)) return null;
+  const normalized = groups as TranscriptColorGroup[];
+  const ids = normalized.map((group) => group.id);
+  const genes = normalized.flatMap((group) => group.genes.map((gene) => gene.name));
   if (
-    !Array.isArray(state.groups) ||
-    state.groups.length > MAX_GENES ||
-    !state.groups.every(validGroup)
-  ) return false;
-  const ids = state.groups.map((group) => group.id);
-  const genes = state.groups.flatMap((group) => group.genes.map((gene) => gene.name));
-  return (
-    genes.length <= MAX_GENES &&
-    new Set(ids).size === ids.length &&
-    new Set(genes).size === genes.length
-  );
+    genes.length > MAX_GENES ||
+    new Set(ids).size !== ids.length ||
+    new Set(genes).size !== genes.length
+  ) return null;
+  return { groups: normalized };
 }
 
 export function emptyOverlayViewStates(project: ProjectDetail): OverlayViewStates {
@@ -84,7 +101,8 @@ export function loadOverlayViewStates(project: ProjectDetail): OverlayViewStates
     if (!parsed || typeof parsed !== "object") return empty;
     for (const overlay of project.overlays) {
       const candidate = (parsed as Record<string, unknown>)[overlay.overlay_id];
-      if (validOverlayState(candidate)) empty[overlay.overlay_id] = candidate;
+      const normalized = normalizeOverlayViewState(candidate);
+      if (normalized) empty[overlay.overlay_id] = normalized;
     }
   } catch {
     return empty;

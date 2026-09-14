@@ -1,6 +1,6 @@
 import type { AnnotationValue, ProfileDisplayMode, VectorGroupSpec } from "./types";
 
-const CELL_TYPE_COLORS = [
+export const ANNOTATION_PALETTE = [
   "#4e79a7",
   "#f28e2b",
   "#e15759",
@@ -20,10 +20,15 @@ export function cellTypeChoices(spec: VectorGroupSpec): string[] {
   return (field?.choices ?? []).filter((value): value is string => typeof value === "string");
 }
 
+export function emptyRegionTypeChoices(spec: VectorGroupSpec): string[] {
+  const field = spec.fields.find((item) => item.name === "empty_region_type");
+  return (field?.choices ?? []).filter((value): value is string => typeof value === "string");
+}
+
 export function cellTypeColor(spec: VectorGroupSpec, value: unknown): string {
   const choices = cellTypeChoices(spec);
   const index = typeof value === "string" ? choices.indexOf(value) : -1;
-  return index >= 0 ? CELL_TYPE_COLORS[index % CELL_TYPE_COLORS.length] : spec.color;
+  return index >= 0 ? ANNOTATION_PALETTE[index % ANNOTATION_PALETTE.length] : spec.color;
 }
 
 export function annotationColor(spec: VectorGroupSpec, kind: unknown, cellType: unknown): string {
@@ -38,6 +43,7 @@ export function profileAnnotationColor(
   mode: ProfileDisplayMode,
   paired: boolean
 ): string {
+  if (kind === "Empty") return "#6f6f6f";
   if (kind === "Nucleus" && !paired) return "#858b92";
   if (mode === "uniform") return spec.color;
   if (mode === "uncertainty") {
@@ -52,7 +58,7 @@ export function missingRequiredFields(
   spec: VectorGroupSpec,
   properties: Record<string, AnnotationValue>
 ): string[] {
-  return spec.fields
+  const missing = spec.fields
     .filter((field) => {
       const value = properties[field.name];
       return field.required && (
@@ -60,4 +66,10 @@ export function missingRequiredFields(
       );
     })
     .map((field) => field.label ?? field.name.replaceAll("_", " "));
+  if (
+    properties.annotation_kind === "Empty" &&
+    !properties.empty_region_type &&
+    spec.fields.some((field) => field.name === "empty_region_type")
+  ) missing.push("empty region type");
+  return missing;
 }

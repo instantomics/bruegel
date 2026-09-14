@@ -3,6 +3,7 @@ import type { Feature as GeoJsonFeature, FeatureCollection, Geometry as GeoJsonG
 import Collection from "ol/Collection";
 import OlFeature, { type FeatureLike } from "ol/Feature";
 import GeoJSON from "ol/format/GeoJSON";
+import OlLineString from "ol/geom/LineString";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
 import OlPolygon from "ol/geom/Polygon";
 import OlMap from "ol/Map";
@@ -22,6 +23,8 @@ import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
+import { enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
+import { autoscaledDotSize } from "./overlaySemantics";
 import { fullyContains } from "./profileSemantics";
 import type {
   AnnotationValue,
@@ -57,6 +60,8 @@ interface MapEditorProps {
   drawMode: GeometryKind | null;
   drawProperties: Record<string, AnnotationValue>;
   lassoMode: boolean;
+  splitNucleusMode: boolean;
+  fillEmptyRegionType: string | null;
   polygonOperation: PolygonOperation | null;
   vertexDeleteMode: boolean;
   bulkSelectMode: boolean;
@@ -68,6 +73,7 @@ interface MapEditorProps {
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
   onOperationError: (message: string | null) => void;
+  onSplitComplete: () => void;
 }
 
 export interface MapEditorHandle {
@@ -84,7 +90,7 @@ export interface MapEditorHandle {
   classifySelected: (value: string | null) => void;
   toggleSelectedCandidate: (value: string) => void;
   clearSelectedCandidates: () => void;
-  setFocusedProfileKind: (kind: "Cell" | "Nucleus") => void;
+  setFocusedProfileKind: (kind: "Cell" | "Nucleus" | "Empty") => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
   selectFeature: (groupId: string, featureId: string) => void;
   selectFeatures: (
@@ -94,6 +100,7 @@ export interface MapEditorHandle {
   ) => void;
   clearSelection: () => void;
   zoomToSelected: () => void;
+  getViewportExtent: () => [number, number, number, number] | null;
 }
 
 type VectorFeature = OlFeature<Geometry>;
@@ -171,8 +178,16 @@ function overlayTileUrl(
   levelCount: number,
   tileCoordinate: number[] | null
 ): string | undefined {
-  const categories = (state?.groups ?? []).flatMap((group) =>
-    group.genes.map((gene) => ({ ...gene, color: group.color, size: group.size }))
+  const visibleGroups = (state?.groups ?? []).filter((group) => group.enabled);
+  const allCounts = visibleGroups.flatMap((group) =>
+    group.genes.filter((gene) => gene.enabled).map((gene) => gene.count)
+  );
+  const categories = visibleGroups.flatMap((group) =>
+    group.genes.filter((gene) => gene.enabled).map((gene) => ({
+      ...gene,
+      color: group.color,
+      size: autoscaledDotSize(gene.count, allCounts, group.size)
+    }))
   );
   if (overlay.category_tile_url && categories.length === 0) return undefined;
   const template = categories.length > 0 ? overlay.category_tile_url : overlay.tile_url;
@@ -295,6 +310,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     drawMode,
     drawProperties,
     lassoMode,
+    splitNucleusMode,
+    fillEmptyRegionType,
     polygonOperation,
     vertexDeleteMode,
     bulkSelectMode,
@@ -305,7 +322,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
-    onOperationError
+    onOperationError,
+    onSplitComplete
   },
   ref
 ) {
@@ -327,6 +345,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onCoordinateChangeRef = useRef(onCoordinateChange);
   const onOperationErrorRef = useRef(onOperationError);
+  const onSplitCompleteRef = useRef(onSplitComplete);
   const vertexDeleteModeRef = useRef(vertexDeleteMode);
   const bulkSelectModeRef = useRef(bulkSelectMode);
   const profileDisplayModeRef = useRef(profileDisplayMode);
@@ -338,6 +357,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   onSelectionChangeRef.current = onSelectionChange;
   onCoordinateChangeRef.current = onCoordinateChange;
   onOperationErrorRef.current = onOperationError;
+  onSplitCompleteRef.current = onSplitComplete;
   vertexDeleteModeRef.current = vertexDeleteMode;
   bulkSelectModeRef.current = bulkSelectMode;
   profileDisplayModeRef.current = profileDisplayMode;
@@ -812,6 +832,19 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           maxZoom: 8
         });
       }
+    },
+    getViewportExtent() {
+      const map = mapRef.current;
+      const size = map?.getSize();
+      if (!map || !size) return null;
+      const [xmin, ymin, xmax, ymax] = map.getView().calculateExtent(size);
+      const [projectXmin, projectYmin, projectXmax, projectYmax] = project.coordinate_extent;
+      return [
+        Math.max(projectXmin, xmin),
+        Math.max(projectYmin, -ymax),
+        Math.min(projectXmax, xmax),
+        Math.min(projectYmax, -ymin)
+      ];
     }
   }));
 
@@ -862,7 +895,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         }),
         preload: 1,
         visible: raster.visible,
-        opacity: raster.opacity
+        opacity: raster.opacity,
+        zIndex: 0
       });
       layersRef.current.set(rasterKey(raster.raster_id), layer);
       allLayers.push(layer);
@@ -890,7 +924,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           wrapX: false
         }),
         visible: overlay.visible,
-        opacity: overlay.opacity
+        opacity: overlay.opacity,
+        zIndex: 30
       });
       layersRef.current.set(overlayKey(overlay.overlay_id), layer);
       allLayers.push(layer);
@@ -917,7 +952,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const layer = new TileLayer({
         source,
         visible: expression.available && expression.visible,
-        opacity: expression.opacity
+        opacity: expression.opacity,
+        zIndex: 10
       });
       expressionSourcesRef.current.set(expression.expression_id, source);
       layersRef.current.set(expressionKey(expression.expression_id), layer);
@@ -942,6 +978,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         ),
         visible: group.spec.visible,
         opacity: group.spec.opacity,
+        zIndex: 20,
         properties: { bruegelGroupId: group.spec.group_id }
       });
       layersRef.current.set(groupKey(group.spec.group_id), layer);
@@ -1210,6 +1247,160 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(snap);
     };
   }, [polygonOperation, lockedGroupIdsKey]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const selected = focusedFeatureRef.current;
+    const groupId = String(selected?.get("_bruegel_group") ?? "");
+    const source = sourcesRef.current.get(groupId);
+    const subject = selected?.getGeometry();
+    if (
+      !map ||
+      !splitNucleusMode ||
+      !selected ||
+      selected.get("annotation_kind") !== "Nucleus" ||
+      !source ||
+      !groupIsEditable(groupId) ||
+      !subject ||
+      !polygonCoordinates(subject)
+    ) return;
+    const splitSubject = selected;
+    const splitSource = source;
+
+    const cuts = new VectorSource<VectorFeature>({ wrapX: false });
+    const cutLayer = new VectorLayer({
+      source: cuts,
+      style: new Style({
+        stroke: new Stroke({ color: "#ffffff", width: 4, lineDash: [8, 5] })
+      }),
+      zIndex: 50
+    });
+    const draw = new Draw({ source: cuts, type: "LineString", maxPoints: 2 });
+    const select = selectRef.current;
+    select?.setActive(false);
+    onOperationErrorRef.current("Draw one or more crossing cut lines, then press Enter.");
+    map.addLayer(cutLayer);
+    map.addInteraction(draw);
+
+    function applyCuts(event: KeyboardEvent): void {
+      if (event.key !== "Enter") return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
+      event.preventDefault();
+      const currentSubject = splitSubject.getGeometry();
+      const subjectCoordinates = currentSubject ? polygonCoordinates(currentSubject) : null;
+      const lines = cuts.getFeatures().flatMap((feature) => {
+        const geometry = feature.getGeometry();
+        return geometry instanceof OlLineString ? [geometry.getCoordinates()] : [];
+      });
+      if (!subjectCoordinates || lines.length === 0) {
+        onOperationErrorRef.current("Draw at least one cut line across the nucleus.");
+        return;
+      }
+      try {
+        const result = splitPolygonCoordinates(subjectCoordinates, lines);
+        if (result.length < 2) {
+          onOperationErrorRef.current("The cut lines must cross the nucleus and divide it into at least two pieces.");
+          return;
+        }
+        const properties = normalizeProperties(splitSubject);
+        splitSource.removeFeature(splitSubject);
+        const replacements = result.map((polygon) => {
+          const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
+          const replacement = new OlFeature<Geometry>({
+            geometry: new OlPolygon(polygon as number[][][])
+          });
+          replacement.setProperties({ ...structuredClone(properties), instance_id: identifier });
+          replacement.setId(identifier);
+          replacement.set("_bruegel_group", groupId, true);
+          return replacement;
+        });
+        splitSource.addFeatures(replacements);
+        emitGroup(groupId);
+        setSelectedFeatures(replacements, replacements[0]);
+        onOperationErrorRef.current(null);
+        onSplitCompleteRef.current();
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The nucleus split failed."
+        );
+      }
+    }
+
+    window.addEventListener("keydown", applyCuts);
+    return () => {
+      window.removeEventListener("keydown", applyCuts);
+      map.removeInteraction(draw);
+      map.removeLayer(cutLayer);
+      select?.setActive(true);
+    };
+  }, [splitNucleusMode, lockedGroupIdsKey]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const groupId = profileGroupId ?? "";
+    const source = sourcesRef.current.get(groupId);
+    if (
+      !map ||
+      !fillEmptyRegionType ||
+      !source ||
+      !groupIsEditable(groupId)
+    ) return;
+    const select = selectRef.current;
+    select?.setActive(false);
+    onOperationErrorRef.current("Click a gap completely enclosed by cell or empty-region polygons.");
+
+    function fillRegion(event: { coordinate: number[] }): void {
+      const occupied = source!.getFeatures().flatMap((feature) => {
+        if (!["Cell", "Empty"].includes(String(feature.get("annotation_kind") ?? ""))) return [];
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        return coordinates ? [coordinates] : [];
+      });
+      const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+      try {
+        const region = enclosedRegionAtPoint(
+          occupied,
+          event.coordinate,
+          [xmin, -ymax, xmax, -ymin]
+        );
+        if (!region) {
+          onOperationErrorRef.current(
+            "That point is not inside a gap completely enclosed by cell or empty-region polygons."
+          );
+          return;
+        }
+        const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
+        const feature = new OlFeature<Geometry>({ geometry: new OlPolygon(region as number[][][]) });
+        feature.setProperties({
+          annotation_kind: "Empty",
+          empty_region_type: fillEmptyRegionType,
+          cell_type: null,
+          cell_type_candidates: [],
+          parent_cell_id: null
+        });
+        feature.setId(identifier);
+        feature.set("instance_id", identifier);
+        feature.set("_bruegel_group", groupId, true);
+        source!.addFeature(feature);
+        emitGroup(groupId);
+        setSelectedFeatures([feature], feature);
+        onOperationErrorRef.current(
+          `Added ${fillEmptyRegionType} empty region. Click another enclosed gap or press Escape.`
+        );
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The enclosed region could not be filled."
+        );
+      }
+    }
+
+    map.on("singleclick", fillRegion);
+    return () => {
+      map.un("singleclick", fillRegion);
+      select?.setActive(true);
+    };
+  }, [fillEmptyRegionType, lockedGroupIdsKey, profileGroupId, project.coordinate_extent]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent): void {

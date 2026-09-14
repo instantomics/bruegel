@@ -53,11 +53,17 @@ export interface OverlayCategorySearchResponse {
   categories: OverlayCategory[];
 }
 
+export interface TranscriptGene extends OverlayCategory {
+  enabled: boolean;
+}
+
 export interface TranscriptColorGroup {
   id: string;
+  name: string;
   color: string;
   size: number;
-  genes: OverlayCategory[];
+  enabled: boolean;
+  genes: TranscriptGene[];
 }
 
 export interface OverlayViewState {
@@ -65,6 +71,24 @@ export interface OverlayViewState {
 }
 
 export type OverlayViewStates = Record<string, OverlayViewState>;
+
+export interface SavedColorProfileGroup {
+  name: string;
+  color: string;
+  size: number;
+  enabled: boolean;
+  genes: Array<{ name: string; enabled: boolean }>;
+}
+
+export interface SavedColorProfile {
+  name: string;
+  groups: SavedColorProfileGroup[];
+}
+
+export interface ColorProfileLibrary {
+  revision: string;
+  profiles: SavedColorProfile[];
+}
 
 export interface ExpressionLayerSpec {
   expression_id: string;
@@ -157,6 +181,8 @@ export interface ProjectDetail {
   annotation_profile: {
     type: "cell_nucleus";
     group_id: string;
+    nucleus_proposal_group_id: string | null;
+    accept_nucleus_proposals_url: string | null;
   } | null;
   rasters: RasterLayerSpec[];
   overlays: OverlayLayerSpec[];
@@ -175,6 +201,15 @@ export interface GroupPayload {
   import_initial_url: string | null;
   geojson: FeatureCollection<Geometry, GeoJsonProperties>;
   diagnostics: AnnotationDiagnostic[];
+}
+
+export interface NucleusProposalAcceptResponse
+  extends Pick<GroupPayload, "group_id" | "revision" | "geojson" | "diagnostics"> {
+  added: number;
+  skipped_occupied: number;
+  skipped_overlap: number;
+  skipped_empty: number;
+  skipped_outside_viewport: number;
 }
 
 export interface AnnotationDiagnostic {

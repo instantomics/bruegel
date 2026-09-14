@@ -546,6 +546,29 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
     )
     small_pixels = np.asarray(Image.open(io.BytesIO(small_tile.content)))
     assert np.count_nonzero(small_pixels[..., 3]) < np.count_nonzero(pixels[..., 3])
+
+    boundary_params = {"gene": "ACTB", "color": "#12ab34", "size": "10"}
+    boundary_left = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/1.png",
+        params=boundary_params,
+    )
+    boundary_right = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/1/1.png",
+        params=boundary_params,
+    )
+    assert boundary_left.status_code == 200
+    assert boundary_right.status_code == 200
+    assert np.asarray(Image.open(io.BytesIO(boundary_left.content)))[..., 3].max() > 0
+    assert np.asarray(Image.open(io.BytesIO(boundary_right.content)))[..., 3].max() > 0
+
+    overzoom = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/2/2/2.png",
+        params=boundary_params,
+    )
+    assert overzoom.status_code == 200
+    assert np.asarray(Image.open(io.BytesIO(overzoom.content)))[..., 3].max() > 0
+    assert client.get("/api/v1/annotations/sample/overlays/score/2/2/2.png").status_code == 200
+    assert client.get("/api/v1/annotations/sample/overlays/score/2/3/2.png").status_code == 404
     assert (
         client.get(
             "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",

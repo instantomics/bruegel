@@ -24,6 +24,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from shapely.geometry import box
+from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
@@ -55,15 +56,25 @@ TILE_SIZE = 512
 RASTER_RENDERER_VERSION = "jpeg-raster-v2"
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
-_OVERLAY_RENDERER_VERSION = 2
-_EXPRESSION_RENDERER_VERSION = 1
+_OVERLAY_RENDERER_VERSION = 3
+_EXPRESSION_RENDERER_VERSION = 2
+_POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
 _CATEGORY_SELECTION_CACHE_SIZE = 16
 _FEATURE_CACHE_SIZE = 32
 _MAX_SELECTED_CATEGORIES = 64
 _MAX_NUCLEUS_PROPOSAL_SELECTION = 10_000
+_NUCLEUS_PROPOSAL_OVERLAP_FRACTION = 0.5
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _substantially_overlaps(left: BaseGeometry, right: BaseGeometry) -> bool:
+    smaller_area = min(left.area, right.area)
+    return (
+        smaller_area > 0
+        and left.intersection(right).area / smaller_area >= _NUCLEUS_PROPOSAL_OVERLAP_FRACTION
+    )
 
 
 class ApiModel(BaseModel):
@@ -521,11 +532,15 @@ class FilesystemGroupStore:
                 if not viewport.covers(proposal.geometry):
                     counts["skipped_outside_viewport"] += 1
                     continue
-                if (
-                    nucleus_tree is not None
-                    and nucleus_tree.query(proposal.geometry, predicate="intersects").size > 0
+                existing_nucleus_indexes = (
+                    nucleus_tree.query(proposal.geometry) if nucleus_tree is not None else []
+                )
+                if any(
+                    _substantially_overlaps(proposal.geometry, nuclei[int(index)].geometry)
+                    for index in existing_nucleus_indexes
                 ) or any(
-                    proposal.geometry.intersects(nucleus.geometry) for nucleus in added_nuclei
+                    _substantially_overlaps(proposal.geometry, nucleus.geometry)
+                    for nucleus in added_nuclei
                 ):
                     counts["skipped_overlap"] += 1
                     continue
@@ -1614,7 +1629,7 @@ def create_annotation_app(
         etag = _asset_etag(
             overlay.path,
             {
-                "renderer": "categorical-point-overlay-v1",
+                "renderer": f"categorical-point-overlay-v{_OVERLAY_RENDERER_VERSION}",
                 "tile_size": TILE_SIZE,
                 "selectors": _overlay_selectors(overlay),
                 "selection": selection,
@@ -1928,6 +1943,8 @@ def _describe_project(
     overlays = []
     for overlay in project.overlays:
         _assert_runtime_path(project, overlay.path)
+        separator = "&" if query_suffix else "?"
+        overlay_query_suffix = f"{query_suffix}{separator}v={_OVERLAY_RENDERER_VERSION}"
         overlays.append(
             OverlayDescriptor(
                 overlay_id=overlay.config.overlay_id,
@@ -1938,7 +1955,7 @@ def _describe_project(
                 opacity=overlay.config.opacity,
                 tile_url=(
                     f"{api_root}/overlays/"
-                    f"{overlay.config.overlay_id}/{{z}}/{{x}}/{{y}}.png{query_suffix}"
+                    f"{overlay.config.overlay_id}/{{z}}/{{x}}/{{y}}.png{overlay_query_suffix}"
                 ),
                 category_column=overlay.config.category_column,
                 category_scaling_required=overlay.config.category_scaling_group is not None,
@@ -1949,7 +1966,7 @@ def _describe_project(
                 ),
                 category_tile_url=(
                     f"{api_root}/overlays/{overlay.config.overlay_id}/categories/"
-                    f"{{z}}/{{x}}/{{y}}.png{query_suffix}"
+                    f"{{z}}/{{x}}/{{y}}.png{overlay_query_suffix}"
                     if overlay.config.category_column is not None
                     else None
                 ),
@@ -2678,22 +2695,25 @@ def _render_overlay_tile(
 ) -> bytes | None:
     from PIL import Image, ImageDraw
 
-    _, _, shapes = dimensions
+    height, width, shapes = dimensions
     max_zoom = len(shapes) - 1
-    if not 0 <= z <= max_zoom or x < 0 or y < 0:
+    if not 0 <= z <= max_zoom + _POINT_OVERZOOM_LEVELS or x < 0 or y < 0:
         return None
-    level_shape = shapes[max_zoom - z]
-    if x * TILE_SIZE >= level_shape[2] or y * TILE_SIZE >= level_shape[1]:
+    scale = 2 ** (max_zoom - z)
+    if x * TILE_SIZE * scale >= width or y * TILE_SIZE * scale >= height:
         return None
     canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
     if z >= max(0, max_zoom - 5):
-        scale = 2 ** (max_zoom - z)
         xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
         ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
-        left, right = np.searchsorted(xs, [xmin, xmax])
-        selected = np.flatnonzero((ys[left:right] >= ymin) & (ys[left:right] < ymax)) + left
+        radius = max(1.0, 4.0 / scale)
+        margin = radius * scale
+        left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
+        selected = (
+            np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
+            + left
+        )
         draw = ImageDraw.Draw(canvas, "RGBA")
-        radius = max(1.0, min(5.0, 4.0 / scale))
         low, high = value_range
         for index in selected:
             if zero_transparent and values[index] <= 0:
@@ -2722,20 +2742,23 @@ def _render_categorical_overlay_tile(
 ) -> bytes | None:
     from PIL import Image, ImageColor, ImageDraw
 
-    _, _, shapes = dimensions
+    height, width, shapes = dimensions
     max_zoom = len(shapes) - 1
-    if not 0 <= z <= max_zoom or x < 0 or y < 0:
+    if not 0 <= z <= max_zoom + _POINT_OVERZOOM_LEVELS or x < 0 or y < 0:
         return None
-    level_shape = shapes[max_zoom - z]
-    if x * TILE_SIZE >= level_shape[2] or y * TILE_SIZE >= level_shape[1]:
+    scale = 2 ** (max_zoom - z)
+    if x * TILE_SIZE * scale >= width or y * TILE_SIZE * scale >= height:
         return None
     canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
     if z >= max(0, max_zoom - 5):
-        scale = 2 ** (max_zoom - z)
         xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
         ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
-        left, right = np.searchsorted(xs, [xmin, xmax])
-        selected = np.flatnonzero((ys[left:right] >= ymin) & (ys[left:right] < ymax)) + left
+        margin = max(max(sizes.values()), 0.5 * scale)
+        left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
+        selected = (
+            np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
+            + left
+        )
         draw = ImageDraw.Draw(canvas, "RGBA")
         rgb_colors = {name: ImageColor.getrgb(color) for name, color in colors.items()}
         for index in selected:

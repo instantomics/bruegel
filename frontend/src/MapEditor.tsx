@@ -916,7 +916,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const tileGrid = new TileGrid({
         extent,
         origin: [xmin, -ymin],
-        resolutions: resolutions(overlayLevels),
+        resolutions: viewResolutions(overlayLevels),
         tileSize: defaultTileSize
       });
       const layer = new TileLayer({
@@ -946,7 +946,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const tileGrid = new TileGrid({
         extent,
         origin: [xmin, -ymin],
-        resolutions: resolutions(overlayLevels),
+        resolutions: viewResolutions(overlayLevels),
         tileSize: defaultTileSize
       });
       const source = new TileImage({

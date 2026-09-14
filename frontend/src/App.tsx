@@ -567,12 +567,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
 
-  async function transferNucleusProposals(proposalInstanceIds: string[]): Promise<void> {
+  async function transferNucleusProposals(proposalInstanceIds?: string[]): Promise<void> {
     const profile = project?.annotation_profile;
     const target = profileDocument;
     const proposals = nucleusProposalDocument;
     if (!project || !profile?.accept_nucleus_proposals_url || !target || !proposals) return;
-    if (proposalInstanceIds.length === 0) return;
+    if (proposalInstanceIds?.length === 0) return;
+    const transferScope = proposalInstanceIds ? "selected" : "safe";
     if (target.status !== "clean") {
       setNucleusProposalState({
         pending: false,
@@ -610,7 +611,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (result.added === 0) {
         setNucleusProposalState({
           pending: false,
-          message: `No selected proposals transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+          message: `No ${transferScope} proposals transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
           error: false
         });
         return;
@@ -645,7 +646,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       mapEditorRef.current?.clearSelection();
       setNucleusProposalState({
         pending: false,
-        message: `${result.added} selected ${result.added === 1 ? "proposal" : "proposals"} transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+        message: `${result.added} ${transferScope} ${result.added === 1 ? "proposal" : "proposals"} transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
         error: false
       });
     } catch (error) {
@@ -1758,6 +1759,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onOperationError={setOperationError}
               onSplitComplete={() => setSplitNucleusMode(false)}
             />
+            {isProfile && splitNucleusMode && (
+              <div className="vertex-help split-help" role="status">
+                <span>Draw each cut across the focused nucleus. Add more cuts if needed, then press Enter to split.</span>
+                <Button onClick={() => setSplitNucleusMode(false)}>Cancel</Button>
+              </div>
+            )}
             {!isProfile && selectedEditablePolygon && !drawMode && !polygonOperation && (
               <div className="vertex-help">
                 <span>Drag a handle to move it or an edge handle to add a point.</span>
@@ -1813,6 +1820,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               )}
               nucleusProposalPending={nucleusProposalState.pending}
               selectedProposalCount={selectedProposalInstanceIds.length}
+              proposalCount={nucleusProposalDocument?.payload.geojson.features.length ?? 0}
               nucleusProposalMessage={nucleusProposalState.message}
               nucleusProposalError={nucleusProposalState.error}
               onPrimary={(value) => {
@@ -1852,6 +1860,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
                }}
                onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
+              onAddAllNuclei={() => void transferNucleusProposals()}
             />
           ) : selections.length > 1 ? (
             <BulkInspector
@@ -2025,6 +2034,7 @@ function ProfileInspector({
   nucleusProposalsAvailable,
   nucleusProposalPending,
   selectedProposalCount,
+  proposalCount,
   nucleusProposalMessage,
   nucleusProposalError,
   onPrimary,
@@ -2040,7 +2050,8 @@ function ProfileInspector({
   onVertexDelete,
   onPolygonOperation,
   onSplitNucleus,
-  onAddSelectedNuclei
+  onAddSelectedNuclei,
+  onAddAllNuclei
 }: {
   document: GroupDocument;
   selections: SelectedAnnotation[];
@@ -2059,6 +2070,7 @@ function ProfileInspector({
   nucleusProposalsAvailable: boolean;
   nucleusProposalPending: boolean;
   selectedProposalCount: number;
+  proposalCount: number;
   nucleusProposalMessage: string | null;
   nucleusProposalError: boolean;
   onPrimary: (value: string | null) => void;
@@ -2075,6 +2087,7 @@ function ProfileInspector({
   onPolygonOperation: (operation: PolygonOperation) => void;
   onSplitNucleus: () => void;
   onAddSelectedNuclei: () => void;
+  onAddAllNuclei: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [activeResult, setActiveResult] = useState(0);
@@ -2253,17 +2266,28 @@ function ProfileInspector({
 
       <section className="profile-context">
         <h3>Context</h3>
-         <div className="nucleus-proposal-action">
-           <Button
-             tone="primary"
-             disabled={selectedProposalCount === 0 || nucleusProposalPending}
-             onClick={onAddSelectedNuclei}
-           >
-             {nucleusProposalPending
-               ? "Transferring..."
-               : `Transfer selected${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
-           </Button>
-           {!nucleusProposalsAvailable && <small>No Cellpose proposals are available yet.</small>}
+        <div className="nucleus-proposal-action">
+          <div>
+            <Button
+              tone="primary"
+              disabled={selectedProposalCount === 0 || nucleusProposalPending}
+              onClick={onAddSelectedNuclei}
+            >
+              {nucleusProposalPending
+                ? "Transferring..."
+                : `Transfer selected${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
+            </Button>
+            <Button
+              disabled={!nucleusProposalsAvailable || nucleusProposalPending}
+              onClick={onAddAllNuclei}
+            >
+              Transfer all safe{proposalCount ? ` (${proposalCount})` : ""}
+            </Button>
+          </div>
+          {nucleusProposalsAvailable && (
+            <small>Safe transfer skips occupied cells, empty regions, and substantially overlapping nuclei.</small>
+          )}
+          {!nucleusProposalsAvailable && <small>No Cellpose proposals are available yet.</small>}
           {nucleusProposalMessage && (
             <small className={nucleusProposalError ? "warning-text" : ""}>{nucleusProposalMessage}</small>
           )}

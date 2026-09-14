@@ -1163,6 +1163,12 @@ code,
   margin-bottom: 8px;
 }
 
+.nucleus-proposal-action > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
 .project-note {
   margin: 16px 13px;
   padding: 10px;
@@ -1723,7 +1729,7 @@ code,
 }
 
 .profile-workbench .workbench-grid {
-  grid-template-columns: 300px 420px minmax(600px, 1fr);
+  grid-template-columns: 300px 340px minmax(600px, 1fr);
 }
 
 .profile-workbench .layers-panel { grid-column: 1; }
@@ -1813,6 +1819,12 @@ code,
   color: #7b5518;
   background: #fff8e8;
   line-height: 1.4;
+}
+
+.split-help {
+  max-width: min(560px, calc(100% - 62px));
+  color: #6b4b15;
+  font-size: 11px;
 }
 
 .profile-kind-choice {

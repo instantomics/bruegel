@@ -592,6 +592,64 @@ def test_profile_accepts_only_selected_proposals_with_existing_safety_filters(tm
     assert added["geometry"] == _feature(proposals[1])["geometry"]
 
 
+def test_profile_proposal_transfer_tolerates_minor_nucleus_overlap(tmp_path: Path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    proposals = [
+        _annotation("touching", "Nucleus", _polygon(2, 1, 3, 2)),
+        _annotation("minor", "Nucleus", _polygon(1.95, 4, 2.95, 5)),
+        _annotation("substantial", "Nucleus", _polygon(1.4, 7, 2.4, 8)),
+    ]
+    proposal_path = root / "output/profile/cellpose-nuclei.geojson"
+    proposal_path.parent.mkdir(parents=True)
+    proposal_path.write_text(
+        json.dumps(
+            {"type": "FeatureCollection", "features": [_feature(item) for item in proposals]}
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    current = client.get(url).json()
+    proposal_group = client.get("/api/v1/annotations/profile/groups/cellpose_nuclei").json()
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+    saved = client.put(
+        url,
+        json={
+            "geojson": {
+                "type": "FeatureCollection",
+                "features": [
+                    _feature(_annotation("existing-touch", "Nucleus", _polygon(1, 1, 2, 2))),
+                    _feature(_annotation("existing-minor", "Nucleus", _polygon(1, 4, 2, 5))),
+                    _feature(_annotation("existing-substantial", "Nucleus", _polygon(1, 7, 2, 8))),
+                ],
+            }
+        },
+        headers={"If-Match": current["revision"], "X-Bruegel-CSRF": csrf},
+    )
+
+    accepted = client.post(
+        url + "/nucleus-proposals/accept",
+        json={
+            "proposal_revision": proposal_group["revision"],
+            "viewport_extent": [0.0, 0.0, 16.0, 16.0],
+        },
+        headers={"If-Match": saved.json()["revision"], "X-Bruegel-CSRF": csrf},
+    )
+
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["added"] == 2
+    assert accepted.json()["skipped_overlap"] == 1
+    transferred_y = {
+        item["geometry"]["coordinates"][0][0][1]
+        for item in accepted.json()["geojson"]["features"]
+        if item["id"].startswith("annotation-")
+    }
+    assert transferred_y == {1.0, 4.0}
+
+
 def test_profile_rejects_unknown_selected_proposal_ids_atomically(tmp_path: Path):
     root = tmp_path / "project"
     root.mkdir()

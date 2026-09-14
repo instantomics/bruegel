@@ -2099,6 +2099,7 @@ function ProfileInspector({
   const nuclei = profileSelections.filter((item) => item.properties.annotation_kind === "Nucleus");
   const emptyRegions = profileSelections.filter((item) => item.properties.annotation_kind === "Empty");
   const standaloneNuclei = nuclei.filter((item) => !item.properties.parent_cell_id);
+  const classifiableUnits = [...cells, ...standaloneNuclei];
   const unclassified = profileSelections.filter((item) =>
     !["Cell", "Nucleus", "Empty"].includes(String(item.properties.annotation_kind ?? ""))
   );
@@ -2111,14 +2112,14 @@ function ProfileInspector({
   const contextStandalone = contextNuclei.filter((item) => !item.parent_cell_id);
   const classifiable = profileSelections.length === 0
     ? selectedProposalCount === 0
-    : cells.length > 0;
-  const primaryValues = new Set(cells.map((item) => item.properties.cell_type ?? null));
+    : classifiableUnits.length > 0;
+  const primaryValues = new Set(classifiableUnits.map((item) => item.properties.cell_type ?? null));
   const currentPrimary = profileSelections.length === 0
     ? nextPrimary
     : primaryValues.size === 1
       ? [...primaryValues][0]
       : undefined;
-  const candidateSets = cells.map((item) => new Set(
+  const candidateSets = classifiableUnits.map((item) => new Set(
     Array.isArray(item.properties.cell_type_candidates)
       ? item.properties.cell_type_candidates.filter((value): value is string => typeof value === "string")
       : []
@@ -2135,13 +2136,11 @@ function ProfileInspector({
     ? selectedProposalCount > 0
       ? `${selectedProposalCount} Cellpose ${selectedProposalCount === 1 ? "proposal" : "proposals"}`
       : "Next annotation"
-    : cells.length > 0
-      ? `${cells.length} biological ${cells.length === 1 ? "unit" : "units"}${standaloneNuclei.length ? ` · ${standaloneNuclei.length} standalone skipped` : ""}`
-      : standaloneNuclei.length > 0
-        ? `${standaloneNuclei.length} standalone ${standaloneNuclei.length === 1 ? "nucleus" : "nuclei"}`
-        : emptyRegions.length > 0
+    : classifiableUnits.length > 0
+      ? `${classifiableUnits.length} biological ${classifiableUnits.length === 1 ? "unit" : "units"}${standaloneNuclei.length ? ` · ${standaloneNuclei.length} nucleus-only` : ""}`
+      : emptyRegions.length > 0
           ? `${emptyRegions.length} empty ${emptyRegions.length === 1 ? "region" : "regions"}`
-        : `${unclassified.length} unclassified ${unclassified.length === 1 ? "polygon" : "polygons"}`;
+          : `${unclassified.length} unclassified ${unclassified.length === 1 ? "polygon" : "polygons"}`;
 
   function handleSearchKey(event: React.KeyboardEvent<HTMLInputElement>): void {
     if (event.key === "ArrowDown" || event.key === "ArrowUp") {
@@ -2177,9 +2176,6 @@ function ProfileInspector({
               {emptyRegionTypes.length > 0 && <option value="Empty">Empty</option>}
             </select>
           </label>
-        )}
-        {!classifiable && standaloneNuclei.length > 0 && (
-          <p>Standalone nuclei cannot imply a cell identity.</p>
         )}
       </section>
 
@@ -2226,8 +2222,8 @@ function ProfileInspector({
           {visibleChoices.map((choice, index) => {
             const choiceNumber = choices.indexOf(choice) + 1;
             const primary = currentPrimary === choice;
-            const eligibleCandidates = cells.flatMap((cell, cellIndex) =>
-              cell.properties.cell_type === choice ? [] : [candidateSets[cellIndex]]
+            const eligibleCandidates = classifiableUnits.flatMap((unit, unitIndex) =>
+              unit.properties.cell_type === choice ? [] : [candidateSets[unitIndex]]
             );
             const candidateForAll = eligibleCandidates.length > 0 && eligibleCandidates.every((items) => items.has(choice));
             const candidateForSome = !candidateForAll && eligibleCandidates.some((items) => items.has(choice));
@@ -2247,7 +2243,7 @@ function ProfileInspector({
                 <button
                   type="button"
                   className={`profile-candidate-toggle ${candidateForAll ? "checked" : candidateForSome ? "mixed" : ""}`}
-                   disabled={profileSelections.length === 0 || eligibleCandidates.length === 0}
+                   disabled={classifiableUnits.length === 0 || eligibleCandidates.length === 0}
                   aria-label={`${candidateForAll ? "Remove" : "Add"} ${choice} candidate`}
                   aria-pressed={candidateForAll}
                   title="Toggle candidate (Shift+T, index, Enter)"
@@ -2260,7 +2256,7 @@ function ProfileInspector({
         </div>
         <div className="profile-clear-types">
           <Button disabled={!classifiable} onClick={() => onPrimary(null)}>Clear primary</Button>
-          <Button disabled={cells.length === 0} onClick={onClearCandidates}>Clear candidates</Button>
+          <Button disabled={classifiableUnits.length === 0} onClick={onClearCandidates}>Clear candidates</Button>
         </div>
       </section>
 

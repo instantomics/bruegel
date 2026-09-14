@@ -44,7 +44,8 @@ export function profileAnnotationColor(
   paired: boolean
 ): string {
   if (kind === "Empty") return "#6f6f6f";
-  if (kind === "Nucleus" && !paired) return "#858b92";
+  const identified = typeof cellType === "string" || (Array.isArray(candidates) && candidates.length > 0);
+  if (kind === "Nucleus" && !paired && !identified) return "#858b92";
   if (mode === "uniform") return spec.color;
   if (mode === "uncertainty") {
     if (Array.isArray(candidates) && candidates.length > 0) return "#d18a25";

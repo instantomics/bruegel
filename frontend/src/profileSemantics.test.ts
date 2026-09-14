@@ -62,7 +62,7 @@ describe("cell/nucleus geometry semantics", () => {
     });
     expect(result.geojson.features[4].properties).toMatchObject({
       parent_cell_id: null,
-      cell_type: null,
+      cell_type: "wrong",
       cell_type_candidates: []
     });
     expect(result.diagnostics[0]).toEqual({
@@ -104,7 +104,7 @@ describe("cell/nucleus classification semantics", () => {
     const primary = applyProfileClassification(data, ["n1", "standalone"], { type: "primary", value: "New" });
     expect(primary.geojson.features[0].properties).toMatchObject({ cell_type: "New", cell_type_candidates: ["Other"] });
     expect(primary.geojson.features[1].properties).toMatchObject({ cell_type: "New", cell_type_candidates: ["Other"] });
-    expect(primary.geojson.features[2].properties).toMatchObject({ cell_type: null, cell_type_candidates: [] });
+    expect(primary.geojson.features[2].properties).toMatchObject({ cell_type: "New", cell_type_candidates: [] });
 
     const candidate = applyProfileClassification(primary.geojson, ["cell"], { type: "candidate", value: "Maybe" });
     expect(candidate.geojson.features[0].properties?.cell_type_candidates).toEqual(["Other", "Maybe"]);

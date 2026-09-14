@@ -235,7 +235,7 @@ def test_reconciliation_uses_full_containment_smallest_parent_and_syncs_classifi
     assert by_id["boundary"].properties["cell_type"] is None
     assert by_id["boundary"].properties["cell_type_candidates"] == ["Beta", "Other"]
     assert by_id["partial"].properties["parent_cell_id"] is None
-    assert by_id["partial"].properties["cell_type"] is None
+    assert by_id["partial"].properties["cell_type"] == "Alpha"
     assert [item.nucleus_id for item in result.diagnostics] == ["boundary", "second"]
     assert result.diagnostics[0].containing_cell_ids == ("small", "large")
     validate_cell_nucleus_annotations(result.annotations)
@@ -255,7 +255,8 @@ def test_reconciliation_uses_full_containment_smallest_parent_and_syncs_classifi
     standalone = next(item for item in unpaired if item.instance_id == "boundary")
     assert standalone.properties["parent_cell_id"] is None
     assert standalone.properties["cell_type"] is None
-    assert standalone.properties["cell_type_candidates"] == []
+    assert standalone.properties["cell_type_candidates"] == ["Beta", "Other"]
+    validate_cell_nucleus_annotations(unpaired, final=True)
 
 
 def test_empty_regions_require_a_subtype_and_cannot_imply_cell_identity():

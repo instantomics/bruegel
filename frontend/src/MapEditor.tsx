@@ -500,14 +500,25 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         });
         const parent = containing[0];
         feature.set("parent_cell_id", parent ? featureIdentifier(parent) : null, true);
-        feature.set("cell_type", parent?.get("cell_type") ?? null, true);
-        feature.set(
-          "cell_type_candidates",
-          parent && Array.isArray(parent.get("cell_type_candidates"))
-            ? structuredClone(parent.get("cell_type_candidates"))
-            : [],
-          true
-        );
+        if (parent) {
+          feature.set("cell_type", parent.get("cell_type") ?? null, true);
+          feature.set(
+            "cell_type_candidates",
+            Array.isArray(parent.get("cell_type_candidates"))
+              ? structuredClone(parent.get("cell_type_candidates"))
+              : [],
+            true
+          );
+        } else {
+          const candidates = Array.isArray(feature.get("cell_type_candidates"))
+            ? [...new Set(feature.get("cell_type_candidates") as string[])]
+            : [];
+          feature.set(
+            "cell_type_candidates",
+            candidates.filter((candidate) => candidate !== feature.get("cell_type")),
+            true
+          );
+        }
         if (containing.length > 1) diagnosticIds.add(featureIdentifier(feature));
       } else if (kind === null || kind === undefined) {
         feature.set("parent_cell_id", null, true);
@@ -631,34 +642,37 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   ): void {
     if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
     const selected = profileUnitFeatures(selectedFeatures());
-    const cells = selected.filter(
-      (feature) => feature.get("_bruegel_group") === profileGroupId && feature.get("annotation_kind") === "Cell"
+    const targets = selected.filter(
+      (feature) => feature.get("_bruegel_group") === profileGroupId && (
+        feature.get("annotation_kind") === "Cell" ||
+        (feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id"))
+      )
     );
-    if (cells.length === 0) return;
-    for (const cell of cells) {
-      const candidates = Array.isArray(cell.get("cell_type_candidates"))
-        ? [...new Set(cell.get("cell_type_candidates") as string[])]
+    if (targets.length === 0) return;
+    for (const target of targets) {
+      const candidates = Array.isArray(target.get("cell_type_candidates"))
+        ? [...new Set(target.get("cell_type_candidates") as string[])]
         : [];
       if (action.type === "primary") {
-        cell.set("cell_type", action.value);
-        cell.set("cell_type_candidates", action.value
+        target.set("cell_type", action.value);
+        target.set("cell_type_candidates", action.value
           ? candidates.filter((candidate) => candidate !== action.value)
           : candidates);
       } else if (action.type === "candidate") {
         continue;
-      } else cell.set("cell_type_candidates", []);
+      } else target.set("cell_type_candidates", []);
     }
     if (action.type === "candidate") {
-      const eligible = cells.filter((cell) => cell.get("cell_type") !== action.value);
-      const remove = eligible.length > 0 && eligible.every((cell) =>
-        Array.isArray(cell.get("cell_type_candidates")) &&
-        (cell.get("cell_type_candidates") as string[]).includes(action.value)
+      const eligible = targets.filter((target) => target.get("cell_type") !== action.value);
+      const remove = eligible.length > 0 && eligible.every((target) =>
+        Array.isArray(target.get("cell_type_candidates")) &&
+        (target.get("cell_type_candidates") as string[]).includes(action.value)
       );
-      for (const cell of eligible) {
-        const candidates = Array.isArray(cell.get("cell_type_candidates"))
-          ? [...new Set(cell.get("cell_type_candidates") as string[])]
+      for (const target of eligible) {
+        const candidates = Array.isArray(target.get("cell_type_candidates"))
+          ? [...new Set(target.get("cell_type_candidates") as string[])]
           : [];
-        cell.set(
+        target.set(
           "cell_type_candidates",
           remove
             ? candidates.filter((candidate) => candidate !== action.value)
@@ -692,9 +706,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         if (name === "cell_type") applySelectedProfileClassification({ type: "primary", value: typeof value === "string" ? value : null });
         else {
           const values = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-          const selectedCells = profileUnitFeatures(selectedFeatures()).filter((feature) => feature.get("annotation_kind") === "Cell");
-          for (const cell of selectedCells) cell.set("cell_type_candidates", values.filter((item) => item !== cell.get("cell_type")));
-          if (selectedCells.length > 0) emitGroup(profileGroupId);
+          const selectedTargets = profileUnitFeatures(selectedFeatures()).filter((feature) =>
+            feature.get("annotation_kind") === "Cell" ||
+            (feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id"))
+          );
+          for (const target of selectedTargets) target.set("cell_type_candidates", values.filter((item) => item !== target.get("cell_type")));
+          if (selectedTargets.length > 0) emitGroup(profileGroupId);
         }
         return;
       }

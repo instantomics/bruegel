@@ -121,8 +121,9 @@ export function reconcileCellNucleusGeoJson(
     const parent = containing[0];
     if (!parent) {
       properties.parent_cell_id = null;
-      properties.cell_type = null;
-      properties.cell_type_candidates = [];
+      properties.cell_type_candidates = stringArray(properties.cell_type_candidates).filter(
+        (candidate) => candidate !== properties.cell_type
+      );
       continue;
     }
     properties.parent_cell_id = featureId(parent);
@@ -186,15 +187,18 @@ export function applyProfileClassification(
 ): ProfileReconciliation {
   const reconciled = reconcileCellNucleusGeoJson(collection);
   const unitIds = new Set(expandProfileUnitIds(reconciled.geojson, selectedIds));
-  const cells = reconciled.geojson.features.filter((feature) =>
-    unitIds.has(featureId(feature)) && feature.properties?.annotation_kind === "Cell"
+  const targets = reconciled.geojson.features.filter((feature) =>
+    unitIds.has(featureId(feature)) && (
+      feature.properties?.annotation_kind === "Cell" ||
+      (feature.properties?.annotation_kind === "Nucleus" && !feature.properties.parent_cell_id)
+    )
   );
   const eligibleCandidates = action.type === "candidate"
-    ? cells.filter((feature) => feature.properties?.cell_type !== action.value)
+    ? targets.filter((feature) => feature.properties?.cell_type !== action.value)
     : [];
   const removeCandidate = action.type === "candidate" && eligibleCandidates.length > 0 &&
     eligibleCandidates.every((feature) => stringArray(feature.properties?.cell_type_candidates).includes(action.value));
-  for (const feature of cells) {
+  for (const feature of targets) {
     const properties = feature.properties as Record<string, AnnotationValue>;
     const candidates = stringArray(properties.cell_type_candidates);
     if (action.type === "primary") {

@@ -47,7 +47,7 @@ def upgrade_legacy_cell_nucleus_annotations(
 def reconcile_cell_nucleus_annotations(
     annotations: Iterable[VectorAnnotation],
 ) -> CellNucleusReconciliation:
-    """Recompute cell/nucleus parent links and nucleus-derived classification."""
+    """Recompute parent links and synchronize paired nucleus classification."""
 
     items = tuple(annotations)
     _validate_unique_polygon_annotations(items)
@@ -86,8 +86,14 @@ def reconcile_cell_nucleus_annotations(
                     )
             else:
                 properties["parent_cell_id"] = None
-                properties["cell_type"] = None
-                properties["cell_type_candidates"] = []
+                candidates = properties.get("cell_type_candidates")
+                candidate_values = list(candidates) if isinstance(candidates, list) else []
+                primary = properties.get("cell_type")
+                properties["cell_type_candidates"] = [
+                    candidate
+                    for candidate in dict.fromkeys(candidate_values)
+                    if candidate != primary
+                ]
         elif kind is None:
             properties["parent_cell_id"] = None
             properties["empty_region_type"] = None
@@ -171,10 +177,6 @@ def validate_cell_nucleus_annotations(
             continue
 
         if parent_id is None:
-            if primary is not None or candidate_values:
-                raise ValueError(
-                    f"Standalone nucleus {annotation.instance_id!r} cannot imply cell identity"
-                )
             continue
         parent = by_id.get(parent_id)
         if parent is None or parent.properties.get("annotation_kind") != "Cell":

@@ -23,9 +23,9 @@ function preferenceKey(projectId: string): string {
   return `bruegel.ui.transcript-colors.v1:${projectId}`;
 }
 
-function normalizeGene(value: unknown): TranscriptGene | null {
+function normalizeGene(value: unknown, groupSize: number): TranscriptGene | null {
   if (!value || typeof value !== "object") return null;
-  const gene = value as Partial<OverlayCategory> & { enabled?: unknown };
+  const gene = value as Partial<OverlayCategory> & { enabled?: unknown; size?: unknown };
   if (!(
     typeof gene.name === "string" &&
     gene.name.length > 0 &&
@@ -35,7 +35,16 @@ function normalizeGene(value: unknown): TranscriptGene | null {
     gene.count >= 0
   )) return null;
   if (gene.enabled !== undefined && typeof gene.enabled !== "boolean") return null;
-  return { name: gene.name, count: gene.count, enabled: gene.enabled ?? true };
+  if (
+    gene.size !== undefined &&
+    (typeof gene.size !== "number" || !Number.isFinite(gene.size) || gene.size < 1 || gene.size > 10)
+  ) return null;
+  return {
+    name: gene.name,
+    count: gene.count,
+    enabled: gene.enabled ?? true,
+    size: gene.size ?? groupSize
+  };
 }
 
 function normalizeGroup(value: unknown, index: number): TranscriptColorGroup | null {
@@ -57,7 +66,7 @@ function normalizeGroup(value: unknown, index: number): TranscriptColorGroup | n
     (typeof group.name !== "string" || group.name.trim().length === 0 || group.name.length > 80)
   ) return null;
   if (group.enabled !== undefined && typeof group.enabled !== "boolean") return null;
-  const genes = group.genes.map(normalizeGene);
+  const genes = group.genes.map((gene) => normalizeGene(gene, group.size!));
   if (genes.some((gene) => gene === null)) return null;
   return {
     id: group.id,

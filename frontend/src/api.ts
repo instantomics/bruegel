@@ -213,7 +213,8 @@ export async function acceptNucleusProposals(
   revision: string,
   proposalRevision: string,
   viewportExtent: [number, number, number, number],
-  csrfToken: string
+  csrfToken: string,
+  proposalInstanceIds?: string[]
 ): Promise<NucleusProposalAcceptResponse> {
   const response = await fetch(url, {
     method: "POST",
@@ -225,7 +226,8 @@ export async function acceptNucleusProposals(
     },
     body: JSON.stringify({
       proposal_revision: proposalRevision,
-      viewport_extent: viewportExtent
+      viewport_extent: viewportExtent,
+      ...(proposalInstanceIds ? { proposal_instance_ids: proposalInstanceIds } : {})
     })
   });
   return readResponse<NucleusProposalAcceptResponse>(response);

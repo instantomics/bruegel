@@ -17,7 +17,7 @@ describe("transcript view preferences", () => {
         color: "#4e79a7",
         size: 4,
         enabled: true,
-        genes: [{ name: "Clec4f", count: 123, enabled: true }]
+        genes: [{ name: "Clec4f", count: 123, enabled: true, size: 4 }]
       }]
     });
   });
@@ -29,5 +29,18 @@ describe("transcript view preferences", () => {
         { id: "b", color: "#f28e2b", size: 4, genes: [{ name: "Lrat", count: 2 }] }
       ]
     })).toBeNull();
+  });
+
+  it("preserves a valid per-gene size instead of the group default", () => {
+    expect(normalizeOverlayViewState({
+      groups: [{
+        id: "first",
+        name: "Kupffer",
+        color: "#4e79a7",
+        size: 4,
+        enabled: true,
+        genes: [{ name: "Clec4f", count: 123, enabled: true, size: 8 }]
+      }]
+    })?.groups[0].genes[0].size).toBe(8);
   });
 });

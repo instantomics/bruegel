@@ -515,6 +515,124 @@ def test_profile_accepts_viewport_proposals_without_filling_occupied_cells(tmp_p
     } == {"empty"}
 
 
+def test_profile_accepts_only_selected_proposals_with_existing_safety_filters(tmp_path: Path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    proposals = [
+        _annotation("occupied", "Nucleus", _polygon(4, 4, 5, 5)),
+        _annotation("edge", "Nucleus", _polygon(14, 14, 15, 15)),
+        _annotation("unselected", "Nucleus", _polygon(10, 10, 11, 11)),
+    ]
+    proposal_path = root / "output/profile/cellpose-nuclei.geojson"
+    proposal_path.parent.mkdir(parents=True)
+    proposal_path.write_text(
+        json.dumps(
+            {"type": "FeatureCollection", "features": [_feature(item) for item in proposals]}
+        ),
+        encoding="utf-8",
+    )
+
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    current = client.get(url).json()
+    proposal_group = client.get("/api/v1/annotations/profile/groups/cellpose_nuclei").json()
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+    saved = client.put(
+        url,
+        json={
+            "geojson": {
+                "type": "FeatureCollection",
+                "features": [
+                    _feature(
+                        _annotation(
+                            "occupied-cell", "Cell", _polygon(0, 0, 8, 8), cell_type="Alpha"
+                        )
+                    ),
+                    _feature(_annotation("existing", "Nucleus", _polygon(1, 1, 2, 2))),
+                ],
+            }
+        },
+        headers={"If-Match": current["revision"], "X-Bruegel-CSRF": csrf},
+    )
+
+    occupied = client.post(
+        url + "/nucleus-proposals/accept",
+        json={
+            "proposal_revision": proposal_group["revision"],
+            "viewport_extent": [0.0, 0.0, 8.0, 8.0],
+            "proposal_instance_ids": ["occupied"],
+        },
+        headers={"If-Match": saved.json()["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert occupied.status_code == 200, occupied.text
+    assert occupied.json()["added"] == 0
+    assert occupied.json()["skipped_occupied"] == 1
+    assert occupied.json()["skipped_outside_viewport"] == 0
+
+    accepted = client.post(
+        url + "/nucleus-proposals/accept",
+        json={
+            "proposal_revision": proposal_group["revision"],
+            "viewport_extent": [0.0, 0.0, 16.0, 16.0],
+            "proposal_instance_ids": ["edge"],
+        },
+        headers={"If-Match": occupied.json()["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert accepted.status_code == 200, accepted.text
+    assert accepted.json()["added"] == 1
+    assert accepted.json()["skipped_outside_viewport"] == 0
+    nuclei = [
+        item
+        for item in accepted.json()["geojson"]["features"]
+        if item["properties"]["annotation_kind"] == "Nucleus"
+    ]
+    assert len(nuclei) == 2
+    added = next(item for item in nuclei if item["id"] != "existing")
+    assert added["geometry"] == _feature(proposals[1])["geometry"]
+
+
+def test_profile_rejects_unknown_selected_proposal_ids_atomically(tmp_path: Path):
+    root = tmp_path / "project"
+    root.mkdir()
+    _write_profile_project(root)
+    proposal_path = root / "output/profile/cellpose-nuclei.geojson"
+    proposal_path.parent.mkdir(parents=True)
+    proposal_path.write_text(
+        json.dumps(
+            {
+                "type": "FeatureCollection",
+                "features": [_feature(_annotation("known", "Nucleus", _polygon(1, 1, 2, 2)))],
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    current = client.get(url).json()
+    proposal_group = client.get("/api/v1/annotations/profile/groups/cellpose_nuclei").json()
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+
+    response = client.post(
+        url + "/nucleus-proposals/accept",
+        json={
+            "proposal_revision": proposal_group["revision"],
+            "viewport_extent": [0.0, 0.0, 16.0, 16.0],
+            "proposal_instance_ids": ["known", "missing"],
+        },
+        headers={"If-Match": current["revision"], "X-Bruegel-CSRF": csrf},
+    )
+
+    assert response.status_code == 422
+    assert response.json()["error"] == {
+        "code": "nucleus_proposal_ids_unknown",
+        "message": "Unknown nucleus proposal instance IDs were requested.",
+        "details": {"unknown_proposal_instance_ids": ["missing"]},
+    }
+    assert not (root / "output/profile/draft.geojson").exists()
+    assert client.get(url).json()["origin"] == "empty"
+
+
 def test_noop_proposal_acceptance_does_not_create_a_draft(tmp_path: Path):
     root = tmp_path / "project"
     root.mkdir()

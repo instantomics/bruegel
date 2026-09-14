@@ -22,7 +22,7 @@ from fastapi import FastAPI, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from shapely.geometry import box
 from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -62,6 +62,7 @@ _CATEGORY_INDEX_CACHE_SIZE = 8
 _CATEGORY_SELECTION_CACHE_SIZE = 16
 _FEATURE_CACHE_SIZE = 32
 _MAX_SELECTED_CATEGORIES = 64
+_MAX_NUCLEUS_PROPOSAL_SELECTION = 10_000
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
 
 
@@ -259,6 +260,16 @@ class GroupWriteResponse(ApiModel):
 class NucleusProposalAcceptRequest(ApiModel):
     proposal_revision: str = Field(min_length=1)
     viewport_extent: list[float] = Field(min_length=4, max_length=4)
+    proposal_instance_ids: list[Annotated[str, Field(min_length=1)]] | None = Field(
+        default=None, max_length=_MAX_NUCLEUS_PROPOSAL_SELECTION
+    )
+
+    @field_validator("proposal_instance_ids")
+    @classmethod
+    def validate_unique_proposal_instance_ids(cls, value: list[str] | None) -> list[str] | None:
+        if value is not None and len(value) != len(set(value)):
+            raise ValueError("proposal_instance_ids must be unique")
+        return value
 
 
 class NucleusProposalAcceptResponse(GroupWriteResponse):
@@ -272,6 +283,7 @@ class NucleusProposalAcceptResponse(GroupWriteResponse):
 class ColorProfileGene(ApiModel):
     name: str = Field(min_length=1, max_length=256)
     enabled: bool
+    size: float | None = Field(default=None, ge=1, le=10)
 
 
 class ColorProfileGroup(ApiModel):
@@ -413,6 +425,7 @@ class FilesystemGroupStore:
         expected_revision: str,
         proposal_revision: str,
         viewport_extent: list[float],
+        proposal_instance_ids: list[str] | None = None,
     ) -> tuple[_CurrentGroup, dict[str, int]]:
         if not group.config.editable or group.draft_path is None:
             raise BackendError(
@@ -453,6 +466,21 @@ class FilesystemGroupStore:
             proposal_annotations = self._normalize(
                 project, proposals, proposal_group.payload, require_complete=False
             ).annotations
+            if proposal_instance_ids is not None:
+                proposals_by_id = {
+                    proposal.instance_id: proposal for proposal in proposal_annotations
+                }
+                unknown_ids = sorted(set(proposal_instance_ids).difference(proposals_by_id))
+                if unknown_ids:
+                    raise BackendError(
+                        "nucleus_proposal_ids_unknown",
+                        "Unknown nucleus proposal instance IDs were requested.",
+                        status_code=422,
+                        details={"unknown_proposal_instance_ids": unknown_ids},
+                    )
+                proposal_annotations = tuple(
+                    proposals_by_id[identifier] for identifier in proposal_instance_ids
+                )
             cells = tuple(
                 annotation
                 for annotation in normalized.annotations
@@ -1246,6 +1274,7 @@ def create_annotation_app(
             expected_revision=_expected_revision(if_match),
             proposal_revision=body.proposal_revision,
             viewport_extent=body.viewport_extent,
+            proposal_instance_ids=body.proposal_instance_ids,
         )
         payload = NucleusProposalAcceptResponse(
             group_id=group_id,

@@ -55,6 +55,7 @@ export interface OverlayCategorySearchResponse {
 
 export interface TranscriptGene extends OverlayCategory {
   enabled: boolean;
+  size: number;
 }
 
 export interface TranscriptColorGroup {
@@ -77,7 +78,7 @@ export interface SavedColorProfileGroup {
   color: string;
   size: number;
   enabled: boolean;
-  genes: Array<{ name: string; enabled: boolean }>;
+  genes: Array<{ name: string; enabled: boolean; size?: number }>;
 }
 
 export interface SavedColorProfile {

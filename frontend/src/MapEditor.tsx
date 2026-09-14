@@ -107,6 +107,7 @@ type VectorFeature = OlFeature<Geometry>;
 type BruegelVectorLayer = VectorLayer<VectorSource<VectorFeature>>;
 
 const geojsonFormat = new GeoJSON();
+const OVERZOOM_LEVELS = 3;
 
 function rasterKey(id: string): string {
   return `raster:${id}`;
@@ -126,6 +127,17 @@ function groupKey(id: string): string {
 
 function resolutions(levelCount: number): number[] {
   return Array.from({ length: levelCount }, (_, zoom) => 2 ** (levelCount - zoom - 1));
+}
+
+function viewResolutions(levelCount: number): number[] {
+  return [
+    ...resolutions(levelCount),
+    ...Array.from({ length: OVERZOOM_LEVELS }, (_, index) => 2 ** -(index + 1))
+  ];
+}
+
+function usefulMaxZoom(project: ProjectDetail): number {
+  return Math.max(1, ...project.rasters.map((raster) => raster.level_count)) - 1 + OVERZOOM_LEVELS;
 }
 
 function overlayLevelCount(project: ProjectDetail): number {
@@ -186,7 +198,7 @@ function overlayTileUrl(
     group.genes.filter((gene) => gene.enabled).map((gene) => ({
       ...gene,
       color: group.color,
-      size: autoscaledDotSize(gene.count, allCounts, group.size)
+      size: autoscaledDotSize(gene.count, allCounts, gene.size)
     }))
   );
   if (overlay.category_tile_url && categories.length === 0) return undefined;
@@ -773,7 +785,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         mapRef.current?.getView().fit(geometry.getExtent(), {
           padding: [90, 90, 90, 90],
           duration: 220,
-          maxZoom: 8
+          maxZoom: usefulMaxZoom(project)
         });
       }
     },
@@ -829,7 +841,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         mapRef.current?.getView().fit(selectionExtent, {
           padding: [90, 90, 90, 90],
           duration: 220,
-          maxZoom: 8
+          maxZoom: usefulMaxZoom(project)
         });
       }
     },
@@ -890,6 +902,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           projection: mapProjection,
           tileGrid,
           tileUrlFunction: (coordinate) => tileUrl(raster.tile_url, raster.level_count, coordinate),
+          interpolate: true,
           wrapX: false,
           transition: 0
         }),
@@ -994,7 +1007,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         projection: mapProjection,
         center: [(xmin + xmax) / 2, -(ymin + ymax) / 2],
         extent,
-        resolutions: resolutions(maximumLevels),
+        resolutions: viewResolutions(maximumLevels),
         constrainResolution: false,
         showFullExtent: true
       })

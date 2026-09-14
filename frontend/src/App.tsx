@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { FeatureCollection } from "geojson";
 import {
   ApiError,
@@ -29,6 +29,12 @@ import {
 } from "./displayColors";
 import { Badge, Button, Notice, PanelHeader } from "./ui";
 import { advanceTypeCommand, reconcileCellNucleusGeoJson, type TypeCommand } from "./profileSemantics";
+import {
+  activateRasterPlane,
+  inferRasterPresentation,
+  rasterDisplayLabel,
+  type RasterStack
+} from "./rasterStacks";
 import {
   loadProfileViewPreferences,
   loadOverlayViewStates,
@@ -92,6 +98,16 @@ function routeDirectDescriptor(): string | null {
 
 function messageFrom(error: unknown): string {
   return error instanceof Error ? error.message : "An unexpected request error occurred";
+}
+
+function apiErrorGroupId(error: ApiError): string | null {
+  if (!error.payload || typeof error.payload !== "object" || !("error" in error.payload)) return null;
+  const body = (error.payload as { error?: unknown }).error;
+  if (!body || typeof body !== "object" || !("details" in body)) return null;
+  const details = (body as { details?: unknown }).details;
+  if (!details || typeof details !== "object" || !("group_id" in details)) return null;
+  const groupId = (details as { group_id?: unknown }).group_id;
+  return typeof groupId === "string" ? groupId : null;
 }
 
 function RestartButton({ csrfToken, available }: { csrfToken: string; available: boolean }) {
@@ -250,6 +266,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [documents, setDocuments] = useState<GroupDocument[] | null>(null);
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
+  const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
   const [overlayViewStates, setOverlayViewStates] = useState<OverlayViewStates>({});
   const [overlayPreferencesReady, setOverlayPreferencesReady] = useState(false);
@@ -309,10 +326,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setProject(detail);
         setDocuments(groups);
         documentsRef.current = groups;
-        setLayerSettings({
+        const rasterPresentation = inferRasterPresentation(detail.rasters);
+        const restoredLayerSettings = {
           ...initialLayerSettings(detail, restoredOverlayStates),
           ...(detail.annotation_profile ? profilePreferences.layers : {})
-        });
+        };
+        setRasterPlane(rasterPresentation.initialPlane);
+        setLayerSettings(
+          rasterPresentation.initialPlane === null
+            ? restoredLayerSettings
+            : activateRasterPlane(
+                rasterPresentation.stacks,
+                restoredLayerSettings,
+                rasterPresentation.initialPlane
+              )
+        );
         setProfileDisplayMode(profilePreferences.colorMode);
         setProfileLineWeight(profilePreferences.lineWeight);
         setDefaultCellType(detail.annotation_profile ? null : "Uncertain");
@@ -486,12 +514,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
 
-  async function addNucleiInViewport(): Promise<void> {
+  async function addNucleusProposals(
+    extent: [number, number, number, number] | null,
+    proposalInstanceIds?: string[]
+  ): Promise<void> {
     const profile = project?.annotation_profile;
     const target = profileDocument;
     const proposals = nucleusProposalDocument;
-    const extent = mapEditorRef.current?.getViewportExtent();
     if (!project || !profile?.accept_nucleus_proposals_url || !target || !proposals || !extent) return;
+    if (proposalInstanceIds && proposalInstanceIds.length === 0) return;
     if (target.status !== "clean") {
       setNucleusProposalState({
         pending: false,
@@ -507,7 +538,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         target.payload.revision,
         proposals.payload.revision,
         extent,
-        project.csrf_token
+        project.csrf_token,
+        proposalInstanceIds
       );
       const latest = documentsRef.current?.find(
         (document) => document.spec.group_id === target.spec.group_id
@@ -525,10 +557,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         return;
       }
       const skipped = result.skipped_occupied + result.skipped_overlap + result.skipped_empty;
+      const selectedTransfer = proposalInstanceIds !== undefined;
       if (result.added === 0) {
         setNucleusProposalState({
           pending: false,
-          message: `No nuclei added${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+          message: `No ${selectedTransfer ? "selected " : ""}nuclei added${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
           error: false
         });
         return;
@@ -560,14 +593,32 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ) ?? null;
       documentsRef.current = next;
       setDocuments(next);
+      if (selectedTransfer) mapEditorRef.current?.clearSelection();
       setNucleusProposalState({
         pending: false,
-        message: `${result.added} nuclei added${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+        message: `${result.added} ${selectedTransfer ? "selected " : ""}nuclei added${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
         error: false
       });
     } catch (error) {
       if (error instanceof ApiError && (error.status === 409 || error.status === 412)) {
-        await loadConflict(target.spec.group_id, error.message);
+        const changedGroupId = apiErrorGroupId(error);
+        if (changedGroupId === proposals.spec.group_id) {
+          try {
+            const reloaded = await getGroup(proposals.spec.url);
+            mapEditorRef.current?.replaceGroup(proposals.spec.group_id, reloaded.geojson);
+            setDocuments((existing) =>
+              existing?.map((document) =>
+                document.spec.group_id === proposals.spec.group_id
+                  ? { ...document, payload: reloaded, status: "clean", version: document.version + 1 }
+                  : document
+              ) ?? null
+            );
+          } catch {
+            // The original revision error remains the useful message.
+          }
+        } else if (changedGroupId === target.spec.group_id) {
+          await loadConflict(target.spec.group_id, error.message);
+        }
       }
       setNucleusProposalState({ pending: false, message: messageFrom(error), error: true });
     }
@@ -616,6 +667,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setAnnotationMode(mode);
     setDrawMode("polygon");
     setLassoMode(false);
+    setBulkSelectMode(false);
     setPolygonOperation(null);
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
@@ -680,6 +732,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         setLassoMode(true);
+        setBulkSelectMode(false);
         setDrawMode(null);
         setAnnotationMode(null);
         setPolygonOperation(null);
@@ -699,6 +752,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ) {
         event.preventDefault();
         setSplitNucleusMode(true);
+        setBulkSelectMode(false);
         setFillEmptyRegionType(null);
         setDrawMode(null);
         setLassoMode(false);
@@ -717,6 +771,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ) {
         event.preventDefault();
         setFillEmptyRegionType(emptyRegionType);
+        setBulkSelectMode(false);
         setDrawMode(null);
         setLassoMode(false);
         setAnnotationMode(null);
@@ -742,6 +797,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (key === "v") {
         event.preventDefault();
         setDrawMode(null);
+        setBulkSelectMode(false);
         setAnnotationMode(null);
         setLassoMode(false);
         setPolygonOperation(null);
@@ -878,6 +934,34 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ...existing,
       [key]: { ...existing[key], ...change }
     }));
+  }
+
+  function updateRasterStack(
+    stack: RasterStack,
+    change: Partial<{ visible: boolean; opacity: number }>
+  ): void {
+    setLayerSettings((existing) => {
+      const next = { ...existing };
+      const current = stack.planes.find((item) => item.z === rasterPlane);
+      const logicalVisible = stack.planes.some(
+        (item) => existing[`raster:${item.raster.raster_id}`]?.visible
+      );
+      const opacity = current
+        ? existing[`raster:${current.raster.raster_id}`]?.opacity ?? current.raster.opacity
+        : stack.planes[0].raster.opacity;
+      for (const item of stack.planes) {
+        next[`raster:${item.raster.raster_id}`] = {
+          visible: (change.visible ?? logicalVisible) && item.z === rasterPlane,
+          opacity: change.opacity ?? opacity
+        };
+      }
+      return next;
+    });
+  }
+
+  function selectRasterPlane(plane: number, stacks: RasterStack[]): void {
+    setRasterPlane(plane);
+    setLayerSettings((existing) => activateRasterPlane(stacks, existing, plane));
   }
 
   function updateExpression(expressionId: string, change: Partial<ExpressionViewState>): void {
@@ -1057,6 +1141,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }
   if (!project || !documents) return <Loading label={`Opening ${projectId}`} fullPage />;
 
+  const rasterPresentation = inferRasterPresentation(project.rasters);
   const activeDocument = documents.find((document) => document.spec.group_id === activeGroupId) ?? null;
   const selectedDocument = documents.find((document) => document.spec.group_id === selection?.groupId) ?? null;
   const editableSelectionCount = selections.filter((item) =>
@@ -1082,15 +1167,31 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
+  const proposalInstanceIds = new Set(
+    nucleusProposalDocument?.payload.geojson.features.flatMap((feature) => {
+      const value = feature.properties?.instance_id ?? feature.id;
+      return (typeof value === "string" && value.length > 0) || typeof value === "number"
+        ? [String(value)]
+        : [];
+    }) ?? []
+  );
+  const selectedProposalInstanceIds = nucleusProposalDocument
+    ? [...new Set(selections.flatMap((item) => {
+        if (item.groupId !== nucleusProposalDocument.spec.group_id) return [];
+        return proposalInstanceIds.has(item.id) ? [item.id] : [];
+      }))]
+    : [];
   const activeHistory = activeGroupId ? historiesRef.current[activeGroupId] : undefined;
   const canUndo = Boolean(activeHistory?.undo.length && activeDocument?.status !== "conflict");
   const canRedo = Boolean(activeHistory?.redo.length && activeDocument?.status !== "conflict");
   const selectedProfileUnitCount = isProfile
     ? selections.filter((item) =>
-        item.properties.annotation_kind === "Cell" ||
-        (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id) ||
-        item.properties.annotation_kind === "Empty" ||
-        !["Cell", "Nucleus", "Empty"].includes(String(item.properties.annotation_kind ?? ""))
+        item.groupId === profileDocument?.spec.group_id && (
+          item.properties.annotation_kind === "Cell" ||
+          (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id) ||
+          item.properties.annotation_kind === "Empty" ||
+          !["Cell", "Nucleus", "Empty"].includes(String(item.properties.annotation_kind ?? ""))
+        )
       ).length
     : 0;
   const drawProperties: Record<string, AnnotationValue> =
@@ -1167,13 +1268,77 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         <aside className="layers-panel panel">
           <PanelHeader
             title="Layers"
-            meta={<Badge>{project.rasters.length + project.overlays.length + project.expressions.length + project.groups.length}</Badge>}
+            meta={
+              <Badge>
+                {rasterPresentation.ordinary.length + rasterPresentation.stacks.length +
+                  project.overlays.length + project.expressions.length + project.groups.length}
+              </Badge>
+            }
           />
           <LayerSection title="Raster evidence">
-            {project.rasters.map((layer) => (
+            {rasterPresentation.stacks.map((stack) => {
+              const activePlane = stack.planes.find((item) => item.z === rasterPlane);
+              const setting = activePlane
+                ? layerSettings[`raster:${activePlane.raster.raster_id}`]
+                : undefined;
+              return (
+                <LayerControl
+                  key={stack.id}
+                  label={stack.label}
+                  detail={activePlane?.raster.available ? `${activePlane.raster.level_count} pyramid levels` : "Unavailable"}
+                  color="#d49145"
+                  disabled={!activePlane?.raster.available}
+                  setting={{
+                    visible: stack.planes.some(
+                      (item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible
+                    ),
+                    opacity: setting?.opacity ?? stack.planes[0].raster.opacity
+                  }}
+                  onChange={(change) => updateRasterStack(stack, change)}
+                />
+              );
+            })}
+            {rasterPresentation.stacks.length > 0 && rasterPresentation.planes.length > 0 && (
+              <div className="raster-plane-control">
+                <span>Z plane</span>
+                <button
+                  type="button"
+                  aria-label="Previous z plane"
+                  title="Previous z plane"
+                  onClick={() => {
+                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
+                    selectRasterPlane(
+                      rasterPresentation.planes[(index - 1 + rasterPresentation.planes.length) % rasterPresentation.planes.length],
+                      rasterPresentation.stacks
+                    );
+                  }}
+                >-</button>
+                <select
+                  className="pt-input"
+                  value={rasterPlane ?? rasterPresentation.planes[0]}
+                  aria-label="Raster z plane"
+                  onChange={(event) => selectRasterPlane(Number(event.target.value), rasterPresentation.stacks)}
+                >
+                  {rasterPresentation.planes.map((plane) => <option value={plane} key={plane}>z{plane}</option>)}
+                </select>
+                <button
+                  type="button"
+                  aria-label="Next z plane"
+                  title="Next z plane"
+                  onClick={() => {
+                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
+                    selectRasterPlane(
+                      rasterPresentation.planes[(index + 1) % rasterPresentation.planes.length],
+                      rasterPresentation.stacks
+                    );
+                  }}
+                >+</button>
+              </div>
+            )}
+            {rasterPresentation.ordinary.map((layer) => (
               <LayerControl
                 key={layer.raster_id}
-                label={layer.label}
+                label={rasterDisplayLabel(layer)}
                 detail={layer.available ? `${layer.level_count} pyramid levels` : "Unavailable"}
                 color="#d49145"
                 disabled={!layer.available}
@@ -1275,14 +1440,23 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             {isProfile ? (
               <div className="tool-group profile-tools">
                 <Button
-                  active={!drawMode && !lassoMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !vertexDeleteMode}
+                  active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !vertexDeleteMode}
                   title="Select and edit biological units (V)"
                   aria-keyshortcuts="V"
                   onClick={() => {
-                    setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                    setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
                     setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="select" />Select</Button>
+                <Button
+                  active={bulkSelectMode}
+                  aria-pressed={bulkSelectMode}
+                  title="Select multiple annotations or read-only Cellpose proposals"
+                  onClick={() => {
+                    setBulkSelectMode(!bulkSelectMode); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
+                  }}
+                >Bulk select</Button>
                 <Button
                   active={annotationMode === "cell"}
                   title="Draw a cell polygon (C)"
@@ -1319,8 +1493,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       title="Fill a completely enclosed empty region (F)"
                       aria-keyshortcuts="F"
                       onClick={() => {
-                        setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
-                        setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                         setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
+                        setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
                         setPolygonOperation(null); setSplitNucleusMode(false); setVertexDeleteMode(false);
                         setOperationError(null);
                       }}
@@ -1332,7 +1506,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   title="Freehand-select fully contained cells (R)"
                   aria-keyshortcuts="R"
                   onClick={() => {
-                    setLassoMode(!lassoMode); setDrawMode(null); setAnnotationMode(null);
+                    setLassoMode(!lassoMode); setBulkSelectMode(false); setDrawMode(null); setAnnotationMode(null);
                     setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="lasso" />Lasso</Button>
@@ -1343,7 +1517,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   aria-keyshortcuts="S"
                   onClick={() => {
                     setSplitNucleusMode(!splitNucleusMode);
-                    setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                    setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
                     setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 >Split nucleus</Button>
@@ -1567,7 +1741,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             title="Inspector"
             meta={
               isProfile && selections.length > 0
-                ? <Badge>{selectedProfileUnitCount} {selectedProfileUnitCount === 1 ? "unit" : "units"}</Badge>
+                ? selectedProfileUnitCount > 0
+                  ? <Badge>{selectedProfileUnitCount} {selectedProfileUnitCount === 1 ? "unit" : "units"}</Badge>
+                  : <Badge>{selectedProposalInstanceIds.length} {selectedProposalInstanceIds.length === 1 ? "proposal" : "proposals"}</Badge>
                 : selections.length > 1
                 ? <Badge>{selections.length} selected</Badge>
                 : selection
@@ -1579,7 +1755,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             <ProfileInspector
               document={profileDocument}
               selections={selections}
-              focused={selection}
+              focused={selection?.groupId === profileDocument.spec.group_id ? selection : null}
               nextPrimary={defaultCellType}
               displayMode={profileDisplayMode}
               lineWeight={profileLineWeight}
@@ -1598,6 +1774,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 nucleusProposalDocument.payload.geojson.features.length > 0
               )}
               nucleusProposalPending={nucleusProposalState.pending}
+              selectedProposalCount={selectedProposalInstanceIds.length}
               nucleusProposalMessage={nucleusProposalState.message}
               nucleusProposalError={nucleusProposalState.error}
               onPrimary={(value) => {
@@ -1638,11 +1815,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 setPolygonOperation(polygonOperation === operation ? null : operation);
                 setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
               }}
-              onSplitNucleus={() => {
+               onSplitNucleus={() => {
                 setSplitNucleusMode(!splitNucleusMode);
                 setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
-              }}
-              onAddNuclei={() => void addNucleiInViewport()}
+               }}
+               onAddNuclei={() => void addNucleusProposals(mapEditorRef.current?.getViewportExtent() ?? null)}
+               onAddSelectedNuclei={() => void addNucleusProposals(
+                 project.coordinate_extent,
+                 selectedProposalInstanceIds
+               )}
             />
           ) : selections.length > 1 ? (
             <BulkInspector
@@ -1780,6 +1961,24 @@ function ToolIcon({ name }: { name: "select" | "cell" | "nucleus" | "lasso" | "u
   );
 }
 
+function EyeIcon({ visible }: { visible: boolean }) {
+  return (
+    <svg className="eye-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path
+        d="M2.5 10s2.7-5 7.5-5 7.5 5 7.5 5-2.7 5-7.5 5-7.5-5-7.5-5Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <circle cx="10" cy="10" r="2.2" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      {!visible && (
+        <path d="m3 3 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      )}
+    </svg>
+  );
+}
+
 function ProfileInspector({
   document,
   selections,
@@ -1797,6 +1996,7 @@ function ProfileInspector({
   emptyRegionType,
   nucleusProposalsAvailable,
   nucleusProposalPending,
+  selectedProposalCount,
   nucleusProposalMessage,
   nucleusProposalError,
   onPrimary,
@@ -1812,7 +2012,8 @@ function ProfileInspector({
   onVertexDelete,
   onPolygonOperation,
   onSplitNucleus,
-  onAddNuclei
+  onAddNuclei,
+  onAddSelectedNuclei
 }: {
   document: GroupDocument;
   selections: SelectedAnnotation[];
@@ -1830,6 +2031,7 @@ function ProfileInspector({
   emptyRegionType: string | null;
   nucleusProposalsAvailable: boolean;
   nucleusProposalPending: boolean;
+  selectedProposalCount: number;
   nucleusProposalMessage: string | null;
   nucleusProposalError: boolean;
   onPrimary: (value: string | null) => void;
@@ -1846,29 +2048,33 @@ function ProfileInspector({
   onPolygonOperation: (operation: PolygonOperation) => void;
   onSplitNucleus: () => void;
   onAddNuclei: () => void;
+  onAddSelectedNuclei: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [activeResult, setActiveResult] = useState(0);
   const choices = cellTypeChoices(document.spec);
   const normalizedQuery = query.trim().toLowerCase();
   const visibleChoices = choices.filter((choice) => choice.toLowerCase().includes(normalizedQuery));
-  const cells = selections.filter((item) => item.properties.annotation_kind === "Cell");
-  const nuclei = selections.filter((item) => item.properties.annotation_kind === "Nucleus");
-  const emptyRegions = selections.filter((item) => item.properties.annotation_kind === "Empty");
+  const profileSelections = selections.filter((item) => item.groupId === document.spec.group_id);
+  const cells = profileSelections.filter((item) => item.properties.annotation_kind === "Cell");
+  const nuclei = profileSelections.filter((item) => item.properties.annotation_kind === "Nucleus");
+  const emptyRegions = profileSelections.filter((item) => item.properties.annotation_kind === "Empty");
   const standaloneNuclei = nuclei.filter((item) => !item.properties.parent_cell_id);
-  const unclassified = selections.filter((item) =>
+  const unclassified = profileSelections.filter((item) =>
     !["Cell", "Nucleus", "Empty"].includes(String(item.properties.annotation_kind ?? ""))
   );
-  const contextProperties = selections.length > 0
-    ? selections.map((item) => item.properties)
+  const contextProperties = profileSelections.length > 0
+    ? profileSelections.map((item) => item.properties)
     : document.payload.geojson.features.map((item) => (item.properties ?? {}) as Record<string, AnnotationValue>);
   const contextCells = contextProperties.filter((item) => item.annotation_kind === "Cell");
   const contextNuclei = contextProperties.filter((item) => item.annotation_kind === "Nucleus");
   const contextEmpty = contextProperties.filter((item) => item.annotation_kind === "Empty");
   const contextStandalone = contextNuclei.filter((item) => !item.parent_cell_id);
-  const classifiable = selections.length === 0 || cells.length > 0;
+  const classifiable = profileSelections.length === 0
+    ? selectedProposalCount === 0
+    : cells.length > 0;
   const primaryValues = new Set(cells.map((item) => item.properties.cell_type ?? null));
-  const currentPrimary = selections.length === 0
+  const currentPrimary = profileSelections.length === 0
     ? nextPrimary
     : primaryValues.size === 1
       ? [...primaryValues][0]
@@ -1882,12 +2088,14 @@ function ProfileInspector({
     !item.cell_type &&
     (!Array.isArray(item.cell_type_candidates) || item.cell_type_candidates.length === 0)
   );
-  const selectedIds = new Set(selections.map((item) => item.id));
+  const selectedIds = new Set(profileSelections.map((item) => item.id));
   const diagnostics = document.payload.diagnostics.filter((item) =>
     selectedIds.size === 0 || selectedIds.has(item.nucleus_id) || item.containing_cell_ids.some((id) => selectedIds.has(id))
   );
-  const target = selections.length === 0
-    ? "Next annotation"
+  const target = profileSelections.length === 0
+    ? selectedProposalCount > 0
+      ? `${selectedProposalCount} Cellpose ${selectedProposalCount === 1 ? "proposal" : "proposals"}`
+      : "Next annotation"
     : cells.length > 0
       ? `${cells.length} biological ${cells.length === 1 ? "unit" : "units"}${standaloneNuclei.length ? ` · ${standaloneNuclei.length} standalone skipped` : ""}`
       : standaloneNuclei.length > 0
@@ -1991,7 +2199,7 @@ function ProfileInspector({
                 <button
                   type="button"
                   className={`profile-candidate-toggle ${candidateForAll ? "checked" : candidateForSome ? "mixed" : ""}`}
-                  disabled={selections.length === 0 || eligibleCandidates.length === 0}
+                   disabled={profileSelections.length === 0 || eligibleCandidates.length === 0}
                   aria-label={`${candidateForAll ? "Remove" : "Add"} ${choice} candidate`}
                   aria-pressed={candidateForAll}
                   title="Toggle candidate (Shift+T, index, Enter)"
@@ -2010,8 +2218,17 @@ function ProfileInspector({
 
       <section className="profile-context">
         <h3>Context</h3>
-        <div className="nucleus-proposal-action">
-          <Button
+         <div className="nucleus-proposal-action">
+           <Button
+             tone="primary"
+             disabled={selectedProposalCount === 0 || nucleusProposalPending}
+             onClick={onAddSelectedNuclei}
+           >
+             {nucleusProposalPending
+               ? "Adding nuclei..."
+               : `Transfer selected proposals${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
+           </Button>
+           <Button
             disabled={!nucleusProposalsAvailable || nucleusProposalPending}
             onClick={onAddNuclei}
           >
@@ -2024,7 +2241,7 @@ function ProfileInspector({
         </div>
         <dl>
           <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty</dd></div>
-          <div><dt>Completeness</dt><dd className={incompleteCells.length ? "warning-text" : ""}>{incompleteCells.length ? `${incompleteCells.length} ${selections.length ? "selected " : ""}cells need a type` : `${selections.length ? "Selected" : "All"} cells complete`}</dd></div>
+           <div><dt>Completeness</dt><dd className={incompleteCells.length ? "warning-text" : ""}>{incompleteCells.length ? `${incompleteCells.length} ${profileSelections.length ? "selected " : ""}cells need a type` : `${profileSelections.length ? "Selected" : "All"} cells complete`}</dd></div>
         </dl>
         {diagnostics.map((item) => (
           <Notice tone="warning" key={item.nucleus_id}>
@@ -2034,7 +2251,7 @@ function ProfileInspector({
         <div className="profile-context-actions">
           <Button disabled={selections.length === 0} onClick={onLocate}>Locate</Button>
           <Button disabled={selections.length === 0} onClick={onClear}>Clear selection</Button>
-          <Button tone="danger" disabled={selections.length === 0 || !document.spec.editable} onClick={onDelete}>Delete unit</Button>
+           <Button tone="danger" disabled={profileSelections.length === 0 || !document.spec.editable} onClick={onDelete}>Delete unit</Button>
         </div>
         {selectedEditablePolygon && (
           <div className="profile-geometry-tools">
@@ -2477,6 +2694,11 @@ function OverlayControl({
   const [newProfileName, setNewProfileName] = useState("");
   const [profilePending, setProfilePending] = useState(false);
   const [profileMessage, setProfileMessage] = useState<string | null>(null);
+  const [configureOpen, setConfigureOpen] = useState(false);
+  const configureTitleId = useId();
+  const configureButtonRef = useRef<HTMLButtonElement>(null);
+  const configureCloseRef = useRef<HTMLButtonElement>(null);
+  const configureModalRef = useRef<HTMLElement>(null);
   const groups = viewState?.groups ?? [];
   const groupsRef = useRef(groups);
   groupsRef.current = groups;
@@ -2500,6 +2722,45 @@ function OverlayControl({
       active = false;
     };
   }, [supportsCategories]);
+
+  useEffect(() => {
+    if (!configureOpen) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => configureCloseRef.current?.focus(), 0);
+    function handleModalKey(event: KeyboardEvent): void {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setConfigureOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusable = [...(configureModalRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+      ) ?? [])];
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!configureModalRef.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    window.addEventListener("keydown", handleModalKey, true);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", handleModalKey, true);
+      (configureButtonRef.current ?? previousFocus)?.focus();
+    };
+  }, [configureOpen]);
 
   useEffect(() => {
     const normalizedQuery = query.trim();
@@ -2541,7 +2802,7 @@ function OverlayControl({
       onViewStateChange({
         groups: groups.map((group) =>
           group.id === activeGroup.id
-            ? { ...group, genes: [...group.genes, { ...category, enabled: true }] }
+            ? { ...group, genes: [...group.genes, { ...category, enabled: true, size: group.size }] }
             : group
         )
       });
@@ -2554,7 +2815,7 @@ function OverlayControl({
           color: ANNOTATION_PALETTE[0],
           size: 4,
           enabled: true,
-          genes: [{ ...category, enabled: true }]
+          genes: [{ ...category, enabled: true, size: 4 }]
         }]
       });
       setActiveGroupId(id);
@@ -2629,6 +2890,19 @@ function OverlayControl({
     }
   }
 
+  function updateGene(groupId: string, name: string, change: { size: number }): void {
+    onViewStateChange({
+      groups: groups.map((group) =>
+        group.id === groupId
+          ? {
+              ...group,
+              genes: group.genes.map((gene) => gene.name === name ? { ...gene, ...change } : gene)
+            }
+          : group
+      )
+    });
+  }
+
   function removeGroup(id: string): void {
     const remaining = groups.filter((group) => group.id !== id);
     onViewStateChange({ groups: remaining });
@@ -2662,7 +2936,11 @@ function OverlayControl({
           color: group.color,
           size: group.size,
           enabled: group.enabled,
-          genes: group.genes.map((gene) => ({ name: gene.name, enabled: gene.enabled }))
+          genes: group.genes.map((gene) => ({
+            name: gene.name,
+            enabled: gene.enabled,
+            size: gene.size
+          }))
         })),
         profileLibrary.revision,
         csrfToken
@@ -2710,7 +2988,7 @@ function OverlayControl({
             missing += 1;
             return [];
           }
-          return [{ ...category, enabled: gene.enabled }];
+          return [{ ...category, enabled: gene.enabled, size: gene.size ?? group.size }];
         })
       }));
       if (JSON.stringify(groupsRef.current) !== startingGroups) {
@@ -2769,180 +3047,36 @@ function OverlayControl({
       />
       {overlay.available && supportsCategories && (
         <div className="expression-body">
-          <div className="overlay-profile-library">
-            <div><strong>Color profiles</strong><small>Shared across projects</small></div>
-            <select
-              className="pt-input"
-              value={selectedProfileName}
-              disabled={profilePending || !profileLibrary?.profiles.length}
-              aria-label="Saved color profile"
-              onChange={(event) => setSelectedProfileName(event.target.value)}
-            >
-              {!profileLibrary?.profiles.length && <option value="">No saved profiles</option>}
-              {profileLibrary?.profiles.map((profile) => (
-                <option value={profile.name} key={profile.name}>{profile.name}</option>
-              ))}
-            </select>
-            <div>
-              <button
-                type="button"
-                disabled={profilePending || !selectedProfileName}
-                onClick={() => {
-                  const profile = profileLibrary?.profiles.find((item) => item.name === selectedProfileName);
-                  if (profile) void loadColorProfile(profile);
-                }}
-              >Load</button>
-              <button
-                type="button"
-                disabled={profilePending || !selectedProfileName}
-                onClick={() => {
-                  const profile = profileLibrary?.profiles.find((item) => item.name === selectedProfileName);
-                  if (profile) void removeColorProfile(profile);
-                }}
-              >Delete</button>
-            </div>
-            <input
-              className="pt-input"
-              value={newProfileName}
-              maxLength={80}
-              placeholder="New profile name"
-              aria-label="New color profile name"
-              onChange={(event) => setNewProfileName(event.target.value)}
-            />
-            <button
-              type="button"
-              disabled={profilePending || groups.length === 0}
-              onClick={() => void saveColorProfile()}
-            >{profilePending ? "Working..." : "Save current"}</button>
-            {profileMessage && <small role="status">{profileMessage}</small>}
-          </div>
           <div className="overlay-group-heading">
             <span>{groups.length} colours · {selectedGenes.length} genes · saved in this browser</span>
-            <div>
-              {groups.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    onViewStateChange({ groups: [] });
-                    onLayerChange({ visible: false });
-                    setActiveGroupId(null);
-                  }}
-                >
-                  Clear
-                </button>
-              )}
-              <button type="button" onClick={addGroup}>Add colour</button>
-            </div>
+            <button
+              ref={configureButtonRef}
+              type="button"
+              className="overlay-configure-button"
+              onClick={() => setConfigureOpen(true)}
+            >Configure</button>
           </div>
-          <label className="expression-search">
-            <span>
-              {activeGroup
-                ? `Add gene to colour ${groups.indexOf(activeGroup) + 1}`
-                : "Find transcripts by gene"}
-            </span>
-            <input
-              className="pt-input"
-              type="search"
-              value={query}
-              autoComplete="off"
-              disabled={selectedGenes.length >= MAX_OVERLAY_GENES}
-              placeholder={
-                selectedGenes.length >= MAX_OVERLAY_GENES ? "64 gene maximum" : "Search genes"
-              }
-              onChange={(event) => setQuery(event.target.value)}
-            />
-          </label>
-          <div className="expression-search-status" role="status">
-            {searching ? "Searching..." : searchError}
-          </div>
-          {results.length > 0 && (
-            <div className="expression-results" aria-label={`${overlay.label} gene search results`}>
-              {results.map((category) => (
-                <button type="button" key={category.name} onClick={() => selectCategory(category)}>
-                  <span>{category.name}</span>
-                  <small>{category.count.toLocaleString()} transcripts</small>
-                </button>
-              ))}
-            </div>
-          )}
           {groups.length > 0 ? (
-            <div className="transcript-color-groups">
-              {groups.map((group, index) => (
+            <div className="transcript-color-groups transcript-summary-groups">
+              {groups.map((group) => (
                 <div
-                  className={`transcript-color-group ${group.id === activeGroup?.id ? "active" : ""} ${group.enabled ? "" : "disabled"}`}
+                  className={`transcript-color-group ${group.enabled ? "" : "disabled"}`}
                   key={group.id}
-                  onClick={() => setActiveGroupId(group.id)}
                 >
                   <div className="transcript-color-group-header">
                     <i className="transcript-color-preview" style={{ backgroundColor: group.color }} />
-                    <button
-                      type="button"
-                      aria-label={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
-                      aria-pressed={group.enabled}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        updateGroup(group.id, { enabled: !group.enabled });
-                      }}
-                    >
-                      {group.enabled ? "Hide" : "Show"}
-                    </button>
-                    <input
-                      className="pt-input transcript-color-name"
-                      value={group.name}
-                      maxLength={80}
-                      aria-label={`Name for colour ${index + 1}`}
-                      onClick={(event) => event.stopPropagation()}
-                      onChange={(event) => updateGroup(group.id, { name: event.target.value })}
-                      onBlur={(event) => {
-                        if (event.target.value.trim()) updateGroup(group.id, { name: event.target.value.trim() });
-                        else updateGroup(group.id, { name: `Colour ${index + 1}` });
-                      }}
-                    />
+                    <strong className="transcript-summary-name">{group.name}</strong>
                     <small>{group.genes.length} {group.genes.length === 1 ? "gene" : "genes"}</small>
                     <button
                       type="button"
-                      disabled={index === 0}
-                      aria-label={`Move ${group.name} up`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        moveGroup(group.id, -1);
-                      }}
-                    >Up</button>
-                    <button
-                      type="button"
-                      disabled={index === groups.length - 1}
-                      aria-label={`Move ${group.name} down`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        moveGroup(group.id, 1);
-                      }}
-                    >Down</button>
-                    <button
-                      type="button"
-                      aria-label={`Remove colour ${index + 1}`}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        removeGroup(group.id);
-                      }}
+                      className="eye-button"
+                      aria-label={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
+                      aria-pressed={group.enabled}
+                      title={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
+                      onClick={() => updateGroup(group.id, { enabled: !group.enabled })}
                     >
-                      Remove
+                      <EyeIcon visible={group.enabled} />
                     </button>
-                  </div>
-                  <div className="annotation-palette" aria-label={`Palette for colour ${index + 1}`}>
-                    {ANNOTATION_PALETTE.map((color) => (
-                      <button
-                        type="button"
-                        key={color}
-                        className={group.color.toLowerCase() === color ? "selected" : ""}
-                        style={{ backgroundColor: color }}
-                        aria-label={`Use ${color} for colour ${index + 1}`}
-                        aria-pressed={group.color.toLowerCase() === color}
-                        onClick={(event) => {
-                          event.stopPropagation();
-                          updateGroup(group.id, { color });
-                        }}
-                      />
-                    ))}
                   </div>
                   <div className="transcript-gene-chips">
                     {group.genes.map((gene) => (
@@ -2951,46 +3085,261 @@ function OverlayControl({
                         <small>{gene.count.toLocaleString()}</small>
                         <button
                           type="button"
+                          className="eye-button"
                           aria-label={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
                           aria-pressed={gene.enabled}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            toggleGene(group.id, gene.name);
-                          }}
-                        >{gene.enabled ? "Hide" : "Show"}</button>
-                        <button
-                          type="button"
-                          aria-label={`Remove ${gene.name}`}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            removeGene(group.id, gene.name);
-                          }}
-                        >
-                          ×
-                        </button>
+                          title={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
+                          onClick={() => toggleGene(group.id, gene.name)}
+                        ><EyeIcon visible={gene.enabled} /></button>
                       </span>
                     ))}
-                    {group.genes.length === 0 && <em>Search above to add genes</em>}
+                    {group.genes.length === 0 && <em>No genes configured</em>}
                   </div>
-                  <label className="overlay-dot-size">
-                    <span>Dot scale</span>
-                    <input
-                      type="range"
-                      min="1"
-                      max="10"
-                      step="0.5"
-                      value={group.size}
-                      aria-label={`Dot size for colour ${index + 1}`}
-                      onChange={(event) => updateGroup(group.id, { size: Number(event.target.value) })}
-                    />
-                    <output>{group.size}×</output>
-                  </label>
-                  <small className="overlay-autoscale-note">Rare genes are enlarged automatically.</small>
                 </div>
               ))}
             </div>
           ) : (
-            <p className="expression-prompt">Add a colour, then search for one or more genes.</p>
+            <p className="expression-prompt">Configure colours and genes to render transcripts.</p>
+          )}
+          {configureOpen && (
+            <div
+              className="overlay-modal-backdrop"
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) setConfigureOpen(false);
+              }}
+            >
+              <section
+                ref={configureModalRef}
+                className="overlay-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={configureTitleId}
+              >
+                <header className="overlay-modal-header">
+                  <div>
+                    <h2 id={configureTitleId}>Configure transcripts</h2>
+                    <small>{overlay.label}</small>
+                  </div>
+                  <button
+                    ref={configureCloseRef}
+                    type="button"
+                    className="overlay-modal-close"
+                    aria-label="Close transcript configuration"
+                    title="Close"
+                    onClick={() => setConfigureOpen(false)}
+                  >
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <path d="m4 4 12 12M16 4 4 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </header>
+                <div className="overlay-modal-body">
+                  <div className="overlay-profile-library">
+                    <div><strong>Color profiles</strong><small>Shared across projects</small></div>
+                    <select
+                      className="pt-input"
+                      value={selectedProfileName}
+                      disabled={profilePending || !profileLibrary?.profiles.length}
+                      aria-label="Saved color profile"
+                      onChange={(event) => setSelectedProfileName(event.target.value)}
+                    >
+                      {!profileLibrary?.profiles.length && <option value="">No saved profiles</option>}
+                      {profileLibrary?.profiles.map((profile) => (
+                        <option value={profile.name} key={profile.name}>{profile.name}</option>
+                      ))}
+                    </select>
+                    <div>
+                      <button
+                        type="button"
+                        disabled={profilePending || !selectedProfileName}
+                        onClick={() => {
+                          const profile = profileLibrary?.profiles.find((item) => item.name === selectedProfileName);
+                          if (profile) void loadColorProfile(profile);
+                        }}
+                      >Load</button>
+                      <button
+                        type="button"
+                        disabled={profilePending || !selectedProfileName}
+                        onClick={() => {
+                          const profile = profileLibrary?.profiles.find((item) => item.name === selectedProfileName);
+                          if (profile) void removeColorProfile(profile);
+                        }}
+                      >Delete</button>
+                    </div>
+                    <input
+                      className="pt-input"
+                      value={newProfileName}
+                      maxLength={80}
+                      placeholder="New profile name"
+                      aria-label="New color profile name"
+                      onChange={(event) => setNewProfileName(event.target.value)}
+                    />
+                    <button
+                      type="button"
+                      disabled={profilePending || groups.length === 0}
+                      onClick={() => void saveColorProfile()}
+                    >{profilePending ? "Working..." : "Save current"}</button>
+                    {profileMessage && <small role="status">{profileMessage}</small>}
+                  </div>
+                  <div className="overlay-group-heading">
+                    <span>{groups.length} colours · {selectedGenes.length} genes</span>
+                    <div>
+                      {groups.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onViewStateChange({ groups: [] });
+                            onLayerChange({ visible: false });
+                            setActiveGroupId(null);
+                          }}
+                        >Clear</button>
+                      )}
+                      <button type="button" onClick={addGroup}>Add colour</button>
+                    </div>
+                  </div>
+                  <label className="expression-search">
+                    <span>
+                      {activeGroup
+                        ? `Add gene to ${activeGroup.name}`
+                        : "Add a colour before searching"}
+                    </span>
+                    <input
+                      className="pt-input"
+                      type="search"
+                      value={query}
+                      autoComplete="off"
+                      disabled={!activeGroup || selectedGenes.length >= MAX_OVERLAY_GENES}
+                      placeholder={selectedGenes.length >= MAX_OVERLAY_GENES ? "64 gene maximum" : "Search genes"}
+                      onChange={(event) => setQuery(event.target.value)}
+                    />
+                  </label>
+                  <div className="expression-search-status" role="status">
+                    {searching ? "Searching..." : searchError}
+                  </div>
+                  {results.length > 0 && (
+                    <div className="expression-results" aria-label={`${overlay.label} gene search results`}>
+                      {results.map((category) => (
+                        <button type="button" key={category.name} onClick={() => selectCategory(category)}>
+                          <span>{category.name}</span>
+                          <small>{category.count.toLocaleString()} transcripts</small>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="transcript-color-groups transcript-config-groups">
+                    {groups.map((group, index) => (
+                      <section
+                        className={`transcript-color-group ${group.id === activeGroup?.id ? "active" : ""}`}
+                        key={group.id}
+                        onClick={() => setActiveGroupId(group.id)}
+                      >
+                        <div className="transcript-color-group-header">
+                          <i className="transcript-color-preview" style={{ backgroundColor: group.color }} />
+                          <input
+                            className="pt-input transcript-color-name"
+                            value={group.name}
+                            maxLength={80}
+                            aria-label={`Name for colour ${index + 1}`}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateGroup(group.id, { name: event.target.value })}
+                            onBlur={(event) => updateGroup(group.id, {
+                              name: event.target.value.trim() || `Colour ${index + 1}`
+                            })}
+                          />
+                          <button
+                            type="button"
+                            aria-pressed={group.id === activeGroup?.id}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setActiveGroupId(group.id);
+                            }}
+                          >Add genes here</button>
+                          <button
+                            type="button"
+                            disabled={index === 0}
+                            aria-label={`Move ${group.name} up`}
+                            onClick={(event) => { event.stopPropagation(); moveGroup(group.id, -1); }}
+                          >Up</button>
+                          <button
+                            type="button"
+                            disabled={index === groups.length - 1}
+                            aria-label={`Move ${group.name} down`}
+                            onClick={(event) => { event.stopPropagation(); moveGroup(group.id, 1); }}
+                          >Down</button>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${group.name}`}
+                            onClick={(event) => { event.stopPropagation(); removeGroup(group.id); }}
+                          >Remove</button>
+                        </div>
+                        <div className="annotation-palette" aria-label={`Palette for colour ${index + 1}`}>
+                          {ANNOTATION_PALETTE.map((color) => (
+                            <button
+                              type="button"
+                              key={color}
+                              className={group.color.toLowerCase() === color ? "selected" : ""}
+                              style={{ backgroundColor: color }}
+                              aria-label={`Use ${color} for colour ${index + 1}`}
+                              aria-pressed={group.color.toLowerCase() === color}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                updateGroup(group.id, { color });
+                              }}
+                            />
+                          ))}
+                        </div>
+                        <label className="overlay-dot-size">
+                          <span>Default size</span>
+                          <input
+                            type="range"
+                            min="1"
+                            max="10"
+                            step="0.5"
+                            value={group.size}
+                            aria-label={`Default dot size for ${group.name}`}
+                            onChange={(event) => updateGroup(group.id, { size: Number(event.target.value) })}
+                          />
+                          <output>{group.size}×</output>
+                        </label>
+                        <div className="transcript-gene-settings">
+                          {group.genes.map((gene) => (
+                            <div key={gene.name}>
+                              <strong>{gene.name}</strong>
+                              <small>{gene.count.toLocaleString()}</small>
+                              <label>
+                                <span>Size</span>
+                                <input
+                                  type="range"
+                                  min="1"
+                                  max="10"
+                                  step="0.5"
+                                  value={gene.size}
+                                  aria-label={`Dot size for ${gene.name}`}
+                                  onChange={(event) => updateGene(
+                                    group.id,
+                                    gene.name,
+                                    { size: Number(event.target.value) }
+                                  )}
+                                />
+                                <output>{gene.size}×</output>
+                              </label>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${gene.name}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  removeGene(group.id, gene.name);
+                                }}
+                              >Remove</button>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            </div>
           )}
         </div>
       )}

@@ -48,6 +48,7 @@ from .annotation_projects import (
 from .annotations import (
     VectorAnnotation,
     annotations_to_geojson,
+    normalize_polygon_annotations,
     validate_annotations_geojson,
     write_annotations_geojson,
 )
@@ -141,6 +142,7 @@ class OverlayDescriptor(ApiModel):
     category_search_url: str | None = None
     category_tile_url: str | None = None
     transcript_enrichment_url: str | None = None
+    cell_density_url: str | None = None
 
 
 class OverlayCategory(ApiModel):
@@ -190,6 +192,26 @@ class TranscriptEnrichmentResponse(ApiModel):
     warning: str
 
 
+class CellTranscriptDensityRequest(ApiModel):
+    feature: str = Field(min_length=1, max_length=256)
+    cells: list[AnnotationRegion] = Field(min_length=1, max_length=10_000)
+
+
+class CellTranscriptDensityValue(ApiModel):
+    annotation_id: str
+    count: int
+    area: float
+    density: float
+
+
+class CellTranscriptDensityResponse(ApiModel):
+    overlay_id: str
+    feature: str
+    area_unit: str
+    area_scale: float
+    cells: list[CellTranscriptDensityValue]
+
+
 class FieldDescriptor(ApiModel):
     name: str
     value_type: Literal["str", "int", "float", "bool"]
@@ -216,6 +238,7 @@ class GroupDescriptor(ApiModel):
     url: str
     export_url: str | None
     import_initial_url: str | None
+    normalize_polygons_url: str | None
     initial_available: bool
     initial_revision: str | None
     draft_exists: bool
@@ -331,6 +354,10 @@ class NucleusProposalAcceptResponse(GroupWriteResponse):
     skipped_overlap: int
     skipped_empty: int
     skipped_outside_viewport: int
+
+
+class PolygonNormalizationResponse(GroupWriteResponse):
+    changed_feature_ids: list[str]
 
 
 class ColorProfileGene(ApiModel):
@@ -468,6 +495,71 @@ class FilesystemGroupStore:
                 raise BackendError("annotation_invalid", str(error), status_code=422) from error
             saved = self.current(project, group)
             return _CurrentGroup(saved.payload, "draft", saved.revision, saved.diagnostics)
+
+    def normalize_polygons(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        expected_revision: str,
+    ) -> tuple[_CurrentGroup, tuple[str, ...]]:
+        destination = group.draft_path
+        if (
+            not group.config.editable
+            or destination is None
+            or "polygon" not in group.config.geometry_types
+        ):
+            raise BackendError(
+                "annotation_polygon_normalization_unavailable",
+                f"Annotation group {group.config.group_id!r} cannot normalize polygons.",
+                status_code=409,
+            )
+        with self._project_lock(project):
+            current = self.current(project, group)
+            self._check_revision(group, expected_revision, current.revision)
+            try:
+                normalized = self._normalize(
+                    project, group, current.payload, require_complete=False
+                )
+                result = normalize_polygon_annotations(
+                    normalized.payload, project.config.coordinate_extent
+                )
+                if not result.changed_feature_ids:
+                    return current, ()
+                validated = self._normalize(project, group, result.geojson, require_complete=False)
+                _assert_runtime_path(project, destination)
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                staging = destination.with_name(
+                    f".{destination.name}.{secrets.token_hex(8)}.normalized"
+                )
+                try:
+                    write_annotations_geojson(
+                        validated.annotations,
+                        staging,
+                        fields=group.fields,
+                        fixed_properties=group.config.fixed_properties,
+                        require_complete=False,
+                        geometry_types=group.config.geometry_types,
+                    )
+                    if destination.is_file():
+                        archive = (
+                            destination.parent
+                            / "archive"
+                            / f"{destination.stem}.{current.revision}{destination.suffix}"
+                        )
+                        _assert_runtime_path(project, archive)
+                        archive.parent.mkdir(parents=True, exist_ok=True)
+                        try:
+                            os.link(destination, archive)
+                        except FileExistsError:
+                            pass
+                    os.replace(staging, destination)
+                finally:
+                    staging.unlink(missing_ok=True)
+            except BackendError:
+                raise
+            except (TypeError, ValueError, OSError, ShapelyError) as error:
+                raise BackendError("annotation_invalid", str(error), status_code=422) from error
+            return self.current(project, group), result.changed_feature_ids
 
     def accept_nucleus_proposals(
         self,
@@ -823,7 +915,7 @@ class FilesystemGroupStore:
                 geometry_types=group.config.geometry_types,
             )
             return _NormalizedGroup(normalized, validated, diagnostics)
-        except (TypeError, ValueError) as error:
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise BackendError("annotation_invalid", str(error), status_code=422) from error
 
     def _stage_export(
@@ -1374,6 +1466,32 @@ def create_annotation_app(
         )
 
     @app.post(
+        "/api/v1/annotations/{project_id}/groups/{group_id}/draft/normalize-polygons",
+        response_model=PolygonNormalizationResponse,
+    )
+    def normalize_group_polygons(
+        project_id: str,
+        group_id: str,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        saved, changed_feature_ids = store.normalize_polygons(
+            project, group, _expected_revision(if_match)
+        )
+        payload = PolygonNormalizationResponse(
+            group_id=group_id,
+            revision=saved.revision,
+            geojson=saved.payload,
+            diagnostics=_diagnostic_descriptors(saved.diagnostics),
+            changed_feature_ids=list(changed_feature_ids),
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.post(
         "/api/v1/annotations/{project_id}/groups/{group_id}/export",
         response_model=ExportResponse,
     )
@@ -1699,6 +1817,21 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
         )
 
+    def cached_transcript_overlay(
+        overlay: ResolvedOverlay,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cache_key = (*_overlay_cache_key(overlay), "transcript-overlay")
+        with transcript_overlay_cache_lock:
+            loaded = transcript_overlay_cache.get(cache_key)
+            if loaded is None:
+                loaded = _load_transcript_overlay(overlay)
+                transcript_overlay_cache[cache_key] = loaded
+                if len(transcript_overlay_cache) > _TRANSCRIPT_OVERLAY_CACHE_SIZE:
+                    transcript_overlay_cache.popitem(last=False)
+            else:
+                transcript_overlay_cache.move_to_end(cache_key)
+        return loaded
+
     @app.get(
         "/api/v1/annotations/{project_id}/overlays/{overlay_id}/categories",
         response_model=OverlayCategorySearchResponse,
@@ -1795,17 +1928,7 @@ def create_annotation_app(
                 )
             references = [_annotation_region_geometry(item) for item in payload.references]
 
-        cache_key = (*_overlay_cache_key(overlay), "transcript-overlay")
-        with transcript_overlay_cache_lock:
-            loaded = transcript_overlay_cache.get(cache_key)
-            if loaded is None:
-                loaded = _load_transcript_overlay(overlay)
-                transcript_overlay_cache[cache_key] = loaded
-                if len(transcript_overlay_cache) > _TRANSCRIPT_OVERLAY_CACHE_SIZE:
-                    transcript_overlay_cache.popitem(last=False)
-            else:
-                transcript_overlay_cache.move_to_end(cache_key)
-        xs, ys, values = loaded
+        xs, ys, values = cached_transcript_overlay(overlay)
         target_mask = intersects_xy(target, xs, ys)
         if payload.reference_mode == "field":
             reference_mask = ~target_mask
@@ -1817,6 +1940,52 @@ def create_annotation_app(
             values,
             target_mask,
             reference_mask,
+        )
+
+    @app.post(
+        "/api/v1/annotations/{project_id}/overlays/{overlay_id}/cell-density",
+        response_model=CellTranscriptDensityResponse,
+    )
+    def cell_transcript_density(
+        project_id: str,
+        overlay_id: str,
+        payload: CellTranscriptDensityRequest,
+    ) -> CellTranscriptDensityResponse:
+        project = _project(catalog, project_id)
+        overlay = _categorical_overlay(project, overlay_id)
+        if overlay.config.semantic_type != "transcripts":
+            raise BackendError(
+                "annotation_overlay_not_transcripts",
+                "This overlay is not declared as transcript data.",
+                status_code=422,
+            )
+        xs, ys, values = cached_transcript_overlay(overlay)
+        selected = values == payload.feature
+        if not np.any(selected):
+            raise BackendError(
+                "annotation_overlay_feature_not_found",
+                f"Transcript feature {payload.feature!r} is not available.",
+                status_code=404,
+            )
+        feature_xs, feature_ys = xs[selected], ys[selected]
+        cells = []
+        for region in payload.cells:
+            geometry = _annotation_region_geometry(region)
+            count = int(np.count_nonzero(intersects_xy(geometry, feature_xs, feature_ys)))
+            cells.append(
+                CellTranscriptDensityValue(
+                    annotation_id=region.annotation_id,
+                    count=count,
+                    area=float(geometry.area),
+                    density=float(count * 1_000 / geometry.area),
+                )
+            )
+        return CellTranscriptDensityResponse(
+            overlay_id=overlay_id,
+            feature=payload.feature,
+            area_unit=project.config.units,
+            area_scale=1_000.0,
+            cells=cells,
         )
 
     @app.get("/api/v1/view/overlays/{overlay_id}/categories/{z}/{x}/{y}.png")
@@ -2081,6 +2250,11 @@ def _describe_project(
                     if overlay.config.semantic_type == "transcripts" and overlay.path.is_file()
                     else None
                 ),
+                cell_density_url=(
+                    f"{api_root}/overlays/{overlay.config.overlay_id}/cell-density"
+                    if overlay.config.semantic_type == "transcripts" and overlay.path.is_file()
+                    else None
+                ),
             )
         )
     expressions = []
@@ -2141,6 +2315,11 @@ def _describe_project(
                 import_initial_url=(
                     f"{api_root}/groups/{config.group_id}/draft/import-initial"
                     if config.editable and group.generated_initial_path is not None
+                    else None
+                ),
+                normalize_polygons_url=(
+                    f"{api_root}/groups/{config.group_id}/draft/normalize-polygons"
+                    if config.editable and "polygon" in config.geometry_types
                     else None
                 ),
                 initial_available=initial_revision is not None,

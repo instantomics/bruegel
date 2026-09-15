@@ -26,8 +26,10 @@ import { annotationColor, missingRequiredFields, profileAnnotationColor } from "
 import { combinePolygonCoordinates, enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
 import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics";
+import { cellDensityColor } from "./cellViewSemantics";
 import type {
   AnnotationValue,
+  CellViewColorBy,
   ExpressionLayerSpec,
   ExpressionViewState,
   ExpressionViewStates,
@@ -70,6 +72,10 @@ interface MapEditorProps {
   profileDisplayMode: ProfileDisplayMode;
   profileLineWeight: ProfileLineWeight;
   emphasizedGroupId: string | null;
+  cellViewColorBy: CellViewColorBy;
+  cellViewDensities: Record<string, number>;
+  cellViewDensityMaximum: number;
+  cellViewDensityRevision: string;
   pulsingOverlayGroups: Array<{ overlayId: string; groupId: string }>;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
@@ -234,7 +240,10 @@ function vectorStyle(
   profile: boolean,
   displayMode: ProfileDisplayMode,
   lineWeight: ProfileLineWeight,
-  emphasized: boolean
+  emphasized: boolean,
+  cellViewColorBy: CellViewColorBy,
+  cellViewDensities: Record<string, number>,
+  cellViewDensityMaximum: number
 ): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
   const incompleteStyle = new Style({
@@ -247,13 +256,15 @@ function vectorStyle(
   });
   return (feature) => {
     const kind = feature.get("annotation_kind");
-    const color = profile
+    const color = profile && emphasized && kind === "Cell" && cellViewColorBy === "gene_density"
+      ? cellDensityColor(cellViewDensities[featureIdentifier(feature as VectorFeature)], cellViewDensityMaximum)
+      : profile
       ? profileAnnotationColor(
           spec,
           kind,
           feature.get("cell_type"),
           feature.get("cell_type_candidates"),
-          displayMode,
+          emphasized && cellViewColorBy === "cell_type" ? "type" : displayMode,
           kind !== "Nucleus" || Boolean(feature.get("parent_cell_id"))
         )
       : annotationColor(spec, kind, feature.get("cell_type"));
@@ -266,7 +277,7 @@ function vectorStyle(
           width: profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7,
           lineDash: profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
-        fill: new Fill({ color: `${color}${emphasized ? "b8" : "24"}` }),
+        fill: new Fill({ color: `${color}${emphasized && kind === "Cell" ? "b8" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),
@@ -347,6 +358,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     profileDisplayMode,
     profileLineWeight,
     emphasizedGroupId,
+    cellViewColorBy,
+    cellViewDensities,
+    cellViewDensityMaximum,
+    cellViewDensityRevision,
     pulsingOverlayGroups,
     onGroupChange,
     onSelectionChange,
@@ -382,6 +397,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const profileDisplayModeRef = useRef(profileDisplayMode);
   const profileLineWeightRef = useRef(profileLineWeight);
   const emphasizedGroupIdRef = useRef(emphasizedGroupId);
+  const cellViewRef = useRef({
+    colorBy: cellViewColorBy,
+    densities: cellViewDensities,
+    maximum: cellViewDensityMaximum,
+    revision: cellViewDensityRevision
+  });
 
   activeGroupRef.current = activeGroupId;
   drawPropertiesRef.current = drawProperties;
@@ -395,6 +416,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   profileDisplayModeRef.current = profileDisplayMode;
   profileLineWeightRef.current = profileLineWeight;
   emphasizedGroupIdRef.current = emphasizedGroupId;
+  cellViewRef.current = {
+    colorBy: cellViewColorBy,
+    densities: cellViewDensities,
+    maximum: cellViewDensityMaximum,
+    revision: cellViewDensityRevision
+  };
   lockedGroupIdsRef.current = new Set(lockedGroupIds);
   const lockedGroupIdsKey = lockedGroupIds.join("\0");
   const pulsingOverlayGroupsKey = pulsingOverlayGroups
@@ -419,7 +446,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const spec = groupSpecsRef.current.get(groupId);
       if (!spec) return halo;
       const emphasized = groupId === emphasizedGroupIdRef.current;
-      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}:${emphasized}`;
+      const cellView = cellViewRef.current;
+      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}:${emphasized}:${cellView.colorBy}:${cellView.revision}`;
       let style = styles.get(styleKey);
       if (!style) {
         style = vectorStyle(
@@ -427,7 +455,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           true,
           profileDisplayModeRef.current,
           profileLineWeightRef.current,
-          emphasized
+          emphasized,
+          cellView.colorBy,
+          cellView.densities,
+          cellView.maximum
         );
         styles.set(styleKey, style);
       }
@@ -1235,7 +1266,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           group.spec.group_id === profileGroupId,
           profileDisplayMode,
           profileLineWeight,
-          group.spec.group_id === emphasizedGroupId
+          group.spec.group_id === emphasizedGroupId,
+          cellViewColorBy,
+          cellViewDensities,
+          cellViewDensityMaximum
         ),
         visible: group.spec.visible,
         opacity: group.spec.opacity,
@@ -1362,15 +1396,18 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           group.spec.group_id === profileGroupId,
           profileDisplayMode,
           profileLineWeight,
-          group.spec.group_id === emphasizedGroupId
+          group.spec.group_id === emphasizedGroupId,
+          cellViewColorBy,
+          cellViewDensities,
+          cellViewDensityMaximum
         ));
       }
     }
-  }, [emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight]);
+  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
-  }, [emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight]);
+  }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
     const pulsingLayers = new Map(pulsingOverlayGroups.map(({ overlayId, groupId }) => [

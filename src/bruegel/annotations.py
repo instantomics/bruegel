@@ -4,12 +4,15 @@ import json
 import math
 import os
 import uuid
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any
 
 import numpy as np
+from shapely import union_all
+from shapely.errors import ShapelyError
 from shapely.geometry import (
     LineString,
     MultiLineString,
@@ -17,10 +20,10 @@ from shapely.geometry import (
     MultiPolygon,
     Point,
     Polygon,
+    box,
     mapping,
     shape,
 )
-
 
 _FIELD_TYPES = {"str": str, "int": int, "float": float, "bool": bool}
 _GEOMETRY_TYPES = {
@@ -100,6 +103,119 @@ class VectorAnnotation:
             raise ValueError("instance_id must not also occur in properties")
         _validate_json_object(properties, "properties")
         object.__setattr__(self, "properties", MappingProxyType(properties))
+
+
+@dataclass(frozen=True)
+class PolygonNormalizationResult:
+    """A normalized GeoJSON document and the polygon features it changed."""
+
+    geojson: dict[str, Any]
+    changed_feature_ids: tuple[str, ...]
+
+
+def normalize_polygon_annotations(
+    payload: Mapping[str, Any], extent: Sequence[float]
+) -> PolygonNormalizationResult:
+    """Clip polygons and make same-kind interiors disjoint, preserving larger shapes."""
+
+    if payload.get("type") != "FeatureCollection" or not isinstance(payload.get("features"), list):
+        raise ValueError("Annotation GeoJSON must be a FeatureCollection")
+    if len(extent) != 4 or any(
+        isinstance(value, bool) or not isinstance(value, (int, float)) for value in extent
+    ):
+        raise ValueError("extent must contain four numeric values")
+    xmin, ymin, xmax, ymax = (float(value) for value in extent)
+    if not all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax)):
+        raise ValueError("extent values must be finite")
+    if xmin >= xmax or ymin >= ymax:
+        raise ValueError("extent must be [xmin, ymin, xmax, ymax]")
+    clipping_box = box(xmin, ymin, xmax, ymax)
+
+    features = []
+    changed_indices: set[int] = set()
+    polygon_groups: dict[object, list[int]] = {}
+    for index, feature in enumerate(payload["features"]):
+        if not isinstance(feature, Mapping) or feature.get("type") != "Feature":
+            raise ValueError(f"GeoJSON feature {index} is not a Feature")
+        geometry_payload = feature.get("geometry")
+        if not isinstance(geometry_payload, Mapping):
+            raise TypeError(f"GeoJSON feature {index} has no geometry object")
+        try:
+            geometry = shape(geometry_payload)
+        except (AttributeError, KeyError, TypeError, ValueError, ShapelyError) as error:
+            raise ValueError(f"GeoJSON feature {index} has invalid geometry") from error
+        if not isinstance(geometry, (Polygon, MultiPolygon)):
+            features.append(dict(feature))
+            continue
+        _validate_geometry(geometry, f"GeoJSON feature {index}", geometry_types=("polygon",))
+        clipped = geometry if clipping_box.covers(geometry) else geometry.intersection(clipping_box)
+        polygons = _polygon_parts(clipped)
+        if not polygons:
+            raise ValueError(f"GeoJSON feature {index} lies outside the normalization extent")
+        normalized = max(polygons, key=lambda polygon: (polygon.area, polygon.wkb))
+        _validate_geometry(
+            normalized, f"Normalized GeoJSON feature {index}", geometry_types=("polygon",)
+        )
+        if not isinstance(geometry, Polygon) or not geometry.equals(normalized):
+            changed_indices.add(index)
+        features.append({**feature, "geometry": mapping(normalized)})
+        properties = feature.get("properties")
+        group = properties.get("annotation_kind") if isinstance(properties, Mapping) else None
+        polygon_groups.setdefault(group, []).append(index)
+
+    for indices in polygon_groups.values():
+        occupied: list[Polygon] = []
+        for index in sorted(
+            indices,
+            key=lambda item: (
+                -shape(features[item]["geometry"]).area,
+                _feature_identifier(features[item], item),
+            ),
+        ):
+            polygon = shape(features[index]["geometry"])
+            if occupied:
+                overlap = union_all(occupied)
+                if polygon.intersection(overlap).area > 1e-9:
+                    polygons = _polygon_parts(polygon.difference(overlap))
+                    if not polygons:
+                        raise ValueError(
+                            f"GeoJSON feature {index} is fully covered by a larger same-kind polygon"
+                        )
+                    polygon = max(polygons, key=lambda item: (item.area, item.wkb))
+                    _validate_geometry(
+                        polygon,
+                        f"Overlap-normalized GeoJSON feature {index}",
+                        geometry_types=("polygon",),
+                    )
+                    features[index] = {**features[index], "geometry": mapping(polygon)}
+                    changed_indices.add(index)
+            occupied.append(polygon)
+
+    return PolygonNormalizationResult(
+        geojson={**payload, "features": features},
+        changed_feature_ids=tuple(
+            _feature_identifier(features[index], index) for index in sorted(changed_indices)
+        ),
+    )
+
+
+def _polygon_parts(geometry: Any) -> list[Polygon]:
+    if isinstance(geometry, Polygon):
+        return [geometry] if geometry.area > 0 else []
+    return [
+        polygon
+        for part in getattr(geometry, "geoms", ())
+        for polygon in ([part] if isinstance(part, Polygon) else list(getattr(part, "geoms", ())))
+        if isinstance(polygon, Polygon) and polygon.area > 0
+    ]
+
+
+def _feature_identifier(feature: Mapping[str, Any], index: int) -> str:
+    properties = feature.get("properties")
+    identifier = feature.get("id")
+    if identifier is None and isinstance(properties, Mapping):
+        identifier = properties.get("instance_id")
+    return str(identifier) if identifier is not None else f"feature-{index}"
 
 
 def read_annotations_geojson(

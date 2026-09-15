@@ -12,9 +12,11 @@ import pytest
 import zarr
 from fastapi.testclient import TestClient
 from PIL import Image
+from shapely.geometry import shape
 
 from bruegel.annotation_projects import ManifestError, discover_annotation_projects
 from bruegel.annotation_server import _load_overlay, create_annotation_app
+from bruegel.annotations import normalize_polygon_annotations
 from bruegel.direct_view import DirectSpatialView, encode_direct_view, resolve_direct_view
 
 EMPTY = {"type": "FeatureCollection", "features": []}
@@ -187,11 +189,15 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
     assert descriptor["groups"][0]["geometry_types"] == ["polygon", "point", "path"]
     assert descriptor["groups"][0]["fields"][1]["minimum"] == 0.0
     assert descriptor["groups"][0]["fields"][1]["multiple"] is False
+    assert descriptor["groups"][0]["normalize_polygons_url"].endswith(
+        "/groups/regions/draft/normalize-polygons"
+    )
     assert descriptor["overlays"][1]["category_column"] == "gene"
     assert descriptor["overlays"][1]["category_search_url"].endswith(
         "/overlays/parquet_score/categories"
     )
     assert descriptor["overlays"][1]["transcript_enrichment_url"] is None
+    assert descriptor["overlays"][1]["cell_density_url"] is None
     first_raster_url = descriptor["rasters"][0]["tile_url"]
     assert "?v=" in first_raster_url
     metadata = root / "input" / "image.ome.zarr" / ".zattrs"
@@ -441,6 +447,89 @@ def test_save_requires_csrf_origin_and_current_revision_then_exports_reviewed_on
     assert [feature["id"] for feature in output["features"]] == ["reviewed-point"]
 
 
+def test_polygon_normalization_clips_resolves_overlap_and_archives_draft(
+    project_client: tuple[TestClient, Path],
+) -> None:
+    client, root = project_client
+    group_url = "/api/v1/annotations/sample/groups/regions"
+    revision = client.get(group_url).json()["revision"]
+    csrf = client.get("/api/v1/annotations/sample").json()["csrf_token"]
+    properties = {
+        "review_status": "draft",
+        "confidence": 0.8,
+        "source": "dataset-1",
+    }
+    payload = {
+        "type": "FeatureCollection",
+        "features": [
+            {
+                "type": "Feature",
+                "id": "large",
+                "geometry": {
+                    "type": "MultiPolygon",
+                    "coordinates": [
+                        [[[-2.0, 1.0], [4.0, 1.0], [4.0, 4.0], [-2.0, 4.0], [-2.0, 1.0]]],
+                        [[[10.0, 10.0], [11.0, 10.0], [11.0, 11.0], [10.0, 11.0], [10.0, 10.0]]],
+                    ],
+                },
+                "properties": {"instance_id": "large", **properties},
+            },
+            {
+                "type": "Feature",
+                "id": "small",
+                "geometry": {
+                    "type": "Polygon",
+                    "coordinates": [[[3.0, 2.0], [6.0, 2.0], [6.0, 3.0], [3.0, 3.0], [3.0, 2.0]]],
+                },
+                "properties": {"instance_id": "small", **properties},
+            },
+        ],
+    }
+    saved = client.put(
+        group_url,
+        json={"geojson": payload},
+        headers={"If-Match": revision, "X-Bruegel-CSRF": csrf},
+    )
+    saved_revision = saved.json()["revision"]
+
+    normalized = client.post(
+        group_url + "/draft/normalize-polygons",
+        headers={"If-Match": saved_revision, "X-Bruegel-CSRF": csrf},
+    )
+    assert normalized.status_code == 200
+    body = normalized.json()
+    assert body["changed_feature_ids"] == ["large", "small"]
+    by_id = {feature["id"]: shape(feature["geometry"]) for feature in body["geojson"]["features"]}
+    assert by_id["large"].bounds == (0.0, 1.0, 4.0, 4.0)
+    assert by_id["large"].area == 12.0
+    assert by_id["small"].bounds == (4.0, 2.0, 6.0, 3.0)
+    assert by_id["small"].area == 2.0
+    assert not by_id["large"].intersects(by_id["small"].buffer(-1e-6))
+    archive = (
+        root
+        / "output/annotation_projects/sample/drafts/archive"
+        / f"regions.{saved_revision}.geojson"
+    )
+    assert archive.is_file()
+
+    repeated = client.post(
+        group_url + "/draft/normalize-polygons",
+        headers={"If-Match": body["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert repeated.status_code == 200
+    assert repeated.json()["changed_feature_ids"] == []
+    assert repeated.json()["revision"] == body["revision"]
+
+
+def test_polygon_normalization_rejects_malformed_geometry() -> None:
+    malformed = {
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "geometry": {"type": "Polygon"}}],
+    }
+    with pytest.raises(ValueError, match="invalid geometry"):
+        normalize_polygon_annotations(malformed, [0.0, 0.0, 10.0, 10.0])
+
+
 def test_failed_export_preserves_previous_file(project_client: tuple[TestClient, Path]) -> None:
     client, root = project_client
     group_url = "/api/v1/annotations/sample/groups/regions"
@@ -618,6 +707,7 @@ def test_transcript_enrichment_compares_polygon_with_annotation_or_field(
     assert overlay["transcript_enrichment_url"].endswith(
         "/overlays/parquet_score/transcript-enrichment"
     )
+    assert overlay["cell_density_url"].endswith("/overlays/parquet_score/cell-density")
     headers = {"X-Bruegel-CSRF": descriptor["csrf_token"]}
     target = {
         "annotation_id": "target",
@@ -678,6 +768,19 @@ def test_transcript_enrichment_compares_polygon_with_annotation_or_field(
         },
     )
     assert malformed.status_code == 422
+
+    density = client.post(
+        overlay["cell_density_url"],
+        headers=headers,
+        json={"feature": "A", "cells": [target, reference]},
+    )
+    assert density.status_code == 200
+    assert density.json()["area_scale"] == 1_000
+    assert density.json()["area_unit"] == "pixels"
+    assert density.json()["cells"] == [
+        {"annotation_id": "target", "count": 2, "area": 25.0, "density": 80.0},
+        {"annotation_id": "reference", "count": 0, "area": 25.0, "density": 0.0},
+    ]
 
 
 def test_category_scaling_group_aggregates_distinct_overlay_counts(tmp_path: Path) -> None:

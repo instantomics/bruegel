@@ -1,11 +1,13 @@
 import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 import type {
   AnnotationRegion,
+  CellTranscriptDensityResponse,
   ColorProfileLibrary,
   ExpressionSearchResponse,
   GroupPayload,
   NucleusProposalAcceptResponse,
   OverlayCategorySearchResponse,
+  PolygonNormalizationResponse,
   ProjectDetail,
   ProjectIndex,
   SavedColorProfileGroup,
@@ -15,6 +17,9 @@ import type {
 
 export const basePath =
   document.querySelector<HTMLMetaElement>('meta[name="bruegel-base-path"]')?.content ?? "";
+
+const CELL_DENSITY_BATCH_CELL_LIMIT = 10_000;
+const CELL_DENSITY_BATCH_BYTE_LIMIT = 9 * 1024 * 1024;
 
 function publicUrl(path: string): string {
   return `${basePath}${path}`;
@@ -158,6 +163,67 @@ export async function calculateTranscriptEnrichment(
   return readResponse<TranscriptEnrichmentResponse>(response);
 }
 
+export async function calculateCellTranscriptDensity(
+  url: string,
+  feature: string,
+  cells: AnnotationRegion[],
+  csrfToken: string,
+  signal?: AbortSignal
+): Promise<CellTranscriptDensityResponse> {
+  const encoder = new TextEncoder();
+  const emptyRequestSize = encoder.encode(JSON.stringify({ feature, cells: [] })).byteLength;
+  const batches: AnnotationRegion[][] = [];
+  let batch: AnnotationRegion[] = [];
+  let batchSize = emptyRequestSize;
+  for (const cell of cells) {
+    const cellSize = encoder.encode(JSON.stringify(cell)).byteLength + (batch.length ? 1 : 0);
+    if (emptyRequestSize + cellSize > CELL_DENSITY_BATCH_BYTE_LIMIT) {
+      throw new Error(`Cell ${cell.annotation_id} is too detailed for density calculation.`);
+    }
+    if (
+      batch.length >= CELL_DENSITY_BATCH_CELL_LIMIT ||
+      batchSize + cellSize > CELL_DENSITY_BATCH_BYTE_LIMIT
+    ) {
+      batches.push(batch);
+      batch = [];
+      batchSize = emptyRequestSize;
+    }
+    batch.push(cell);
+    batchSize += cellSize;
+  }
+  if (batch.length) batches.push(batch);
+
+  const results: CellTranscriptDensityResponse[] = [];
+  for (const cellsBatch of batches) {
+    results.push(
+      await requestCellTranscriptDensity(url, feature, cellsBatch, csrfToken, signal)
+    );
+  }
+  const first = results[0];
+  if (!first) throw new Error("Cell density calculation requires at least one cell.");
+  return { ...first, cells: results.flatMap((result) => result.cells) };
+}
+
+async function requestCellTranscriptDensity(
+  url: string,
+  feature: string,
+  cells: AnnotationRegion[],
+  csrfToken: string,
+  signal?: AbortSignal
+): Promise<CellTranscriptDensityResponse> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Bruegel-CSRF": csrfToken
+    },
+    signal,
+    body: JSON.stringify({ feature, cells })
+  });
+  return readResponse<CellTranscriptDensityResponse>(response);
+}
+
 export function getColorProfiles(): Promise<ColorProfileLibrary> {
   return fetch(publicUrl("/api/v1/color-profiles"), {
     headers: { Accept: "application/json" },
@@ -260,6 +326,22 @@ export async function acceptNucleusProposals(
     })
   });
   return readResponse<NucleusProposalAcceptResponse>(response);
+}
+
+export async function normalizeGroupPolygons(
+  url: string,
+  revision: string,
+  csrfToken: string
+): Promise<PolygonNormalizationResponse> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "If-Match": revision,
+      "X-Bruegel-CSRF": csrfToken
+    }
+  });
+  return readResponse<PolygonNormalizationResponse>(response);
 }
 
 export async function exportReviewed(

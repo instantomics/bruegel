@@ -4,6 +4,7 @@ import {
   ApiError,
   acceptNucleusProposals,
   basePath,
+  calculateCellTranscriptDensity,
   calculateTranscriptEnrichment,
   deleteColorProfile,
   exportReviewed,
@@ -13,6 +14,7 @@ import {
   getProject,
   getProjects,
   importGeneratedInitial,
+  normalizeGroupPolygons,
   putGroup,
   putColorProfile,
   restartServer,
@@ -37,6 +39,7 @@ import {
   type RasterStack
 } from "./rasterStacks";
 import { savedGroupNeedsRehydration } from "./saveSemantics";
+import { robustDensityMaximum } from "./cellViewSemantics";
 import {
   loadProfileViewPreferences,
   loadOverlayViewStates,
@@ -50,6 +53,8 @@ import type {
   AnnotationValue,
   AnnotationRegion,
   AnnotationField,
+  CellTranscriptDensityResponse,
+  CellViewColorBy,
   ExpressionFeature,
   ExpressionLayerSpec,
   ExpressionViewState,
@@ -315,6 +320,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
   const [emphasizedGroupId, setEmphasizedGroupId] = useState<string | null>(null);
+  const [cellViewColorBy, setCellViewColorBy] = useState<CellViewColorBy>("cell_type");
+  const [cellViewGene, setCellViewGene] = useState<OverlayCategory | null>(null);
+  const [cellDensityState, setCellDensityState] = useState<{
+    pending: boolean;
+    result: CellTranscriptDensityResponse | null;
+    error: string | null;
+  }>({ pending: false, result: null, error: null });
   const [pulsingTranscriptGroups, setPulsingTranscriptGroups] = useState<Array<{
     overlayId: string;
     groupId: string;
@@ -338,6 +350,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
   const [importState, setImportState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
+  const [normalizationState, setNormalizationState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
   const [historyRevision, setHistoryRevision] = useState(0);
   const documentsRef = useRef<GroupDocument[] | null>(null);
   const mapEditorRef = useRef<MapEditorHandle>(null);
@@ -403,7 +416,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         setProfileDisplayMode(profilePreferences.colorMode);
         setProfileLineWeight(profilePreferences.lineWeight);
-        setEmphasizedGroupId(null);
+        setEmphasizedGroupId(
+          profilePreferences.cellViewEnabled ? detail.annotation_profile?.group_id ?? null : null
+        );
+        setCellViewColorBy(profilePreferences.cellViewColorBy);
+        setCellViewGene(
+          profilePreferences.cellViewGene
+            ? { name: profilePreferences.cellViewGene, count: 0 }
+            : null
+        );
+        setCellDensityState({ pending: false, result: null, error: null });
         setPulsingTranscriptGroups([]);
         setDefaultCellType(detail.annotation_profile ? null : "Uncertain");
         const profileGroup = detail.groups.find(
@@ -473,12 +495,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       () => saveProfileViewPreferences(project.project_id, {
         colorMode: profileDisplayMode,
         lineWeight: profileLineWeight,
-        layers: layerSettings
+        layers: layerSettings,
+        cellViewEnabled: emphasizedGroupId === project.annotation_profile?.group_id,
+        cellViewColorBy,
+        cellViewGene: cellViewGene?.name ?? null
       }),
       250
     );
     return () => window.clearTimeout(timer);
-  }, [layerSettings, overlayPreferencesReady, profileDisplayMode, profileLineWeight, project]);
+  }, [cellViewColorBy, cellViewGene?.name, emphasizedGroupId, layerSettings, overlayPreferencesReady, profileDisplayMode, profileLineWeight, project]);
 
   async function loadConflict(groupId: string, reason: string): Promise<void> {
     const current = documentsRef.current?.find((document) => document.spec.group_id === groupId);
@@ -610,6 +635,59 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         (document) => document.spec.group_id === project.annotation_profile?.nucleus_proposal_group_id
       )
     : undefined;
+  const cellViewOverlay = project?.overlays.find((overlay) => overlay.cell_density_url) ?? null;
+  const cellViewCells: AnnotationRegion[] = profileDocument?.payload.geojson.features.flatMap((feature) => {
+    if (feature.properties?.annotation_kind !== "Cell" || !feature.geometry) return [];
+    const identifier = feature.id ?? feature.properties.instance_id;
+    return identifier === null || identifier === undefined
+      ? []
+      : [{ annotation_id: String(identifier), geometry: feature.geometry }];
+  }) ?? [];
+  const cellViewGeometryKey = JSON.stringify(cellViewCells);
+
+  useEffect(() => {
+    const url = cellViewOverlay?.cell_density_url;
+    if (
+      !project ||
+      !url ||
+      emphasizedGroupId !== profileDocument?.spec.group_id ||
+      cellViewColorBy !== "gene_density" ||
+      !cellViewGene ||
+      cellViewCells.length === 0
+    ) {
+      setCellDensityState({ pending: false, result: null, error: null });
+      return;
+    }
+    const controller = new AbortController();
+    setCellDensityState({ pending: true, result: null, error: null });
+    const timer = window.setTimeout(() => {
+      calculateCellTranscriptDensity(
+        url,
+        cellViewGene.name,
+        cellViewCells,
+        project.csrf_token,
+        controller.signal
+      ).then((result) => {
+        setCellDensityState({ pending: false, result, error: null });
+      }).catch((error) => {
+        if (!(error instanceof DOMException && error.name === "AbortError")) {
+          setCellDensityState({ pending: false, result: null, error: messageFrom(error) });
+        }
+      });
+    }, 250);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [
+    cellViewColorBy,
+    cellViewGene?.name,
+    cellViewGeometryKey,
+    cellViewOverlay?.cell_density_url,
+    emphasizedGroupId,
+    profileDocument?.spec.group_id,
+    project
+  ]);
 
   async function transferNucleusProposals(
     proposalInstanceIds?: string[],
@@ -1283,6 +1361,91 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
   }
 
+  async function runPolygonNormalization(document: GroupDocument): Promise<void> {
+    const url = document.spec.normalize_polygons_url;
+    if (!project || !url || document.status !== "clean") return;
+    if (!window.confirm(
+      "Clip polygons to project bounds, keep their largest components, and remove same-kind overlaps from smaller polygons? The current draft is archived before changes."
+    )) return;
+    setNormalizationState({
+      groupId: document.spec.group_id,
+      message: "Normalizing polygon geometry...",
+      error: false,
+      pending: true
+    });
+    try {
+      const result = await normalizeGroupPolygons(
+        url, document.payload.revision, project.csrf_token
+      );
+      const latest = documentsRef.current?.find(
+        (item) => item.spec.group_id === document.spec.group_id
+      );
+      if (!latest || latest.version !== document.version || latest.status !== "clean") {
+        await loadConflict(
+          document.spec.group_id,
+          "Polygon geometry was normalized while the annotation draft was being edited"
+        );
+        setNormalizationState({
+          groupId: document.spec.group_id,
+          message: "The draft changed during normalization. Resolve the conflict before continuing.",
+          error: true,
+          pending: false
+        });
+        return;
+      }
+      if (result.changed_feature_ids.length > 0) {
+        const history = historiesRef.current[document.spec.group_id] ?? { undo: [], redo: [] };
+        history.undo.push(structuredClone(document.payload.geojson));
+        if (history.undo.length > HISTORY_LIMIT) history.undo.shift();
+        history.redo = [];
+        historiesRef.current[document.spec.group_id] = history;
+        setHistoryRevision((revision) => revision + 1);
+        mapEditorRef.current?.replaceGroup(document.spec.group_id, result.geojson);
+        mapEditorRef.current?.clearSelection();
+      }
+      const next = documentsRef.current?.map((item) =>
+        item.spec.group_id === document.spec.group_id
+          ? {
+              ...item,
+              payload: {
+                ...item.payload,
+                revision: result.revision,
+                geojson: result.geojson,
+                diagnostics: result.diagnostics,
+                ...(result.changed_feature_ids.length > 0
+                  ? { origin: "draft", draft_exists: true }
+                  : {})
+              },
+              status: "clean" as const,
+              version: item.version + 1,
+              error: undefined
+            }
+          : item
+      ) ?? null;
+      documentsRef.current = next;
+      setDocuments(next);
+      const count = result.changed_feature_ids.length;
+      setNormalizationState({
+        groupId: document.spec.group_id,
+        message: count === 0
+          ? "All polygons already satisfy the normalization rules."
+          : `Normalized ${count} ${count === 1 ? "polygon" : "polygons"}.`,
+        error: false,
+        pending: false
+      });
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 412) {
+        await loadConflict(document.spec.group_id, error.message || "The group changed before normalization");
+      }
+      setNormalizationState({
+        groupId: document.spec.group_id,
+        message: messageFrom(error),
+        error: true,
+        pending: false
+      });
+    }
+  }
+
   if (loadError) {
     return (
       <main className="fatal-page">
@@ -1319,6 +1482,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
+  const cellViewDensities = Object.fromEntries(
+    cellDensityState.result?.cells.map((cell) => [cell.annotation_id, cell.density]) ?? []
+  );
+  const cellViewDensityMaximum = robustDensityMaximum(Object.values(cellViewDensities));
+  const cellViewDensityRevision = JSON.stringify(cellDensityState.result?.cells ?? []);
+  const effectiveCellViewColorBy: CellViewColorBy =
+    cellViewColorBy === "gene_density" && cellDensityState.result?.feature === cellViewGene?.name
+      ? "gene_density"
+      : "cell_type";
   const transcriptOverlay = project.overlays.find((overlay) => overlay.transcript_enrichment_url) ?? null;
   const canAnalyzeTranscripts = Boolean(
     transcriptOverlay &&
@@ -1652,14 +1824,31 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     <div className="layer-mode-control">
                       <Button
                         active={emphasizedGroupId === document.spec.group_id}
-                        title="Use strong cell-type fills and dim the evidence layers"
+                        title="Open a cell-centered view and choose how cells are colored"
                         onClick={() => {
                           const activate = emphasizedGroupId !== document.spec.group_id;
                           setEmphasizedGroupId(activate ? document.spec.group_id : null);
                           if (activate) updateLayer(`group:${document.spec.group_id}`, { visible: true });
                         }}
-                      ><ToolIcon name="focus" />Cell focus</Button>
-                      <small>Strong fill · dims other layers</small>
+                      ><ToolIcon name="focus" />Cell view</Button>
+                      <small>{emphasizedGroupId === document.spec.group_id ? "Active · evidence dimmed" : "Cell-centered display"}</small>
+                      {emphasizedGroupId === document.spec.group_id && (
+                        <CellViewControls
+                          overlay={cellViewOverlay}
+                          colorBy={cellViewColorBy}
+                          selectedGene={cellViewGene}
+                          densityState={cellDensityState}
+                          densityMaximum={cellViewDensityMaximum}
+                          selectedDensity={selection?.properties.annotation_kind === "Cell"
+                            ? cellViewDensities[selection.id]
+                            : undefined}
+                          onColorBy={setCellViewColorBy}
+                          onGene={(gene) => {
+                            setCellViewGene(gene);
+                            setCellDensityState({ pending: false, result: null, error: null });
+                          }}
+                        />
+                      )}
                     </div>
                   )}
                   {active && choices.length > 0 && !isProfile && (
@@ -1991,6 +2180,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               profileDisplayMode={profileDisplayMode}
               profileLineWeight={profileLineWeight}
               emphasizedGroupId={emphasizedGroupId}
+              cellViewColorBy={effectiveCellViewColorBy}
+              cellViewDensities={cellViewDensities}
+              cellViewDensityMaximum={cellViewDensityMaximum}
+              cellViewDensityRevision={cellViewDensityRevision}
               pulsingOverlayGroups={pulsingTranscriptGroups}
               lockedGroupIds={documents
                 .filter((document) =>
@@ -2178,6 +2371,29 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   )}
                 </div>
               )}
+              {activeDocument.spec.normalize_polygons_url && (
+                <div className="normalize-block">
+                  <div>
+                    <span>Polygon geometry</span>
+                    <p>Clip to project bounds, retain largest components, and remove same-kind overlaps from smaller polygons.</p>
+                  </div>
+                  <Button
+                    className="normalize-button"
+                    disabled={activeDocument.status !== "clean" || normalizationState?.pending === true}
+                    onClick={() => void runPolygonNormalization(activeDocument)}
+                  >
+                    {normalizationState?.pending ? "Normalizing..." : "Normalize draft"}
+                  </Button>
+                  {activeDocument.status !== "clean" && (
+                    <small>Normalization is available after the current draft is saved.</small>
+                  )}
+                  {normalizationState?.groupId === activeDocument.spec.group_id && (
+                    <div className={normalizationState.error ? "normalize-message error-text" : "normalize-message"} role="status">
+                      {normalizationState.message}
+                    </div>
+                  )}
+                </div>
+              )}
               <div className="export-block">
                 <div>
                   <span>Reviewed output</span>
@@ -2234,6 +2450,124 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         />
       )}
     </main>
+  );
+}
+
+function CellViewControls({
+  overlay,
+  colorBy,
+  selectedGene,
+  densityState,
+  densityMaximum,
+  selectedDensity,
+  onColorBy,
+  onGene
+}: {
+  overlay: OverlayLayerSpec | null;
+  colorBy: CellViewColorBy;
+  selectedGene: OverlayCategory | null;
+  densityState: { pending: boolean; result: CellTranscriptDensityResponse | null; error: string | null };
+  densityMaximum: number;
+  selectedDensity?: number;
+  onColorBy: (value: CellViewColorBy) => void;
+  onGene: (gene: OverlayCategory) => void;
+}) {
+  const [query, setQuery] = useState(selectedGene?.name ?? "");
+  const [results, setResults] = useState<OverlayCategory[]>([]);
+  const [searching, setSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+
+  useEffect(() => {
+    const value = query.trim();
+    if (colorBy !== "gene_density" || !overlay?.category_search_url || !value || value === selectedGene?.name) {
+      setResults([]);
+      setSearching(false);
+      setSearchError(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      setSearching(true);
+      searchOverlayCategories(overlay.category_search_url!, value, controller.signal)
+        .then((response) => {
+          setResults(response.categories);
+          setSearching(false);
+        })
+        .catch((error) => {
+          if (!controller.signal.aborted) {
+            setResults([]);
+            setSearching(false);
+            setSearchError(messageFrom(error));
+          }
+        });
+    }, 180);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [colorBy, overlay?.category_search_url, query, selectedGene?.name]);
+
+  const unit = densityState.result
+    ? `transcripts / ${densityState.result.area_scale.toLocaleString()} ${densityState.result.area_unit}²`
+    : "transcripts / surface area";
+  return (
+    <div className="cell-view-controls">
+      <label>
+        <span>Color cells by</span>
+        <select
+          className="pt-input"
+          value={colorBy}
+          aria-label="Cell view color by"
+          onChange={(event) => onColorBy(event.target.value as CellViewColorBy)}
+        >
+          <option value="cell_type">Cell type</option>
+          <option value="gene_density" disabled={!overlay}>Gene density</option>
+        </select>
+      </label>
+      {colorBy === "gene_density" && overlay && (
+        <div className="cell-view-gene">
+          <label>
+            <span>Gene</span>
+            <input
+              className="pt-input"
+              type="search"
+              value={query}
+              placeholder="Search transcript genes"
+              aria-label="Cell view gene"
+              onChange={(event) => {
+                setQuery(event.target.value);
+                setSearchError(null);
+              }}
+            />
+          </label>
+          <div className="cell-view-gene-status" role="status">
+            {searching ? "Searching..." : searchError}
+          </div>
+          {results.length > 0 && (
+            <div className="cell-view-gene-results" aria-label="Cell view gene results">
+              {results.map((gene) => (
+                <button key={gene.name} type="button" onClick={() => {
+                  onGene(gene);
+                  setQuery(gene.name);
+                  setResults([]);
+                }}>
+                  <strong>{gene.name}</strong><small>{gene.count.toLocaleString()}</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {selectedGene && (
+            <div className="cell-density-legend">
+              <div><strong>{selectedGene.name}</strong><span>{densityState.pending ? "Calculating..." : unit}</span></div>
+              <i aria-hidden="true" />
+              <div><span>0</span><span>{densityState.result ? densityMaximum.toFixed(2) : "-"}</span></div>
+              {selectedDensity !== undefined && <small>Focused cell: {selectedDensity.toFixed(2)} {unit}</small>}
+            </div>
+          )}
+          {densityState.error && <small className="warning-text">{densityState.error}</small>}
+        </div>
+      )}
+    </div>
   );
 }
 

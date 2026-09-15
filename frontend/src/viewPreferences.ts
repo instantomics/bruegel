@@ -2,6 +2,7 @@ import type {
   OverlayCategory,
   OverlayViewState,
   OverlayViewStates,
+  CellViewColorBy,
   LayerSettings,
   ProfileDisplayMode,
   ProfileLineWeight,
@@ -17,6 +18,9 @@ export interface ProfileViewPreferences {
   colorMode: ProfileDisplayMode;
   lineWeight: ProfileLineWeight;
   layers: LayerSettings;
+  cellViewEnabled: boolean;
+  cellViewColorBy: CellViewColorBy;
+  cellViewGene: string | null;
 }
 
 function preferenceKey(projectId: string): string {
@@ -211,7 +215,14 @@ function profilePreferenceKey(projectId: string): string {
 }
 
 export function loadProfileViewPreferences(project: ProjectDetail): ProfileViewPreferences {
-  const fallback: ProfileViewPreferences = { colorMode: "type", lineWeight: "standard", layers: {} };
+  const fallback: ProfileViewPreferences = {
+    colorMode: "type",
+    lineWeight: "standard",
+    layers: {},
+    cellViewEnabled: false,
+    cellViewColorBy: "cell_type",
+    cellViewGene: null
+  };
   try {
     const stored = window.localStorage.getItem(profilePreferenceKey(project.project_id));
     if (!stored) return fallback;
@@ -220,6 +231,10 @@ export function loadProfileViewPreferences(project: ProjectDetail): ProfileViewP
       ? parsed.colorMode as ProfileDisplayMode
       : "type";
     const lineWeight = parsed.lineWeight === "bold" ? "bold" : "standard";
+    const cellViewColorBy = parsed.cellViewColorBy === "gene_density" ? "gene_density" : "cell_type";
+    const cellViewGene = typeof parsed.cellViewGene === "string" && parsed.cellViewGene.length <= 256
+      ? parsed.cellViewGene
+      : null;
     const knownKeys = new Set([
       ...project.rasters.map((item) => `raster:${item.raster_id}`),
       ...project.overlays.map((item) => `overlay:${item.overlay_id}`),
@@ -240,7 +255,14 @@ export function loadProfileViewPreferences(project: ProjectDetail): ProfileViewP
         ) layers[key] = { visible: setting.visible, opacity: setting.opacity };
       }
     }
-    return { colorMode, lineWeight, layers };
+    return {
+      colorMode,
+      lineWeight,
+      layers,
+      cellViewEnabled: parsed.cellViewEnabled === true,
+      cellViewColorBy,
+      cellViewGene
+    };
   } catch {
     return fallback;
   }

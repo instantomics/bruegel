@@ -44,6 +44,7 @@ export interface OverlayLayerSpec {
   category_search_url?: string | null;
   category_tile_url?: string | null;
   transcript_enrichment_url?: string | null;
+  cell_density_url?: string | null;
 }
 
 export type TranscriptEnrichmentReferenceMode = "annotated_cells" | "field" | "annotation";
@@ -75,6 +76,23 @@ export interface TranscriptEnrichmentResponse {
   features: TranscriptEnrichmentFeature[];
   warning: string;
 }
+
+export interface CellTranscriptDensityValue {
+  annotation_id: string;
+  count: number;
+  area: number;
+  density: number;
+}
+
+export interface CellTranscriptDensityResponse {
+  overlay_id: string;
+  feature: string;
+  area_unit: string;
+  area_scale: number;
+  cells: CellTranscriptDensityValue[];
+}
+
+export type CellViewColorBy = "cell_type" | "gene_density";
 
 export interface OverlayCategory {
   name: string;
@@ -197,6 +215,7 @@ export interface VectorGroupSpec {
   initial_revision: string | null;
   draft_exists: boolean;
   import_initial_url: string | null;
+  normalize_polygons_url: string | null;
 }
 
 export interface ProjectDetail {
@@ -244,6 +263,11 @@ export interface NucleusProposalAcceptResponse
   skipped_overlap: number;
   skipped_empty: number;
   skipped_outside_viewport: number;
+}
+
+export interface PolygonNormalizationResponse
+  extends Pick<GroupPayload, "group_id" | "revision" | "geojson" | "diagnostics"> {
+  changed_feature_ids: string[];
 }
 
 export interface AnnotationDiagnostic {

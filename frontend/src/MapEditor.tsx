@@ -1526,8 +1526,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
       queueMicrotask(() => {
-        emitGroup(groupId);
         setSelectedFeatures([event.feature], event.feature);
+        emitGroup(groupId);
       });
     });
     map.addInteraction(draw);

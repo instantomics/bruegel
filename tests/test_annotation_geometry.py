@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 from shapely.geometry import (
@@ -23,6 +25,29 @@ from bruegel import (
     validate_annotations_geojson,
     write_annotations_geojson,
 )
+
+
+def test_annotation_api_does_not_import_unrelated_image_modules() -> None:
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, bruegel; "
+                "assert bruegel.annotations.normalize_polygon_annotations; "
+                "from bruegel import normalize_polygon_annotations; "
+                "assert normalize_polygon_annotations.__module__ == 'bruegel.annotations'; "
+                "assert 'bruegel.pyramid' not in sys.modules; "
+                "assert 'bruegel.spatial_report' not in sys.modules; "
+                "assert len(dir(bruegel)) == len(set(dir(bruegel)))"
+            ),
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 @pytest.mark.parametrize(

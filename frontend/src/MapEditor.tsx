@@ -79,6 +79,7 @@ interface MapEditorProps {
 }
 
 export interface MapEditorHandle {
+  isModifyingGroup: (groupId: string) => boolean;
   undoLastSplitCut: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
   includeSelectedNuclei: () => void;
@@ -367,6 +368,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const selectRef = useRef<Select | null>(null);
   const focusedFeatureRef = useRef<VectorFeature | null>(null);
   const modifyFeaturesRef = useRef(new Collection<VectorFeature>());
+  const modifyingGroupIdsRef = useRef(new Set<string>());
   const activeGroupRef = useRef(activeGroupId);
   const drawPropertiesRef = useRef(drawProperties);
   const onGroupChangeRef = useRef(onGroupChange);
@@ -736,6 +738,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   }
 
   useImperativeHandle(ref, () => ({
+    isModifyingGroup(groupId) {
+      return modifyingGroupIdsRef.current.has(groupId);
+    },
     undoLastSplitCut() {
       const cuts = splitCutsRef.current;
       const latest = cuts?.getFeatures().at(-1);
@@ -1305,6 +1310,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       focusedFeatureRef.current = focused;
       emitSelection();
     });
+    modify.on("modifystart", (event) => {
+      for (const feature of event.features.getArray()) {
+        const groupId = String(feature.get("_bruegel_group") ?? "");
+        if (groupId) modifyingGroupIdsRef.current.add(groupId);
+      }
+    });
     modify.on("modifyend", (event) => {
       const groupIds = new Set(
         event.features
@@ -1312,7 +1323,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           .map((feature) => String(feature.get("_bruegel_group") ?? ""))
           .filter(Boolean)
       );
-      for (const groupId of groupIds) emitGroup(groupId, true);
+      for (const groupId of groupIds) {
+        modifyingGroupIdsRef.current.delete(groupId);
+        emitGroup(groupId, true);
+      }
     });
     map.addInteraction(select);
     map.addInteraction(modify);
@@ -1332,6 +1346,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       mapRef.current = null;
       selectRef.current = null;
       modifyFeaturesRef.current.clear();
+      modifyingGroupIdsRef.current.clear();
       layersRef.current.clear();
       expressionSourcesRef.current.clear();
       sourcesRef.current.clear();

@@ -50,6 +50,7 @@ class OverlayConfig(StrictModel):
     value_column: str | None = None
     category_column: str | None = None
     category_scaling_group: str | None = Field(default=None, pattern=_ID_PATTERN)
+    semantic_type: Literal["transcripts"] | None = None
     values_key: str | None = None
     visible: bool = False
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
@@ -79,6 +80,10 @@ class OverlayConfig(StrictModel):
             self.format != "parquet" or self.category_column is None
         ):
             raise ValueError("category_scaling_group requires a categorical Parquet overlay")
+        if self.semantic_type == "transcripts" and (
+            self.format != "parquet" or self.category_column is None
+        ):
+            raise ValueError("transcript overlays require categorical Parquet data")
         if self.coordinate_transform_xy is not None:
             if len(self.coordinate_transform_xy) != 4 or not all(
                 math.isfinite(value) for value in self.coordinate_transform_xy

@@ -8,6 +8,7 @@ import math
 import os
 import re
 import secrets
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -23,7 +24,9 @@ from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
-from shapely.geometry import box
+from shapely import intersects_xy, union_all
+from shapely.errors import ShapelyError
+from shapely.geometry import MultiPolygon, Polygon, box, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
@@ -62,6 +65,7 @@ _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
 _CATEGORY_SELECTION_CACHE_SIZE = 16
+_TRANSCRIPT_OVERLAY_CACHE_SIZE = 4
 _FEATURE_CACHE_SIZE = 32
 _MAX_SELECTED_CATEGORIES = 64
 _MAX_NUCLEUS_PROPOSAL_SELECTION = 10_000
@@ -136,6 +140,7 @@ class OverlayDescriptor(ApiModel):
     category_scaling_required: bool = False
     category_search_url: str | None = None
     category_tile_url: str | None = None
+    transcript_enrichment_url: str | None = None
 
 
 class OverlayCategory(ApiModel):
@@ -148,6 +153,41 @@ class OverlayCategorySearchResponse(ApiModel):
     overlay_id: str
     query: str
     categories: list[OverlayCategory]
+
+
+class AnnotationRegion(ApiModel):
+    annotation_id: str = Field(min_length=1, max_length=512)
+    geometry: dict[str, Any]
+
+
+class TranscriptEnrichmentRequest(ApiModel):
+    target: AnnotationRegion
+    reference_mode: Literal["annotated_cells", "field", "annotation"]
+    references: list[AnnotationRegion] = Field(default_factory=list, max_length=10_000)
+    limit: int = Field(default=200, ge=1, le=1_000)
+
+
+class TranscriptEnrichmentFeature(ApiModel):
+    feature: str
+    target_count: int
+    reference_count: int
+    target_fraction: float
+    reference_fraction: float
+    log2_enrichment: float
+    p_value: float
+    adjusted_p_value: float
+
+
+class TranscriptEnrichmentResponse(ApiModel):
+    overlay_id: str
+    target_annotation_id: str
+    reference_mode: Literal["annotated_cells", "field", "annotation"]
+    reference_annotation_ids: list[str]
+    target_total: int
+    reference_total: int
+    tested_feature_count: int
+    features: list[TranscriptEnrichmentFeature]
+    warning: str
 
 
 class FieldDescriptor(ApiModel):
@@ -974,6 +1014,10 @@ def create_annotation_app(
     category_selection_cache: OrderedDict[
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]
     ] = OrderedDict()
+    transcript_overlay_cache: OrderedDict[
+        tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray]
+    ] = OrderedDict()
+    transcript_overlay_cache_lock = threading.Lock()
     feature_cache: OrderedDict[
         tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
     ] = OrderedDict()
@@ -1713,6 +1757,68 @@ def create_annotation_app(
             size or [],
         )
 
+    @app.post(
+        "/api/v1/annotations/{project_id}/overlays/{overlay_id}/transcript-enrichment",
+        response_model=TranscriptEnrichmentResponse,
+    )
+    def transcript_enrichment(
+        project_id: str,
+        overlay_id: str,
+        payload: TranscriptEnrichmentRequest,
+    ) -> TranscriptEnrichmentResponse:
+        project = _project(catalog, project_id)
+        overlay = _categorical_overlay(project, overlay_id)
+        if overlay.config.semantic_type != "transcripts":
+            raise BackendError(
+                "annotation_overlay_not_transcripts",
+                "This overlay is not declared as transcript data.",
+                status_code=422,
+            )
+        target = _annotation_region_geometry(payload.target)
+        if payload.reference_mode == "field":
+            if payload.references:
+                raise BackendError(
+                    "annotation_enrichment_reference_invalid",
+                    "Whole-field comparison does not accept reference annotations.",
+                    status_code=422,
+                )
+            references: list[BaseGeometry] = []
+        else:
+            expected = 1 if payload.reference_mode == "annotation" else None
+            if not payload.references or (
+                expected is not None and len(payload.references) != expected
+            ):
+                raise BackendError(
+                    "annotation_enrichment_reference_invalid",
+                    "Choose reference annotations for this comparison.",
+                    status_code=422,
+                )
+            references = [_annotation_region_geometry(item) for item in payload.references]
+
+        cache_key = (*_overlay_cache_key(overlay), "transcript-overlay")
+        with transcript_overlay_cache_lock:
+            loaded = transcript_overlay_cache.get(cache_key)
+            if loaded is None:
+                loaded = _load_transcript_overlay(overlay)
+                transcript_overlay_cache[cache_key] = loaded
+                if len(transcript_overlay_cache) > _TRANSCRIPT_OVERLAY_CACHE_SIZE:
+                    transcript_overlay_cache.popitem(last=False)
+            else:
+                transcript_overlay_cache.move_to_end(cache_key)
+        xs, ys, values = loaded
+        target_mask = intersects_xy(target, xs, ys)
+        if payload.reference_mode == "field":
+            reference_mask = ~target_mask
+        else:
+            reference_mask = intersects_xy(union_all(references), xs, ys) & ~target_mask
+        return _transcript_enrichment_response(
+            overlay_id,
+            payload,
+            values,
+            target_mask,
+            reference_mask,
+        )
+
     @app.get("/api/v1/view/overlays/{overlay_id}/categories/{z}/{x}/{y}.png")
     def direct_overlay_category_tile(
         overlay_id: str,
@@ -1968,6 +2074,11 @@ def _describe_project(
                     f"{api_root}/overlays/{overlay.config.overlay_id}/categories/"
                     f"{{z}}/{{x}}/{{y}}.png{overlay_query_suffix}"
                     if overlay.config.category_column is not None
+                    else None
+                ),
+                transcript_enrichment_url=(
+                    f"{api_root}/overlays/{overlay.config.overlay_id}/transcript-enrichment"
+                    if overlay.config.semantic_type == "transcripts" and overlay.path.is_file()
                     else None
                 ),
             )
@@ -2515,6 +2626,161 @@ def _as_rgb_uint8(values: np.ndarray) -> np.ndarray:
     elif values.shape[0] == 2:
         values = np.concatenate([values, values[:1]], axis=0)
     return np.moveaxis(values[:3], 0, -1)
+
+
+def _annotation_region_geometry(region: AnnotationRegion) -> BaseGeometry:
+    if region.geometry.get("type") not in {"Polygon", "MultiPolygon"}:
+        raise BackendError(
+            "annotation_enrichment_geometry_invalid",
+            f"Annotation {region.annotation_id!r} must have polygon geometry.",
+            status_code=422,
+        )
+    try:
+        geometry = shape(region.geometry)
+    except (AttributeError, ShapelyError, TypeError, ValueError) as error:
+        raise BackendError(
+            "annotation_enrichment_geometry_invalid",
+            f"Annotation {region.annotation_id!r} has invalid geometry.",
+            status_code=422,
+        ) from error
+    if (
+        not isinstance(geometry, (Polygon, MultiPolygon))
+        or geometry.is_empty
+        or not geometry.is_valid
+        or geometry.area <= 0
+        or not all(math.isfinite(value) for value in geometry.bounds)
+    ):
+        raise BackendError(
+            "annotation_enrichment_geometry_invalid",
+            f"Annotation {region.annotation_id!r} must have valid polygon geometry.",
+            status_code=422,
+        )
+    return geometry
+
+
+def _load_transcript_overlay(
+    overlay: ResolvedOverlay,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+    import pyarrow.parquet as pq
+
+    config = overlay.config
+    assert config.coordinate_columns_yx is not None and config.category_column is not None
+    y_column, x_column = config.coordinate_columns_yx
+    table = pq.read_table(overlay.path, columns=[y_column, x_column, config.category_column])
+    ys = np.asarray(table[y_column].to_numpy(zero_copy_only=False), dtype=np.float64)
+    xs = np.asarray(table[x_column].to_numpy(zero_copy_only=False), dtype=np.float64)
+    category_values = table[config.category_column].combine_chunks()
+    if pa.types.is_binary(category_values.type) or pa.types.is_large_binary(category_values.type):
+        category_values = pc.cast(category_values, pa.string())
+    elif not (
+        pa.types.is_string(category_values.type) or pa.types.is_large_string(category_values.type)
+    ):
+        raise BackendError(
+            "annotation_overlay_invalid",
+            "Transcript feature names must be strings or UTF-8 bytes.",
+            status_code=422,
+        )
+    values = np.asarray(category_values.to_numpy(zero_copy_only=False), dtype=object)
+    if config.coordinate_transform_xy is not None:
+        x_scale, y_scale, x_offset, y_offset = config.coordinate_transform_xy
+        xs = xs * x_scale + x_offset
+        ys = ys * y_scale + y_offset
+    non_null = np.fromiter((value is not None for value in values), dtype=bool, count=len(values))
+    finite_rows = np.isfinite(xs) & np.isfinite(ys) & non_null
+    return xs[finite_rows], ys[finite_rows], values[finite_rows]
+
+
+def _transcript_enrichment_response(
+    overlay_id: str,
+    payload: TranscriptEnrichmentRequest,
+    values: np.ndarray,
+    target_mask: np.ndarray,
+    reference_mask: np.ndarray,
+) -> TranscriptEnrichmentResponse:
+    from scipy.stats import fisher_exact
+
+    target_total = int(np.count_nonzero(target_mask))
+    reference_total = int(np.count_nonzero(reference_mask))
+    if target_total == 0 or reference_total == 0:
+        missing = "target" if target_total == 0 else "reference"
+        raise BackendError(
+            "annotation_enrichment_empty_region",
+            f"The {missing} region contains no transcript molecules.",
+            status_code=422,
+        )
+    features, inverse = np.unique(
+        values[target_mask | reference_mask].astype(str), return_inverse=True
+    )
+    selected_target = target_mask[target_mask | reference_mask]
+    target_counts = np.bincount(inverse[selected_target], minlength=len(features))
+    reference_counts = np.bincount(inverse[~selected_target], minlength=len(features))
+    p_values = np.asarray(
+        [
+            fisher_exact(
+                [
+                    [int(target_count), target_total - int(target_count)],
+                    [int(reference_count), reference_total - int(reference_count)],
+                ],
+                alternative="two-sided",
+            ).pvalue
+            for target_count, reference_count in zip(target_counts, reference_counts, strict=True)
+        ],
+        dtype=np.float64,
+    )
+    order = np.argsort(p_values, kind="stable")
+    adjusted = np.empty_like(p_values)
+    ranked = p_values[order] * len(p_values) / np.arange(1, len(p_values) + 1)
+    adjusted[order] = np.minimum.accumulate(ranked[::-1])[::-1].clip(max=1.0)
+    rows = [
+        TranscriptEnrichmentFeature(
+            feature=str(feature),
+            target_count=int(target_count),
+            reference_count=int(reference_count),
+            target_fraction=float(target_count / target_total),
+            reference_fraction=float(reference_count / reference_total),
+            log2_enrichment=float(
+                math.log2(
+                    ((target_count + 0.5) / (target_total + 1))
+                    / ((reference_count + 0.5) / (reference_total + 1))
+                )
+            ),
+            p_value=float(p_value),
+            adjusted_p_value=float(adjusted_p_value),
+        )
+        for feature, target_count, reference_count, p_value, adjusted_p_value in zip(
+            features,
+            target_counts,
+            reference_counts,
+            p_values,
+            adjusted,
+            strict=True,
+        )
+    ]
+    rows.sort(
+        key=lambda item: (
+            item.adjusted_p_value,
+            item.p_value,
+            -abs(item.log2_enrichment),
+            item.feature.casefold(),
+        )
+    )
+    return TranscriptEnrichmentResponse(
+        overlay_id=overlay_id,
+        target_annotation_id=payload.target.annotation_id,
+        reference_mode=payload.reference_mode,
+        reference_annotation_ids=[item.annotation_id for item in payload.references],
+        target_total=target_total,
+        reference_total=reference_total,
+        tested_feature_count=len(rows),
+        features=rows[: payload.limit],
+        warning=(
+            "Exploratory molecule-level transcript enrichment; molecules and spatial regions are "
+            "not independent biological replicates. Polygon-boundary points are included, overlap "
+            "is assigned to the target, and log2 enrichment uses a 0.5 molecule pseudocount."
+        ),
+    )
 
 
 def _load_overlay(

@@ -1,5 +1,6 @@
 import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 import type {
+  AnnotationRegion,
   ColorProfileLibrary,
   ExpressionSearchResponse,
   GroupPayload,
@@ -7,7 +8,9 @@ import type {
   OverlayCategorySearchResponse,
   ProjectDetail,
   ProjectIndex,
-  SavedColorProfileGroup
+  SavedColorProfileGroup,
+  TranscriptEnrichmentReferenceMode,
+  TranscriptEnrichmentResponse
 } from "./types";
 
 export const basePath =
@@ -127,6 +130,32 @@ export function searchOverlayCategories(
     headers: { Accept: "application/json" },
     signal
   }).then(readResponse<OverlayCategorySearchResponse>);
+}
+
+export async function calculateTranscriptEnrichment(
+  url: string,
+  target: AnnotationRegion,
+  referenceMode: TranscriptEnrichmentReferenceMode,
+  references: AnnotationRegion[],
+  csrfToken: string,
+  signal?: AbortSignal
+): Promise<TranscriptEnrichmentResponse> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "X-Bruegel-CSRF": csrfToken
+    },
+    signal,
+    body: JSON.stringify({
+      target,
+      reference_mode: referenceMode,
+      references,
+      limit: 200
+    })
+  });
+  return readResponse<TranscriptEnrichmentResponse>(response);
 }
 
 export function getColorProfiles(): Promise<ColorProfileLibrary> {

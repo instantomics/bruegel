@@ -1158,6 +1158,103 @@ code,
   margin: 7px 0;
 }
 
+.enrichment-modal {
+  width: min(940px, 100%);
+}
+
+.enrichment-modal-body {
+  display: grid;
+  gap: 14px;
+}
+
+.enrichment-controls {
+  display: grid;
+  grid-template-columns: minmax(150px, .8fr) minmax(230px, 1.2fr) auto;
+  align-items: end;
+  gap: 10px;
+  padding: 12px;
+  background: var(--pt-surface-subtle, #f5f7f9);
+  border: 1px solid var(--pt-border, #d9dde2);
+}
+
+.enrichment-controls label {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+}
+
+.enrichment-controls label > span,
+.enrichment-controls > small {
+  color: var(--pt-text-muted, #68717d);
+  font-size: 10px;
+}
+
+.enrichment-controls > small,
+.enrichment-controls .operation-error {
+  grid-column: 1 / -1;
+  margin: 0;
+}
+
+.enrichment-summary {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 8px;
+  font-size: 11px;
+}
+
+.enrichment-summary span {
+  color: var(--pt-text-muted, #68717d);
+}
+
+.enrichment-table-scroll {
+  max-height: min(470px, 52vh);
+  overflow: auto;
+  margin-top: 10px;
+  border: 1px solid var(--pt-border, #d9dde2);
+}
+
+.enrichment-table-scroll table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.enrichment-table-scroll th {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  padding: 7px 9px;
+  color: var(--pt-text-muted, #68717d);
+  background: var(--pt-surface-subtle, #f5f7f9);
+  border-bottom: 1px solid var(--pt-border-strong, #b8c0c9);
+  text-align: right;
+}
+
+.enrichment-table-scroll th:first-child,
+.enrichment-table-scroll td:first-child {
+  text-align: left;
+}
+
+.enrichment-table-scroll td {
+  padding: 6px 9px;
+  border-bottom: 1px solid var(--pt-border, #d9dde2);
+  text-align: right;
+}
+
+.enrichment-table-scroll td small {
+  color: var(--pt-text-muted, #68717d);
+}
+
+.enrichment-table-scroll .enriched {
+  color: #147a55;
+}
+
+.enrichment-table-scroll .depleted {
+  color: #a33d39;
+}
+
 .transcript-gene-settings {
   display: grid;
   gap: 4px;
@@ -2224,6 +2321,20 @@ code,
 
   .transcript-config-groups {
     grid-template-columns: 1fr;
+  }
+
+  .enrichment-controls {
+    grid-template-columns: 1fr;
+  }
+
+  .enrichment-controls > small,
+  .enrichment-controls .operation-error {
+    grid-column: 1;
+  }
+
+  .enrichment-summary {
+    align-items: flex-start;
+    flex-direction: column;
   }
 
   .transcript-gene-settings > div {

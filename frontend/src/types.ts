@@ -43,6 +43,37 @@ export interface OverlayLayerSpec {
   category_scaling_required?: boolean;
   category_search_url?: string | null;
   category_tile_url?: string | null;
+  transcript_enrichment_url?: string | null;
+}
+
+export type TranscriptEnrichmentReferenceMode = "annotated_cells" | "field" | "annotation";
+
+export interface AnnotationRegion {
+  annotation_id: string;
+  geometry: Geometry;
+}
+
+export interface TranscriptEnrichmentFeature {
+  feature: string;
+  target_count: number;
+  reference_count: number;
+  target_fraction: number;
+  reference_fraction: number;
+  log2_enrichment: number;
+  p_value: number;
+  adjusted_p_value: number;
+}
+
+export interface TranscriptEnrichmentResponse {
+  overlay_id: string;
+  target_annotation_id: string;
+  reference_mode: TranscriptEnrichmentReferenceMode;
+  reference_annotation_ids: string[];
+  target_total: number;
+  reference_total: number;
+  tested_feature_count: number;
+  features: TranscriptEnrichmentFeature[];
+  warning: string;
 }
 
 export interface OverlayCategory {

@@ -191,6 +191,7 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
     assert descriptor["overlays"][1]["category_search_url"].endswith(
         "/overlays/parquet_score/categories"
     )
+    assert descriptor["overlays"][1]["transcript_enrichment_url"] is None
     first_raster_url = descriptor["rasters"][0]["tile_url"]
     assert "?v=" in first_raster_url
     metadata = root / "input" / "image.ome.zarr" / ".zattrs"
@@ -586,6 +587,97 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
         ],
     )
     assert many_genes.status_code == 200
+
+
+def test_transcript_enrichment_compares_polygon_with_annotation_or_field(
+    project_client: tuple[TestClient, Path],
+) -> None:
+    _client, root = project_client
+    manifest = root / "bruegel.toml"
+    manifest.write_text(
+        manifest.read_text(encoding="utf-8").replace(
+            'category_column = "gene"',
+            'category_column = "gene"\nsemantic_type = "transcripts"',
+        ),
+        encoding="utf-8",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "y": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0, 50.0],
+                "x": [1.0, 2.0, 3.0, 11.0, 12.0, 13.0, 50.0],
+                "value": [1.0] * 7,
+                "gene": ["A", "A", "B", "B", "B", "B", "C"],
+            }
+        ),
+        root / "input" / "points.parquet",
+    )
+    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
+    descriptor = client.get("/api/v1/annotations/sample").json()
+    overlay = next(item for item in descriptor["overlays"] if item["overlay_id"] == "parquet_score")
+    assert overlay["transcript_enrichment_url"].endswith(
+        "/overlays/parquet_score/transcript-enrichment"
+    )
+    headers = {"X-Bruegel-CSRF": descriptor["csrf_token"]}
+    target = {
+        "annotation_id": "target",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[0, 0], [5, 0], [5, 5], [0, 5], [0, 0]]],
+        },
+    }
+    reference = {
+        "annotation_id": "reference",
+        "geometry": {
+            "type": "Polygon",
+            "coordinates": [[[10, 0], [15, 0], [15, 5], [10, 5], [10, 0]]],
+        },
+    }
+    response = client.post(
+        overlay["transcript_enrichment_url"],
+        headers=headers,
+        json={"target": target, "reference_mode": "annotation", "references": [reference]},
+    )
+    assert response.status_code == 200
+    result = response.json()
+    assert (result["target_total"], result["reference_total"]) == (3, 3)
+    assert result["tested_feature_count"] == 2
+    by_feature = {item["feature"]: item for item in result["features"]}
+    assert by_feature["A"]["target_count"] == 2
+    assert by_feature["A"]["reference_count"] == 0
+    assert by_feature["A"]["log2_enrichment"] > 0
+    assert by_feature["A"]["p_value"] == pytest.approx(0.4)
+    assert by_feature["A"]["adjusted_p_value"] == pytest.approx(0.4)
+
+    pooled = client.post(
+        overlay["transcript_enrichment_url"],
+        headers=headers,
+        json={
+            "target": target,
+            "reference_mode": "annotated_cells",
+            "references": [target, reference],
+        },
+    )
+    assert pooled.status_code == 200
+    assert (pooled.json()["target_total"], pooled.json()["reference_total"]) == (3, 3)
+
+    field = client.post(
+        overlay["transcript_enrichment_url"],
+        headers=headers,
+        json={"target": target, "reference_mode": "field", "references": []},
+    )
+    assert field.status_code == 200
+    assert field.json()["reference_total"] == 4
+
+    malformed = client.post(
+        overlay["transcript_enrichment_url"],
+        headers=headers,
+        json={
+            "target": {"annotation_id": "bad", "geometry": {"coordinates": []}},
+            "reference_mode": "field",
+        },
+    )
+    assert malformed.status_code == 422
 
 
 def test_category_scaling_group_aggregates_distinct_overlay_counts(tmp_path: Path) -> None:

@@ -11,7 +11,7 @@ import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
 import { altKeyOnly, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
-import { createEmpty, extend } from "ol/extent";
+import { createEmpty, extend, intersects } from "ol/extent";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
@@ -81,6 +81,8 @@ interface MapEditorProps {
 export interface MapEditorHandle {
   undoLastSplitCut: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
+  includeSelectedNuclei: () => void;
+  removeFocusedCellOverlaps: () => void;
   deleteSelected: () => void;
   updateSelectedProperty: (
     name: string,
@@ -703,6 +705,22 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     emitGroup(profileGroupId);
   }
 
+  function focusedProfileCell(): VectorFeature | null {
+    if (!profileGroupId) return null;
+    const source = sourcesRef.current.get(profileGroupId);
+    const focused = focusedFeatureRef.current;
+    if (!source || !focused || focused.get("_bruegel_group") !== profileGroupId) return null;
+    if (focused.get("annotation_kind") === "Cell") return focused;
+    const parentId = focused.get("annotation_kind") === "Nucleus"
+      ? focused.get("parent_cell_id")
+      : null;
+    return parentId
+      ? source.getFeatures().find((feature) =>
+          feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === String(parentId)
+        ) ?? null
+      : null;
+  }
+
   useImperativeHandle(ref, () => ({
     undoLastSplitCut() {
       const cuts = splitCutsRef.current;
@@ -716,15 +734,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const selectedCells = [...new Set(selectedFeatures().filter((feature) =>
         feature.get("_bruegel_group") === profileGroupId && feature.get("annotation_kind") === "Cell"
       ))];
-      const focused = focusedFeatureRef.current;
-      const subject = focused?.get("annotation_kind") === "Cell"
-        ? focused
-        : focused?.get("annotation_kind") === "Nucleus" && focused.get("parent_cell_id")
-          ? source.getFeatures().find((feature) =>
-              feature.get("annotation_kind") === "Cell" &&
-              featureIdentifier(feature) === String(focused.get("parent_cell_id"))
-            ) ?? null
-          : null;
+      const subject = focusedProfileCell();
       if (!subject || !selectedCells.includes(subject) || selectedCells.length < 2) {
         onOperationErrorRef.current("Select at least two cells and focus the cell that should retain its identity.");
         return;
@@ -761,6 +771,102 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       } catch (error) {
         onOperationErrorRef.current(
           error instanceof Error ? error.message : "The selected cell operation failed."
+        );
+      }
+    },
+    includeSelectedNuclei() {
+      if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+      const source = sourcesRef.current.get(profileGroupId);
+      if (!source) return;
+      const selected = selectedFeatures().filter((feature) =>
+        feature.get("_bruegel_group") === profileGroupId
+      );
+      const cells = selected.filter((feature) => feature.get("annotation_kind") === "Cell");
+      if (cells.length !== 1) {
+        onOperationErrorRef.current("Select exactly one cell and one or more adjacent editable nuclei.");
+        return;
+      }
+      const subject = cells[0];
+      const subjectId = featureIdentifier(subject);
+      const nuclei = selected.filter((feature) =>
+        feature.get("annotation_kind") === "Nucleus" &&
+        String(feature.get("parent_cell_id") ?? "") !== subjectId
+      );
+      if (nuclei.length === 0) {
+        onOperationErrorRef.current("Select at least one editable nucleus that is not already inside this cell.");
+        return;
+      }
+      const subjectGeometry = subject.getGeometry();
+      const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
+      const nucleusCoordinates = nuclei.flatMap((feature) => {
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        return coordinates ? [coordinates] : [];
+      });
+      if (!subjectCoordinates || nucleusCoordinates.length !== nuclei.length) {
+        onOperationErrorRef.current("The selected cell and nuclei must have polygon geometry.");
+        return;
+      }
+      try {
+        const result = combinePolygonCoordinates(subjectCoordinates, nucleusCoordinates, "union");
+        if (result.length !== 1) {
+          onOperationErrorRef.current("The nucleus must touch or overlap the cell before it can be included.");
+          return;
+        }
+        subject.setGeometry(new OlPolygon(result[0] as number[][][]));
+        focusedFeatureRef.current = subject;
+        onOperationErrorRef.current(null);
+        emitGroup(profileGroupId, true);
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The nucleus could not be included in the cell."
+        );
+      }
+    },
+    removeFocusedCellOverlaps() {
+      if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+      const source = sourcesRef.current.get(profileGroupId);
+      const subject = focusedProfileCell();
+      const subjectGeometry = subject?.getGeometry();
+      const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
+      if (!source || !subject || !subjectGeometry || !subjectCoordinates) {
+        onOperationErrorRef.current("Focus an editable cell before removing overlaps.");
+        return;
+      }
+      const subjectId = featureIdentifier(subject);
+      const overlaps = source.getFeatures().flatMap((feature) => {
+        if (feature === subject || !["Cell", "Nucleus"].includes(String(feature.get("annotation_kind")))) return [];
+        if (feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) return [];
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        if (!geometry || !coordinates || !intersects(subjectGeometry.getExtent(), geometry.getExtent())) return [];
+        try {
+          return polygonClipping.intersection(subjectCoordinates, coordinates).length > 0 ? [coordinates] : [];
+        } catch {
+          return [];
+        }
+      });
+      if (overlaps.length === 0) {
+        onOperationErrorRef.current("This cell does not overlap another editable cell or unrelated nucleus.");
+        return;
+      }
+      try {
+        const result = combinePolygonCoordinates(subjectCoordinates, overlaps, "difference");
+        if (result.length === 0) {
+          onOperationErrorRef.current("Removing all overlaps would erase the focused cell.");
+          return;
+        }
+        subject.setGeometry(
+          result.length === 1
+            ? new OlPolygon(result[0] as number[][][])
+            : new OlMultiPolygon(result as number[][][][])
+        );
+        focusedFeatureRef.current = subject;
+        onOperationErrorRef.current(null);
+        emitGroup(profileGroupId, true);
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The overlaps could not be removed."
         );
       }
     },

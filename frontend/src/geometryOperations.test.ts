@@ -65,4 +65,8 @@ describe("selected cell operations", () => {
     expect(union[0][0]).toEqual(expect.arrayContaining([[0, 0], [15, 10]]));
     expect(difference).toEqual([[[[0, 0], [5, 0], [5, 10], [0, 10], [0, 0]]]]);
   });
+
+  it("keeps a disconnected nucleus separate so inclusion can reject it", () => {
+    expect(combinePolygonCoordinates(square, [rectangle(20, 0, 25, 5)], "union")).toHaveLength(2);
+  });
 });

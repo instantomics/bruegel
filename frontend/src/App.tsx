@@ -1315,6 +1315,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ? [item.id]
       : []
   ));
+  const onlySelectedProfileCellId = selectedProfileCellIds.size === 1
+    ? [...selectedProfileCellIds][0]
+    : null;
+  const selectedAdjacentNucleusCount = selections.filter((item) =>
+    item.groupId === profileDocument?.spec.group_id &&
+    item.properties.annotation_kind === "Nucleus" &&
+    String(item.properties.parent_cell_id ?? "") !== onlySelectedProfileCellId
+  ).length;
   const focusedProfileCellId = selection && selection.groupId === profileDocument?.spec.group_id
     ? selection.properties.annotation_kind === "Cell"
       ? selection.id
@@ -1328,6 +1336,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     focusedProfileCellId &&
     selectedProfileCellIds.has(focusedProfileCellId) &&
     selectedProfileCellIds.size >= 2
+  );
+  const canIncludeSelectedNuclei = Boolean(
+    profileDocument?.spec.editable &&
+    profileDocument.status !== "conflict" &&
+    onlySelectedProfileCellId &&
+    selectedAdjacentNucleusCount > 0
+  );
+  const canRemoveFocusedCellOverlaps = Boolean(
+    profileDocument?.spec.editable &&
+    profileDocument.status !== "conflict" &&
+    focusedProfileCellId
   );
   const proposalInstanceIds = new Set(
     nucleusProposalDocument?.payload.geojson.features.flatMap((feature) => {
@@ -1718,6 +1737,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="lasso" />Lasso</Button>
+                <Button
+                  disabled={!canIncludeSelectedNuclei}
+                  title="Expand the selected cell to include touching selected editable nuclei"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.includeSelectedNuclei();
+                  }}
+                ><ToolIcon name="include" />Include nucleus</Button>
+                <Button
+                  disabled={!canRemoveFocusedCellOverlaps}
+                  title="Trim every overlapping editable cell or unrelated nucleus from the focused cell"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.removeFocusedCellOverlaps();
+                  }}
+                ><ToolIcon name="trim" />Remove overlaps</Button>
                 <Button
                   disabled={!canCombineSelectedCells}
                   title="Merge selected cells; the focused cell retains its identity and type"
@@ -2170,7 +2205,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "focus" | "lasso" | "pulse" | "union" | "subtract" | "split" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "focus" | "include" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -2186,8 +2221,10 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
     fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
     focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
+    include: "M3 6h8v8H3Zm7 2h7v7h-7Zm3.5 1.5v4m-2-2h4",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
     pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
+    trim: "M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5",
     union: "M3 5h9v9H3Zm5 1h9v9H8Z",
     subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
     split: "M5 3c5 1 5 13 10 14M3 10h14",

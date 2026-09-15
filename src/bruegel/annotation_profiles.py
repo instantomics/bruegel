@@ -8,6 +8,14 @@ from shapely.geometry import MultiPolygon, Polygon
 
 from .annotations import VectorAnnotation
 
+_MIN_NUCLEUS_CELL_OVERLAP = 0.8
+
+
+def _nucleus_cell_overlap(cell: VectorAnnotation, nucleus: VectorAnnotation) -> float:
+    if nucleus.geometry.area <= 0:
+        return 0.0
+    return cell.geometry.intersection(nucleus.geometry).area / nucleus.geometry.area
+
 
 @dataclass(frozen=True)
 class CellNucleusDiagnostic:
@@ -63,12 +71,13 @@ def reconcile_cell_nucleus_annotations(
             properties["empty_region_type"] = None
         elif kind == "Nucleus":
             properties["empty_region_type"] = None
+            overlaps = tuple((_nucleus_cell_overlap(cell, annotation), cell) for cell in cells)
             containing = sorted(
-                (cell for cell in cells if cell.geometry.covers(annotation.geometry)),
-                key=lambda cell: (cell.geometry.area, cell.instance_id),
+                (item for item in overlaps if item[0] >= _MIN_NUCLEUS_CELL_OVERLAP),
+                key=lambda item: (-item[0], item[1].geometry.area, item[1].instance_id),
             )
             if containing:
-                parent = containing[0]
+                parent = containing[0][1]
                 properties["parent_cell_id"] = parent.instance_id
                 properties["cell_type"] = parent.properties.get("cell_type")
                 parent_candidates = parent.properties.get("cell_type_candidates")
@@ -81,7 +90,7 @@ def reconcile_cell_nucleus_annotations(
                             code="multiple_containing_cells",
                             nucleus_id=annotation.instance_id,
                             parent_cell_id=parent.instance_id,
-                            containing_cell_ids=tuple(cell.instance_id for cell in containing),
+                            containing_cell_ids=tuple(cell.instance_id for _, cell in containing),
                         )
                     )
             else:
@@ -181,9 +190,9 @@ def validate_cell_nucleus_annotations(
         parent = by_id.get(parent_id)
         if parent is None or parent.properties.get("annotation_kind") != "Cell":
             raise ValueError(f"Nucleus {annotation.instance_id!r} parent_cell_id must name a Cell")
-        if not parent.geometry.covers(annotation.geometry):
+        if _nucleus_cell_overlap(parent, annotation) < _MIN_NUCLEUS_CELL_OVERLAP:
             raise ValueError(
-                f"Nucleus {annotation.instance_id!r} is not fully contained by its parent Cell"
+                f"Nucleus {annotation.instance_id!r} overlaps less than 80% with its parent Cell"
             )
         parent_candidates = parent.properties.get("cell_type_candidates")
         expected_candidates = [] if parent_candidates is None else parent_candidates

@@ -17,6 +17,8 @@ export interface TypeCommand {
   digits: string;
 }
 
+export const MIN_NUCLEUS_CELL_OVERLAP = 0.8;
+
 export type TypeCommandStep =
   | { command: TypeCommand; value?: never }
   | { command: null; value: number | null | undefined };
@@ -68,6 +70,23 @@ export function fullyContains(container: Geometry | null, contained: Geometry | 
   }
 }
 
+export function nucleusCellOverlap(container: Geometry | null, nucleus: Geometry | null): number {
+  const outer = clippingCoordinates(container);
+  const inner = clippingCoordinates(nucleus);
+  const nucleusArea = geometryArea(nucleus);
+  if (!outer || !inner || !Number.isFinite(nucleusArea) || nucleusArea <= 0) return 0;
+  try {
+    const intersection = polygonClipping.intersection(outer, inner);
+    const overlapArea = intersection.reduce(
+      (sum, polygon) => sum + polygonArea(polygon as number[][][]),
+      0
+    );
+    return overlapArea / nucleusArea;
+  } catch {
+    return 0;
+  }
+}
+
 function stringArray(value: unknown): string[] {
   return Array.isArray(value)
     ? [...new Set(value.filter((item): item is string => typeof item === "string"))]
@@ -116,9 +135,14 @@ export function reconcileCellNucleusGeoJson(
     }
     properties.empty_region_type = null;
     const containing = cells
-      .filter((cell) => fullyContains(cell.geometry, feature.geometry))
-      .sort((left, right) => geometryArea(left.geometry) - geometryArea(right.geometry) || compareIds(featureId(left), featureId(right)));
-    const parent = containing[0];
+      .map((cell) => ({ cell, overlap: nucleusCellOverlap(cell.geometry, feature.geometry) }))
+      .filter(({ overlap }) => overlap >= MIN_NUCLEUS_CELL_OVERLAP)
+      .sort((left, right) =>
+        right.overlap - left.overlap ||
+        geometryArea(left.cell.geometry) - geometryArea(right.cell.geometry) ||
+        compareIds(featureId(left.cell), featureId(right.cell))
+      );
+    const parent = containing[0]?.cell;
     if (!parent) {
       properties.parent_cell_id = null;
       properties.cell_type_candidates = stringArray(properties.cell_type_candidates).filter(
@@ -134,7 +158,7 @@ export function reconcileCellNucleusGeoJson(
         code: "multiple_containing_cells",
         nucleus_id: featureId(feature),
         parent_cell_id: featureId(parent),
-        containing_cell_ids: containing.map(featureId)
+        containing_cell_ids: containing.map(({ cell }) => featureId(cell))
       });
     }
   }

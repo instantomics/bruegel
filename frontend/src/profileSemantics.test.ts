@@ -47,7 +47,7 @@ describe("cell/nucleus geometry semantics", () => {
     expect(fullyContains(polygon(0, 0, 10, 10), polygon(8, 8, 12, 12))).toBe(false);
   });
 
-  it("pairs every nucleus to the smallest containing cell with a stable tie break", () => {
+  it("pairs every nucleus to the best overlapping cell with a stable tie break", () => {
     const result = reconcileCellNucleusGeoJson(collection(
       annotation("cell-z", "Cell", polygon(0, 0, 10, 10), "B", ["C"]),
       annotation("cell-a", "Cell", polygon(1, 1, 9, 9), "A"),
@@ -71,6 +71,18 @@ describe("cell/nucleus geometry semantics", () => {
       parent_cell_id: "cell-a",
       containing_cell_ids: ["cell-a", "cell-b", "cell-z"]
     });
+  });
+
+  it("pairs at 80 percent nucleus overlap but not below it", () => {
+    const result = reconcileCellNucleusGeoJson(collection(
+      annotation("cell-80", "Cell", polygon(0, 0, 10, 2), "At threshold"),
+      annotation("nucleus-80", "Nucleus", polygon(2, 0, 12, 1)),
+      annotation("cell-79", "Cell", polygon(20, 0, 30, 2), "Below threshold"),
+      annotation("nucleus-79", "Nucleus", polygon(22.1, 0, 32.1, 1))
+    ));
+
+    expect(result.geojson.features[1].properties?.parent_cell_id).toBe("cell-80");
+    expect(result.geojson.features[3].properties?.parent_cell_id).toBeNull();
   });
 
   it("expands cell and paired-nucleus requests to complete biological units", () => {

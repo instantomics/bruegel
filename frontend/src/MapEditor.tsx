@@ -25,7 +25,7 @@ import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
 import { combinePolygonCoordinates, enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
-import { fullyContains } from "./profileSemantics";
+import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics";
 import type {
   AnnotationValue,
   ExpressionLayerSpec,
@@ -82,7 +82,7 @@ export interface MapEditorHandle {
   undoLastSplitCut: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
   includeSelectedNuclei: () => void;
-  removeFocusedCellOverlaps: () => void;
+  removeFocusedOverlaps: () => void;
   deleteSelected: () => void;
   updateSelectedProperty: (
     name: string,
@@ -505,22 +505,25 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         );
       } else if (kind === "Nucleus") {
         const geometry = feature.getGeometry();
-        const containing = cells.filter((cell) => {
+        const inner = geometry
+          ? geojsonFormat.writeGeometryObject(geometry) as GeoJsonGeometry
+          : null;
+        const containing = cells.flatMap((cell) => {
           const cellGeometry = cell.getGeometry();
-          if (!geometry || !cellGeometry) return false;
-          const inner = geojsonFormat.writeGeometryObject(geometry) as GeoJsonGeometry;
+          if (!inner || !cellGeometry) return [];
           const outer = geojsonFormat.writeGeometryObject(cellGeometry) as GeoJsonGeometry;
-          return fullyContains(outer, inner);
+          const overlap = nucleusCellOverlap(outer, inner);
+          return overlap >= MIN_NUCLEUS_CELL_OVERLAP ? [{ cell, overlap }] : [];
         }).sort((left, right) => {
-          const leftGeometry = left.getGeometry();
-          const rightGeometry = right.getGeometry();
+          const leftGeometry = left.cell.getGeometry();
+          const rightGeometry = right.cell.getGeometry();
           const leftArea = leftGeometry instanceof OlPolygon || leftGeometry instanceof OlMultiPolygon ? leftGeometry.getArea() : Infinity;
           const rightArea = rightGeometry instanceof OlPolygon || rightGeometry instanceof OlMultiPolygon ? rightGeometry.getArea() : Infinity;
-          const leftId = featureIdentifier(left);
-          const rightId = featureIdentifier(right);
-          return leftArea - rightArea || (leftId < rightId ? -1 : leftId > rightId ? 1 : 0);
+          const leftId = featureIdentifier(left.cell);
+          const rightId = featureIdentifier(right.cell);
+          return right.overlap - left.overlap || leftArea - rightArea || (leftId < rightId ? -1 : leftId > rightId ? 1 : 0);
         });
-        const parent = containing[0];
+        const parent = containing[0]?.cell;
         feature.set("parent_cell_id", parent ? featureIdentifier(parent) : null, true);
         if (parent) {
           feature.set("cell_type", parent.get("cell_type") ?? null, true);
@@ -721,6 +724,17 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       : null;
   }
 
+  function focusedProfileBoundary(): VectorFeature | null {
+    if (!profileGroupId) return null;
+    const focused = focusedFeatureRef.current;
+    if (
+      !focused ||
+      focused.get("_bruegel_group") !== profileGroupId ||
+      !["Cell", "Nucleus"].includes(String(focused.get("annotation_kind")))
+    ) return null;
+    return focused;
+  }
+
   useImperativeHandle(ref, () => ({
     undoLastSplitCut() {
       const cuts = splitCutsRef.current;
@@ -823,20 +837,25 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         );
       }
     },
-    removeFocusedCellOverlaps() {
+    removeFocusedOverlaps() {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
       const source = sourcesRef.current.get(profileGroupId);
-      const subject = focusedProfileCell();
+      const subject = focusedProfileBoundary();
       const subjectGeometry = subject?.getGeometry();
       const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
       if (!source || !subject || !subjectGeometry || !subjectCoordinates) {
-        onOperationErrorRef.current("Focus an editable cell before removing overlaps.");
+        onOperationErrorRef.current("Focus an editable cell or nucleus before removing overlaps.");
         return;
       }
       const subjectId = featureIdentifier(subject);
+      const subjectKind = String(subject.get("annotation_kind"));
+      const parentCellId = String(subject.get("parent_cell_id") ?? "");
       const overlaps = source.getFeatures().flatMap((feature) => {
         if (feature === subject || !["Cell", "Nucleus"].includes(String(feature.get("annotation_kind")))) return [];
-        if (feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) return [];
+        if (
+          (subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) ||
+          (subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
+        ) return [];
         const geometry = feature.getGeometry();
         const coordinates = geometry ? polygonCoordinates(geometry) : null;
         if (!geometry || !coordinates || !intersects(subjectGeometry.getExtent(), geometry.getExtent())) return [];
@@ -847,13 +866,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         }
       });
       if (overlaps.length === 0) {
-        onOperationErrorRef.current("This cell does not overlap another editable cell or unrelated nucleus.");
+        onOperationErrorRef.current("This boundary does not overlap another editable cell or nucleus.");
         return;
       }
       try {
         const result = combinePolygonCoordinates(subjectCoordinates, overlaps, "difference");
         if (result.length === 0) {
-          onOperationErrorRef.current("Removing all overlaps would erase the focused cell.");
+          onOperationErrorRef.current("Removing all overlaps would erase the focused boundary.");
           return;
         }
         subject.setGeometry(

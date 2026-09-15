@@ -221,7 +221,7 @@ def test_manifest_rejects_incompatible_and_cyclic_choices_references(tmp_path: P
         discover_annotation_projects([root])
 
 
-def test_reconciliation_uses_full_containment_smallest_parent_and_syncs_classification():
+def test_reconciliation_uses_nucleus_overlap_smallest_parent_and_syncs_classification():
     large = _annotation("large", "Cell", _polygon(0, 0, 10, 10), cell_type="Alpha")
     small = _annotation("small", "Cell", _polygon(0, 0, 6, 6), candidates=["Beta", "Other"])
     boundary = _annotation("boundary", "Nucleus", _polygon(0, 1, 1, 2), cell_type="Other")
@@ -257,6 +257,25 @@ def test_reconciliation_uses_full_containment_smallest_parent_and_syncs_classifi
     assert standalone.properties["cell_type"] is None
     assert standalone.properties["cell_type_candidates"] == ["Beta", "Other"]
     validate_cell_nucleus_annotations(unpaired, final=True)
+
+
+def test_reconciliation_and_validation_require_80_percent_nucleus_overlap():
+    threshold_cell = _annotation("cell-80", "Cell", _polygon(0, 0, 10, 2))
+    threshold_nucleus = _annotation("nucleus-80", "Nucleus", _polygon(2, 0, 12, 1))
+    below_cell = _annotation("cell-79", "Cell", _polygon(20, 0, 30, 2))
+    below_nucleus = _annotation("nucleus-79", "Nucleus", _polygon(22.1, 0, 32.1, 1))
+
+    reconciled = reconcile_cell_nucleus_annotations(
+        [threshold_cell, threshold_nucleus, below_cell, below_nucleus]
+    ).annotations
+    by_id = {item.instance_id: item for item in reconciled}
+    assert by_id["nucleus-80"].properties["parent_cell_id"] == "cell-80"
+    assert by_id["nucleus-79"].properties["parent_cell_id"] is None
+    validate_cell_nucleus_annotations(reconciled)
+
+    invalid_parent = _annotation("nucleus-79", "Nucleus", below_nucleus.geometry, parent="cell-79")
+    with pytest.raises(ValueError, match="overlaps less than 80%"):
+        validate_cell_nucleus_annotations([below_cell, invalid_parent])
 
 
 def test_empty_regions_require_a_subtype_and_cannot_imply_cell_identity():

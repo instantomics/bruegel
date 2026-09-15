@@ -1343,10 +1343,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     onlySelectedProfileCellId &&
     selectedAdjacentNucleusCount > 0
   );
-  const canRemoveFocusedCellOverlaps = Boolean(
+  const canRemoveFocusedOverlaps = Boolean(
     profileDocument?.spec.editable &&
     profileDocument.status !== "conflict" &&
-    focusedProfileCellId
+    selection?.groupId === profileDocument.spec.group_id &&
+    ["Cell", "Nucleus"].includes(String(selection.properties.annotation_kind))
   );
   const proposalInstanceIds = new Set(
     nucleusProposalDocument?.payload.geojson.features.flatMap((feature) => {
@@ -1746,11 +1747,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   }}
                 ><ToolIcon name="include" />Include nucleus</Button>
                 <Button
-                  disabled={!canRemoveFocusedCellOverlaps}
-                  title="Trim every overlapping editable cell or unrelated nucleus from the focused cell"
+                  disabled={!canRemoveFocusedOverlaps}
+                  title="Trim overlapping editable boundaries from the focused cell or nucleus, preserving its paired boundary"
                   onClick={() => {
                     cancelActiveTool();
-                    mapEditorRef.current?.removeFocusedCellOverlaps();
+                    mapEditorRef.current?.removeFocusedOverlaps();
                   }}
                 ><ToolIcon name="trim" />Remove overlaps</Button>
                 <Button
@@ -2568,7 +2569,7 @@ function ProfileInspector({
         </dl>
         {diagnostics.map((item) => (
           <Notice tone="warning" key={item.nucleus_id}>
-            Nucleus {item.nucleus_id} is inside {item.containing_cell_ids.length} cells; paired to {item.parent_cell_id}.
+            Nucleus {item.nucleus_id} overlaps {item.containing_cell_ids.length} cells by at least 80%; paired to {item.parent_cell_id}.
           </Notice>
         ))}
         <div className="profile-context-actions">

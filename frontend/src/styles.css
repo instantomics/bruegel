@@ -790,12 +790,6 @@ code,
   cursor: pointer;
 }
 
-.overlay-group-heading .layer-mode-button.active {
-  color: #fff;
-  background: var(--pt-accent, #2463a8);
-  border-color: var(--pt-accent, #2463a8);
-}
-
 .overlay-group-heading > div {
   display: flex;
   flex: 0 0 auto;
@@ -817,14 +811,17 @@ code,
 
 .layer-mode-control .pt-button {
   min-height: 27px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   padding: 3px 7px;
   font-size: 9px;
 }
 
-.layer-mode-control .pt-button-active {
-  color: #fff;
-  background: var(--pt-accent, #2463a8);
-  border-color: var(--pt-accent, #2463a8);
+.layer-mode-control .pt-button[aria-pressed="true"] {
+  color: #fff !important;
+  background: var(--pt-accent, #2463a8) !important;
+  border-color: var(--pt-accent, #2463a8) !important;
 }
 
 .layer-mode-control small {
@@ -950,6 +947,12 @@ code,
 .transcript-color-group-header .eye-button:last-child:hover,
 .transcript-color-group-header .eye-button:last-child:focus-visible {
   color: var(--pt-accent, #2463a8);
+}
+
+.transcript-color-group-header .pulse-button.active {
+  color: var(--pt-accent, #2463a8);
+  background: var(--pt-accent-subtle, #eaf2fb);
+  box-shadow: inset 0 0 0 1px var(--pt-accent, #2463a8);
 }
 
 .eye-icon {

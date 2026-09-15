@@ -310,7 +310,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
   const [emphasizedGroupId, setEmphasizedGroupId] = useState<string | null>(null);
-  const [pulsingOverlayIds, setPulsingOverlayIds] = useState<Set<string>>(new Set());
+  const [pulsingTranscriptGroups, setPulsingTranscriptGroups] = useState<Array<{
+    overlayId: string;
+    groupId: string;
+  }>>([]);
   const [typeCommand, setTypeCommand] = useState<TypeCommand | null>(null);
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
   const [splitNucleusMode, setSplitNucleusMode] = useState(false);
@@ -395,7 +398,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setProfileDisplayMode(profilePreferences.colorMode);
         setProfileLineWeight(profilePreferences.lineWeight);
         setEmphasizedGroupId(null);
-        setPulsingOverlayIds(new Set());
+        setPulsingTranscriptGroups([]);
         setDefaultCellType(detail.annotation_profile ? null : "Uncertain");
         const profileGroup = detail.groups.find(
           (group) => group.group_id === detail.annotation_profile?.group_id
@@ -1545,17 +1548,23 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 setting={layerSettings[`overlay:${layer.overlay_id}`]}
                 viewState={overlayViewStates[layer.overlay_id]}
                 csrfToken={project.csrf_token}
-                pulsing={pulsingOverlayIds.has(layer.overlay_id)}
+                pulsingGroupIds={new Set(
+                  pulsingTranscriptGroups
+                    .filter((item) => item.overlayId === layer.overlay_id)
+                    .map((item) => item.groupId)
+                )}
                 onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
                 onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
-                onPulse={() => {
+                onPulse={(groupId) => {
                   updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
-                  setPulsingOverlayIds((current) => {
-                    const next = new Set(current);
-                    if (next.has(layer.overlay_id)) next.delete(layer.overlay_id);
-                    else next.add(layer.overlay_id);
-                    return next;
-                  });
+                  setPulsingTranscriptGroups((current) => current.some((item) =>
+                    item.overlayId === layer.overlay_id && item.groupId === groupId
+                  )
+                    ? current.filter((item) =>
+                        item.overlayId !== layer.overlay_id || item.groupId !== groupId
+                      )
+                    : [...current, { overlayId: layer.overlay_id, groupId }]
+                  );
                 }}
               />
             ))}
@@ -1607,7 +1616,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                           setEmphasizedGroupId(activate ? document.spec.group_id : null);
                           if (activate) updateLayer(`group:${document.spec.group_id}`, { visible: true });
                         }}
-                      >Cell focus</Button>
+                      ><ToolIcon name="focus" />Cell focus</Button>
                       <small>Strong fill · dims other layers</small>
                     </div>
                   )}
@@ -1924,7 +1933,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               profileDisplayMode={profileDisplayMode}
               profileLineWeight={profileLineWeight}
               emphasizedGroupId={emphasizedGroupId}
-              pulsingOverlayIds={[...pulsingOverlayIds]}
+              pulsingOverlayGroups={pulsingTranscriptGroups}
               lockedGroupIds={documents
                 .filter((document) =>
                   document.status === "conflict" ||
@@ -2161,7 +2170,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "lasso" | "union" | "subtract" | "split" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "focus" | "lasso" | "pulse" | "union" | "subtract" | "split" | "undo" | "redo" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -2176,7 +2185,9 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     bulk: "M3.5 3.5h8v8h-8Zm5 5h8v8h-8Z",
     empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
     fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
+    focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
+    pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
     union: "M3 5h9v9H3Zm5 1h9v9H8Z",
     subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
     split: "M5 3c5 1 5 13 10 14M3 10h14",
@@ -2948,7 +2959,7 @@ function OverlayControl({
   setting,
   viewState,
   csrfToken,
-  pulsing,
+  pulsingGroupIds,
   onLayerChange,
   onViewStateChange,
   onPulse
@@ -2957,10 +2968,10 @@ function OverlayControl({
   setting?: { visible: boolean; opacity: number };
   viewState?: OverlayViewState;
   csrfToken: string;
-  pulsing: boolean;
+  pulsingGroupIds: Set<string>;
   onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
   onViewStateChange: (change: Partial<OverlayViewState>) => void;
-  onPulse: () => void;
+  onPulse: (groupId: string) => void;
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<OverlayCategory[]>([]);
@@ -2982,9 +2993,6 @@ function OverlayControl({
   groupsRef.current = groups;
   const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0] ?? null;
   const selectedGenes = groups.flatMap((group) => group.genes);
-  const hasVisibleGenes = groups.some((group) =>
-    group.enabled && group.genes.some((gene) => gene.enabled)
-  );
   const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
 
   useEffect(() => {
@@ -3330,22 +3338,12 @@ function OverlayControl({
         <div className="expression-body">
           <div className="overlay-group-heading">
             <span>{groups.length} colours · {selectedGenes.length} genes · saved in this browser</span>
-            <div className="overlay-group-actions">
-              <button
-                type="button"
-                className={`layer-mode-button ${pulsing ? "active" : ""}`}
-                aria-pressed={pulsing}
-                disabled={!hasVisibleGenes}
-                title="Pulse the visible transcript markers"
-                onClick={onPulse}
-              >Pulse</button>
-              <button
-                ref={configureButtonRef}
-                type="button"
-                className="overlay-configure-button"
-                onClick={() => setConfigureOpen(true)}
-              >Configure</button>
-            </div>
+            <button
+              ref={configureButtonRef}
+              type="button"
+              className="overlay-configure-button"
+              onClick={() => setConfigureOpen(true)}
+            >Configure</button>
           </div>
           {groups.length > 0 ? (
             <div className="transcript-color-groups transcript-summary-groups">
@@ -3358,6 +3356,15 @@ function OverlayControl({
                     <i className="transcript-color-preview" style={{ backgroundColor: group.color }} />
                     <strong className="transcript-summary-name">{group.name}</strong>
                     <small>{group.genes.length} {group.genes.length === 1 ? "gene" : "genes"}</small>
+                    <button
+                      type="button"
+                      className={`eye-button pulse-button ${pulsingGroupIds.has(group.id) ? "active" : ""}`}
+                      aria-label={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
+                      aria-pressed={pulsingGroupIds.has(group.id)}
+                      disabled={!group.enabled || !group.genes.some((gene) => gene.enabled)}
+                      title={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
+                      onClick={() => onPulse(group.id)}
+                    ><ToolIcon name="pulse" /></button>
                     <button
                       type="button"
                       className="eye-button"

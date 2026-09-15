@@ -70,7 +70,7 @@ interface MapEditorProps {
   profileDisplayMode: ProfileDisplayMode;
   profileLineWeight: ProfileLineWeight;
   emphasizedGroupId: string | null;
-  pulsingOverlayIds: string[];
+  pulsingOverlayGroups: Array<{ overlayId: string; groupId: string }>;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
@@ -122,6 +122,10 @@ function rasterKey(id: string): string {
 
 function overlayKey(id: string): string {
   return `overlay:${id}`;
+}
+
+function pulsingOverlayKey(overlayId: string, groupId: string): string {
+  return `overlay-pulse:${overlayId}:${groupId}`;
 }
 
 function expressionKey(id: string): string {
@@ -340,7 +344,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     profileDisplayMode,
     profileLineWeight,
     emphasizedGroupId,
-    pulsingOverlayIds,
+    pulsingOverlayGroups,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -389,7 +393,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   emphasizedGroupIdRef.current = emphasizedGroupId;
   lockedGroupIdsRef.current = new Set(lockedGroupIds);
   const lockedGroupIdsKey = lockedGroupIds.join("\0");
-  const pulsingOverlayIdsKey = pulsingOverlayIds.join("\0");
+  const pulsingOverlayGroupsKey = pulsingOverlayGroups
+    .map(({ overlayId, groupId }) => `${overlayId}\0${groupId}`)
+    .join("\u0001");
 
   function profileSelectStyle(): (feature: FeatureLike) => Style | Style[] {
     const styles = new globalThis.Map<string, ReturnType<typeof vectorStyle>>();
@@ -1227,42 +1233,122 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   }, [emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
-    const pulsingKeys = new Set(pulsingOverlayIds.map(overlayKey));
+    const pulsingLayers = new Map(pulsingOverlayGroups.map(({ overlayId, groupId }) => [
+      pulsingOverlayKey(overlayId, groupId),
+      overlayKey(overlayId)
+    ]));
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let animationFrame = 0;
     for (const [key, setting] of Object.entries(layerSettings)) {
       const layer = layersRef.current.get(key);
       layer?.setVisible(setting.visible);
     }
+    for (const { overlayId, groupId } of pulsingOverlayGroups) {
+      const group = overlayViewStates[overlayId]?.groups.find((item) => item.id === groupId);
+      layersRef.current.get(pulsingOverlayKey(overlayId, groupId))?.setVisible(Boolean(
+        layerSettings[overlayKey(overlayId)]?.visible &&
+        group?.enabled &&
+        group.genes.some((gene) => gene.enabled)
+      ));
+    }
     function applyOpacities(timestamp: number): void {
-      const pulseOpacity = reducedMotion || pulsingKeys.size === 0
+      const pulseOpacity = reducedMotion || pulsingLayers.size === 0
         ? 1
         : .58 + .42 * (.5 + .5 * Math.sin(timestamp / 360));
       for (const [key, setting] of Object.entries(layerSettings)) {
         const layer = layersRef.current.get(key);
         if (!layer) continue;
         const focusOpacity = emphasizedGroupId && key !== groupKey(emphasizedGroupId) ? .16 : 1;
-        layer.setOpacity(setting.opacity * focusOpacity * (pulsingKeys.has(key) ? pulseOpacity : 1));
+        layer.setOpacity(setting.opacity * focusOpacity);
       }
-      if (!reducedMotion && pulsingKeys.size > 0) {
+      for (const [key, settingKey] of pulsingLayers) {
+        const layer = layersRef.current.get(key);
+        const setting = layerSettings[settingKey];
+        if (layer && setting) {
+          const focusOpacity = emphasizedGroupId ? .16 : 1;
+          layer.setOpacity(setting.opacity * focusOpacity * pulseOpacity);
+        }
+      }
+      if (!reducedMotion && pulsingLayers.size > 0) {
         animationFrame = window.requestAnimationFrame(applyOpacities);
       }
     }
     applyOpacities(0);
     return () => window.cancelAnimationFrame(animationFrame);
-  }, [emphasizedGroupId, layerSettings, pulsingOverlayIdsKey]);
+  }, [emphasizedGroupId, layerSettings, overlayViewStates, pulsingOverlayGroupsKey]);
 
   useEffect(() => {
+    const map = mapRef.current;
+    const mapProjection = mapProjectionRef.current;
+    if (!map || !mapProjection) return;
+    const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+    const extent: [number, number, number, number] = [xmin, -ymax, xmax, -ymin];
+    const overlayRaster = project.rasters.find((raster) => raster.available);
+    const levelCount = overlayLevelCount(project);
+    const tileSize = overlayRaster?.tile_size ?? 256;
+    const desiredPulseKeys = new Set<string>();
+    const pulsingByOverlay = new Map<string, Set<string>>();
+    for (const { overlayId, groupId } of pulsingOverlayGroups) {
+      const groupIds = pulsingByOverlay.get(overlayId) ?? new Set<string>();
+      groupIds.add(groupId);
+      pulsingByOverlay.set(overlayId, groupIds);
+    }
     for (const overlay of project.overlays) {
       const layer = layersRef.current.get(overlayKey(overlay.overlay_id));
       const source = layer instanceof TileLayer ? layer.getSource() : null;
       if (!source) continue;
       const state = overlayViewStates[overlay.overlay_id];
+      const pulsingGroupIds = pulsingByOverlay.get(overlay.overlay_id) ?? new Set<string>();
+      const baseState = state
+        ? { ...state, groups: state.groups.filter((group) => !pulsingGroupIds.has(group.id)) }
+        : state;
       source.setTileUrlFunction((coordinate) =>
-        overlayTileUrl(overlay, state, overlayLevelCount(project), coordinate)
+        overlayTileUrl(overlay, baseState, levelCount, coordinate)
       );
+      source.refresh();
+      if (!overlay.category_tile_url) continue;
+      for (const groupId of pulsingGroupIds) {
+        const group = state?.groups.find((item) => item.id === groupId);
+        if (!group) continue;
+        const key = pulsingOverlayKey(overlay.overlay_id, groupId);
+        desiredPulseKeys.add(key);
+        let pulseLayer = layersRef.current.get(key);
+        if (!(pulseLayer instanceof TileLayer)) {
+          pulseLayer = new TileLayer({
+            source: new TileImage({
+              projection: mapProjection,
+              tileGrid: new TileGrid({
+                extent,
+                origin: [xmin, -ymin],
+                resolutions: viewResolutions(levelCount),
+                tileSize
+              }),
+              transition: 0,
+              wrapX: false
+            }),
+            zIndex: 30
+          });
+          layersRef.current.set(key, pulseLayer);
+          map.addLayer(pulseLayer);
+        }
+        const pulseSource = pulseLayer.getSource();
+        pulseSource?.setTileUrlFunction((coordinate) =>
+          overlayTileUrl(overlay, { groups: [group] }, levelCount, coordinate)
+        );
+        pulseSource?.refresh();
+        pulseLayer.setVisible(Boolean(
+          layerSettings[overlayKey(overlay.overlay_id)]?.visible &&
+          group.enabled &&
+          group.genes.some((gene) => gene.enabled)
+        ));
+      }
     }
-  }, [overlayViewStates, project]);
+    for (const [key, layer] of layersRef.current) {
+      if (!key.startsWith("overlay-pulse:") || desiredPulseKeys.has(key)) continue;
+      map.removeLayer(layer);
+      layersRef.current.delete(key);
+    }
+  }, [overlayViewStates, project, pulsingOverlayGroupsKey]);
 
   useEffect(() => {
     for (const expression of project.expressions) {

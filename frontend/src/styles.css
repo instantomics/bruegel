@@ -31,6 +31,23 @@ textarea {
   font: inherit;
 }
 
+.pt-button-primary {
+  color: #fff;
+  background: var(--pt-accent, #2463a8);
+  border-color: var(--pt-accent, #2463a8);
+}
+
+.pt-button-danger {
+  color: #fff;
+  background: var(--pt-danger, #a13d35);
+  border-color: var(--pt-danger, #a13d35);
+}
+
+.pt-button-primary:not(:disabled):hover,
+.pt-button-danger:not(:disabled):hover {
+  filter: brightness(.92);
+}
+
 a,
 button {
   -webkit-tap-highlight-color: transparent;
@@ -297,6 +314,7 @@ code,
   color: var(--pt-text-muted, #68717d);
   font-size: 9px;
   text-transform: uppercase;
+  white-space: nowrap;
 }
 
 .save-indicator i {
@@ -1755,22 +1773,22 @@ code,
 .profile-workbench .annotation-table-scroll code { font-size: 10px; }
 
 .profile-workbench .map-toolbar {
-  min-height: 60px;
-  padding: 8px 12px;
+  min-height: 52px;
+  padding: 6px 8px;
 }
 
 .profile-tools {
   align-items: center;
-  gap: 7px;
+  gap: 4px;
 }
 
 .profile-tools .pt-button {
-  min-height: 42px;
+  min-height: 36px;
   display: inline-flex;
   align-items: center;
-  gap: 7px;
-  padding: 7px 12px;
-  font-size: 13px;
+  gap: 5px;
+  padding: 5px 8px;
+  font-size: 11px;
 }
 
 .profile-tool-divider {
@@ -1821,10 +1839,20 @@ code,
   line-height: 1.4;
 }
 
-.split-help {
+.profile-proposal-review {
+  background: #f3f8fc;
+}
+
+.tool-guidance {
   max-width: min(560px, calc(100% - 62px));
   color: #6b4b15;
   font-size: 11px;
+}
+
+.tool-guidance > div {
+  display: flex;
+  flex: 0 0 auto;
+  gap: 5px;
 }
 
 .profile-kind-choice {
@@ -2002,7 +2030,7 @@ code,
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 1080px) {
   .workbench {
     height: auto;
     min-height: 100vh;
@@ -2040,6 +2068,10 @@ code,
 
   .profile-workbench .workbench-grid {
     grid-template-columns: minmax(220px, .8fr) 1.2fr;
+    grid-template-areas:
+      "map map"
+      "layers inspector"
+      "table table";
   }
   .profile-workbench .layers-panel { grid-area: layers; }
   .profile-workbench .inspector-panel { grid-area: inspector; border-right: 0; }
@@ -2080,16 +2112,6 @@ code,
 
   .project-title code {
     display: none;
-  }
-
-  .save-indicator {
-    width: 9px;
-    overflow: hidden;
-    color: transparent;
-  }
-
-  .save-indicator i {
-    flex: 0 0 8px;
   }
 
   .issue {
@@ -2155,8 +2177,9 @@ code,
   }
 
   .profile-workbench .map-column { order: 1; }
-  .profile-workbench .layers-panel { order: 3; }
-  .profile-workbench .inspector-panel { order: 4; }
+  .profile-workbench .inspector-panel { order: 2; }
+  .profile-workbench .annotation-table-panel { order: 3; }
+  .profile-workbench .layers-panel { order: 4; }
 
   .overlay-modal-backdrop {
     padding: 8px;

@@ -77,6 +77,7 @@ interface MapEditorProps {
 }
 
 export interface MapEditorHandle {
+  undoLastSplitCut: () => void;
   deleteSelected: () => void;
   updateSelectedProperty: (
     name: string,
@@ -103,6 +104,7 @@ export interface MapEditorHandle {
   ) => void;
   clearSelection: () => void;
   zoomToSelected: () => void;
+  getVisibleExtent: () => [number, number, number, number] | null;
 }
 
 type VectorFeature = OlFeature<Geometry>;
@@ -362,6 +364,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onSplitCompleteRef = useRef(onSplitComplete);
   const vertexDeleteModeRef = useRef(vertexDeleteMode);
   const bulkSelectModeRef = useRef(bulkSelectMode);
+  const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
   const profileDisplayModeRef = useRef(profileDisplayMode);
   const profileLineWeightRef = useRef(profileLineWeight);
 
@@ -684,6 +687,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   }
 
   useImperativeHandle(ref, () => ({
+    undoLastSplitCut() {
+      const cuts = splitCutsRef.current;
+      const latest = cuts?.getFeatures().at(-1);
+      if (latest) cuts?.removeFeature(latest);
+    },
     deleteSelected() {
       const changedGroups = new Set<string>();
       for (const feature of selectedFeatures()) {
@@ -871,6 +879,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         });
       }
     },
+    getVisibleExtent() {
+      const map = mapRef.current;
+      const size = map?.getSize();
+      if (!map || !size) return null;
+      const [xmin, mapYmin, xmax, mapYmax] = map.getView().calculateExtent(size);
+      return [xmin, -mapYmax, xmax, -mapYmin];
+    },
   }));
 
   useEffect(() => {
@@ -1006,7 +1021,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         ),
         visible: group.spec.visible,
         opacity: group.spec.opacity,
-        zIndex: 20,
+        zIndex: group.spec.editable ? 21 : 20,
         properties: { bruegelGroupId: group.spec.group_id }
       });
       layersRef.current.set(groupKey(group.spec.group_id), layer);
@@ -1295,6 +1310,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const splitSource = source;
 
     const cuts = new VectorSource<VectorFeature>({ wrapX: false });
+    splitCutsRef.current = cuts;
     const cutLayer = new VectorLayer({
       source: cuts,
       style: new Style({
@@ -1305,11 +1321,19 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const draw = new Draw({ source: cuts, type: "LineString", maxPoints: 2 });
     const select = selectRef.current;
     select?.setActive(false);
-    onOperationErrorRef.current("Draw one or more crossing cut lines, then press Enter.");
+    onOperationErrorRef.current(null);
     map.addLayer(cutLayer);
     map.addInteraction(draw);
 
     function applyCuts(event: KeyboardEvent): void {
+      if ((event.key === "Backspace" || event.key === "Delete") && cuts.getFeatures().length > 0) {
+        const target = event.target as HTMLElement | null;
+        if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
+        event.preventDefault();
+        cuts.removeFeature(cuts.getFeatures().at(-1)!);
+        onOperationErrorRef.current(null);
+        return;
+      }
       if (event.key !== "Enter") return;
       const target = event.target as HTMLElement | null;
       if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
@@ -1359,6 +1383,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       window.removeEventListener("keydown", applyCuts);
       map.removeInteraction(draw);
       map.removeLayer(cutLayer);
+      if (splitCutsRef.current === cuts) splitCutsRef.current = null;
       select?.setActive(true);
     };
   }, [splitNucleusMode, lockedGroupIdsKey]);
@@ -1375,7 +1400,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     ) return;
     const select = selectRef.current;
     select?.setActive(false);
-    onOperationErrorRef.current("Click a gap completely enclosed by cell or empty-region polygons.");
+    onOperationErrorRef.current(null);
 
     function fillRegion(event: { coordinate: number[] }): void {
       const occupied = source!.getFeatures().flatMap((feature) => {
@@ -1412,9 +1437,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         source!.addFeature(feature);
         emitGroup(groupId);
         setSelectedFeatures([feature], feature);
-        onOperationErrorRef.current(
-          `Added ${fillEmptyRegionType} empty region. Click another enclosed gap or press Escape.`
-        );
+        onOperationErrorRef.current(null);
       } catch (error) {
         onOperationErrorRef.current(
           error instanceof Error ? error.message : "The enclosed region could not be filled."

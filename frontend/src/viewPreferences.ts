@@ -109,21 +109,25 @@ export function restoredGeneNames(state: OverlayViewState): string[] {
 export async function refreshRestoredOverlayCategories(
   restoredNames: Iterable<string>,
   loadCategory: (name: string) => Promise<OverlayCategory | null>
-): Promise<OverlayCategory[]> {
-  try {
-    const categories = await Promise.all([...new Set(restoredNames)].map(loadCategory));
-    return categories.filter((category): category is OverlayCategory => category !== null);
-  } catch {
-    return [];
-  }
+): Promise<{ categories: OverlayCategory[]; failedNames: string[] }> {
+  const names = [...new Set(restoredNames)];
+  const results = await Promise.allSettled(names.map(loadCategory));
+  return {
+    categories: results.flatMap((result) =>
+      result.status === "fulfilled" && result.value !== null ? [result.value] : []
+    ),
+    failedNames: names.filter((_, index) => results[index].status === "rejected")
+  };
 }
 
 export function mergeRestoredOverlayCategories(
   current: OverlayViewState,
   restoredNames: Iterable<string>,
-  categories: OverlayCategory[]
+  categories: OverlayCategory[],
+  failedNames: Iterable<string> = []
 ): OverlayViewState {
   const restored = new Set(restoredNames);
+  const failed = new Set(failedNames);
   const fresh = new Map(
     categories
       .filter((category) => category.scaling_count !== undefined)
@@ -135,7 +139,7 @@ export function mergeRestoredOverlayCategories(
       genes: group.genes.flatMap((gene) => {
         if (!restored.has(gene.name)) return [gene];
         const category = fresh.get(gene.name);
-        if (!category) return [];
+        if (!category) return failed.has(gene.name) ? [gene] : [];
         return [{
           name: category.name,
           count: category.count,

@@ -1,7 +1,7 @@
 import type { ButtonHTMLAttributes, HTMLAttributes, ReactNode } from "react";
 
 export function Button({
-  active = false,
+  active,
   className = "",
   tone = "default",
   type = "button",
@@ -10,13 +10,14 @@ export function Button({
   active?: boolean;
   tone?: "default" | "primary" | "danger";
 }) {
+  const pressed = props["aria-pressed"] ?? (active === undefined ? undefined : active);
   const classes = [
     "pt-button",
     tone !== "default" && `pt-button-${tone}`,
     active && "pt-button-active",
     className
   ].filter(Boolean).join(" ");
-  return <button type={type} className={classes} {...props} />;
+  return <button type={type} className={classes} {...props} aria-pressed={pressed} />;
 }
 
 export function PanelHeader({ title, meta }: { title: string; meta?: ReactNode }) {

@@ -54,6 +54,7 @@ import type {
   GeometryKind,
   GroupPayload,
   LayerSettings,
+  NucleusProposalAcceptResponse,
   OverlayCategory,
   OverlayLayerSpec,
   OverlayViewState,
@@ -104,6 +105,16 @@ function messageFrom(error: unknown): string {
   return error instanceof Error ? error.message : "An unexpected request error occurred";
 }
 
+function proposalSkipSummary(result: NucleusProposalAcceptResponse): string {
+  const reasons = [
+    result.skipped_occupied && `${result.skipped_occupied} occupied ${result.skipped_occupied === 1 ? "cell" : "cells"}`,
+    result.skipped_overlap && `${result.skipped_overlap} with ≥50% nucleus overlap`,
+    result.skipped_empty && `${result.skipped_empty} intersecting empty regions`,
+    result.skipped_outside_viewport && `${result.skipped_outside_viewport} outside the selected view`
+  ].filter(Boolean);
+  return reasons.length > 0 ? `; skipped ${reasons.join(", ")}` : "";
+}
+
 function apiErrorGroupId(error: ApiError): string | null {
   if (!error.payload || typeof error.payload !== "object" || !("error" in error.payload)) return null;
   const body = (error.payload as { error?: unknown }).error;
@@ -114,12 +125,24 @@ function apiErrorGroupId(error: ApiError): string | null {
   return typeof groupId === "string" ? groupId : null;
 }
 
-function RestartButton({ csrfToken, available }: { csrfToken: string; available: boolean }) {
+function RestartButton({
+  csrfToken,
+  available,
+  hasUnsavedChanges
+}: {
+  csrfToken: string;
+  available: boolean;
+  hasUnsavedChanges: boolean;
+}) {
   const [restarting, setRestarting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   if (!available) return null;
 
   async function restart(): Promise<void> {
+    if (
+      hasUnsavedChanges &&
+      !window.confirm("Restarting reloads the page and may discard unsaved changes. Restart anyway?")
+    ) return;
     setRestarting(true);
     setError(null);
     try {
@@ -226,7 +249,11 @@ function Dashboard() {
         <strong>Bruegel</strong>
         <span>Image annotation</span>
         {index && (
-          <RestartButton csrfToken={index.csrf_token} available={index.restart_available} />
+          <RestartButton
+            csrfToken={index.csrf_token}
+            available={index.restart_available}
+            hasUnsavedChanges={false}
+          />
         )}
       </header>
 
@@ -296,14 +323,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     error: boolean;
   }>({ pending: false, message: null, error: false });
   const [selections, setSelections] = useState<SelectedAnnotation[]>([]);
-  const [tableOpen, setTableOpen] = useState(true);
-  const [coordinate, setCoordinate] = useState("x --  y --");
+  const [tableOpen, setTableOpen] = useState(() => !window.matchMedia("(max-width: 620px)").matches);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
   const [importState, setImportState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
   const [historyRevision, setHistoryRevision] = useState(0);
   const documentsRef = useRef<GroupDocument[] | null>(null);
   const mapEditorRef = useRef<MapEditorHandle>(null);
+  const coordinateRef = useRef<HTMLDivElement>(null);
   const cellTypeSearchRef = useRef<HTMLInputElement>(null);
   const historiesRef = useRef<Record<string, GroupHistory>>({});
   const savingGroupIdsRef = useRef(new Set<string>());
@@ -382,7 +409,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         if (scalingRefreshes.length > 0) {
           const refreshed = await Promise.all(
             scalingRefreshes.map(async ({ overlay, names }) => {
-              const categories = await refreshRestoredOverlayCategories(
+              const refresh = await refreshRestoredOverlayCategories(
                 names,
                 async (name) => {
                   const response = await searchOverlayCategories(
@@ -391,7 +418,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   return response.categories.find((category) => category.name === name) ?? null;
                 }
               );
-              return { overlayId: overlay.overlay_id, names, categories };
+              return { overlayId: overlay.overlay_id, names, ...refresh };
             })
           );
           if (!active) return;
@@ -399,7 +426,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             const next = { ...current };
             for (const refresh of refreshed) {
               next[refresh.overlayId] = mergeRestoredOverlayCategories(
-                current[refresh.overlayId], refresh.names, refresh.categories
+                current[refresh.overlayId], refresh.names, refresh.categories, refresh.failedNames
               );
             }
             return next;
@@ -568,13 +595,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
 
-  async function transferNucleusProposals(proposalInstanceIds?: string[]): Promise<void> {
+  async function transferNucleusProposals(
+    proposalInstanceIds?: string[],
+    viewportExtent?: [number, number, number, number],
+    transferScope = proposalInstanceIds ? "selected" : "safe"
+  ): Promise<void> {
     const profile = project?.annotation_profile;
     const target = profileDocument;
     const proposals = nucleusProposalDocument;
     if (!project || !profile?.accept_nucleus_proposals_url || !target || !proposals) return;
     if (proposalInstanceIds?.length === 0) return;
-    const transferScope = proposalInstanceIds ? "selected" : "safe";
     if (target.status !== "clean") {
       setNucleusProposalState({
         pending: false,
@@ -589,7 +619,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         profile.accept_nucleus_proposals_url,
         target.payload.revision,
         proposals.payload.revision,
-        project.coordinate_extent,
+        viewportExtent ?? project.coordinate_extent,
         project.csrf_token,
         proposalInstanceIds
       );
@@ -608,11 +638,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         });
         return;
       }
-      const skipped = result.skipped_occupied + result.skipped_overlap + result.skipped_empty;
+      const skipped = proposalSkipSummary(result);
       if (result.added === 0) {
         setNucleusProposalState({
           pending: false,
-          message: `No ${transferScope} proposals transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+          message: `No ${transferScope} proposals transferred${skipped}.`,
           error: false
         });
         return;
@@ -644,10 +674,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ) ?? null;
       documentsRef.current = next;
       setDocuments(next);
+      setActiveGroupId(target.spec.group_id);
       mapEditorRef.current?.clearSelection();
       setNucleusProposalState({
         pending: false,
-        message: `${result.added} ${transferScope} ${result.added === 1 ? "proposal" : "proposals"} transferred${skipped ? `; ${skipped} skipped because the area was already occupied` : ""}.`,
+        message: `${result.added} ${transferScope} ${result.added === 1 ? "proposal" : "proposals"} transferred${skipped}.`,
         error: false
       });
     } catch (error) {
@@ -777,17 +808,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         !event.altKey &&
         !event.shiftKey &&
         DIRECT_TYPE_KEYS.includes(event.key) &&
-        selections.some((item) =>
+        (selections.length === 0 || selections.some((item) =>
           item.groupId === profileDocument?.spec.group_id && (
-            item.properties.annotation_kind === "Cell" ||
-            (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id)
-          )
-        )
+              item.properties.annotation_kind === "Cell" ||
+              (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id)
+            )
+        ))
       ) {
         const choice = cellTypeChoices(profileDocument!.spec)[DIRECT_TYPE_KEYS.indexOf(event.key)];
         if (choice) {
           event.preventDefault();
-          mapEditorRef.current?.classifySelected(choice);
+          if (selections.length === 0) setDefaultCellType(choice);
+          else mapEditorRef.current?.classifySelected(choice);
         }
         return;
       }
@@ -1062,6 +1094,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       previousSingle.id !== nextSingle.id
     ) {
       setPolygonOperation(null);
+      setSplitNucleusMode(false);
       setVertexDeleteMode(false);
     }
     if (next.length > 0) {
@@ -1086,8 +1119,38 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
 
+  function selectNextUntypedCell(document: GroupDocument): void {
+    const ids = document.payload.geojson.features.flatMap((feature) => {
+      const properties = feature.properties ?? {};
+      if (
+        properties.annotation_kind !== "Cell" ||
+        properties.cell_type ||
+        (Array.isArray(properties.cell_type_candidates) && properties.cell_type_candidates.length > 0)
+      ) return [];
+      const identifier = properties.instance_id ?? feature.id;
+      return identifier === null || identifier === undefined ? [] : [String(identifier)];
+    });
+    if (ids.length === 0) return;
+    const selectedIds = new Set(
+      selections
+        .filter((item) => item.groupId === document.spec.group_id)
+        .map((item) => item.id)
+    );
+    const currentIndex = ids.findIndex((identifier) => selectedIds.has(identifier));
+    const nextId = ids[(currentIndex + 1) % ids.length];
+    setActiveGroupId(document.spec.group_id);
+    setDrawMode(null);
+    setAnnotationMode(null);
+    setPolygonOperation(null);
+    setSplitNucleusMode(false);
+    setFillEmptyRegionType(null);
+    setVertexDeleteMode(false);
+    mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
+  }
+
   function useServerVersion(document: GroupDocument): void {
     if (!document.conflict) return;
+    if (!window.confirm("Discard your local edits and replace them with the server copy?")) return;
     mapEditorRef.current?.replaceGroup(document.spec.group_id, document.conflict.geojson);
     clearHistory(document.spec.group_id);
     setDocuments((existing) =>
@@ -1108,6 +1171,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   function keepLocalVersion(document: GroupDocument): void {
     if (!document.conflict) return;
+    if (!window.confirm("Overwrite the server copy with your local edits?")) return;
     setDocuments((existing) =>
       existing?.map((item) =>
         item.spec.group_id === document.spec.group_id
@@ -1291,6 +1355,33 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ...(isProfile ? { cell_type_candidates: [], parent_cell_id: null, empty_region_type: null } : {})
           }
       : {};
+  const activeToolHint = splitNucleusMode
+    ? "Draw cuts across the focused nucleus. Backspace removes the latest cut; Enter applies the split."
+    : polygonOperation
+      ? `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
+      : fillEmptyRegionType
+        ? `Click a gap enclosed by cells or empty regions to mark it as ${fillEmptyRegionType}.`
+        : vertexDeleteMode
+          ? "Click a vertex on the focused polygon to remove it."
+          : lassoMode
+            ? "Draw around complete cells to select them together."
+            : bulkSelectMode
+              ? "Click annotations or Cellpose proposals to build a multi-selection."
+              : isProfile && drawMode && annotationMode
+                ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode}; double-click the final point to finish.`
+                : null;
+
+  function cancelActiveTool(): void {
+    setDrawMode(null);
+    setAnnotationMode(null);
+    setLassoMode(false);
+    setBulkSelectMode(false);
+    setPolygonOperation(null);
+    setSplitNucleusMode(false);
+    setFillEmptyRegionType(null);
+    setVertexDeleteMode(false);
+    setOperationError(null);
+  }
 
   return (
     <main className={`workbench ${isProfile ? "profile-workbench" : ""}`}>
@@ -1304,7 +1395,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         </div>
         <div className="header-actions">
           <SaveIndicator documents={documents} />
-          <RestartButton csrfToken={project.csrf_token} available={project.restart_available} />
+          <RestartButton
+            csrfToken={project.csrf_token}
+            available={project.restart_available}
+            hasUnsavedChanges={documents.some((document) => document.status !== "clean")}
+          />
         </div>
       </header>
 
@@ -1317,8 +1412,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <span>{document.error}</span>
               </div>
               <div className="issue-actions">
-                <Button onClick={() => useServerVersion(document)}>Use server copy</Button>
-                <Button tone="primary" onClick={() => keepLocalVersion(document)}>Keep my edits</Button>
+                <Button onClick={() => useServerVersion(document)}>Discard mine; use server</Button>
+                <Button tone="danger" onClick={() => keepLocalVersion(document)}>Overwrite server</Button>
               </div>
             </div>
           ))}
@@ -1464,12 +1559,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       if (document.spec.group_id !== activeGroupId) {
                         mapEditorRef.current?.clearSelection();
                       }
+                      cancelActiveTool();
                       setActiveGroupId(document.spec.group_id);
-                      setDrawMode(null);
-                      setAnnotationMode(null);
-                      setPolygonOperation(null);
-                      setVertexDeleteMode(false);
-                      setOperationError(null);
                     }}
                     onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
                   />
@@ -1528,7 +1619,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setBulkSelectMode(!bulkSelectMode); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
                     setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
-                >Bulk select</Button>
+                ><ToolIcon name="bulk" />Bulk select</Button>
                 <Button
                   active={annotationMode === "cell"}
                   title="Draw a cell polygon (C)"
@@ -1548,7 +1639,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       title="Draw an empty-region polygon (E)"
                       aria-keyshortcuts="E"
                       onClick={() => activateAnnotationMode("empty", false)}
-                    >Empty</Button>
+                    ><ToolIcon name="empty" />Empty</Button>
                     <Button
                       active={Boolean(fillEmptyRegionType)}
                       title="Fill a completely enclosed empty region (F)"
@@ -1559,7 +1650,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         setPolygonOperation(null); setSplitNucleusMode(false); setVertexDeleteMode(false);
                         setOperationError(null);
                       }}
-                    >Fill empty</Button>
+                    ><ToolIcon name="fill" />Fill empty</Button>
                   </>
                 )}
                 <Button
@@ -1581,7 +1672,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
                     setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
-                >Split nucleus</Button>
+                ><ToolIcon name="split" />Split nucleus</Button>
                 <span className="profile-tool-divider" />
                 <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
                   <ToolIcon name="undo" />Undo
@@ -1777,14 +1868,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 .map((document) => document.spec.group_id)}
               onGroupChange={updateGeojson}
               onSelectionChange={chooseSelection}
-              onCoordinateChange={setCoordinate}
+              onCoordinateChange={(value) => {
+                if (coordinateRef.current) coordinateRef.current.textContent = value;
+              }}
               onOperationError={setOperationError}
               onSplitComplete={() => setSplitNucleusMode(false)}
             />
-            {isProfile && splitNucleusMode && (
-              <div className="vertex-help split-help" role="status">
-                <span>Draw each cut across the focused nucleus. Add more cuts if needed, then press Enter to split.</span>
-                <Button onClick={() => setSplitNucleusMode(false)}>Cancel</Button>
+            {activeToolHint && (
+              <div className="vertex-help tool-guidance" role="status">
+                <span>{activeToolHint}</span>
+                <div>
+                  {splitNucleusMode && <Button onClick={() => mapEditorRef.current?.undoLastSplitCut()}>Undo cut</Button>}
+                  <Button onClick={cancelActiveTool}>Cancel <kbd>Esc</kbd></Button>
+                </div>
               </div>
             )}
             {!isProfile && selectedEditablePolygon && !drawMode && !polygonOperation && (
@@ -1798,7 +1894,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 </Button>
               </div>
             )}
-            <div className="coordinate-readout">{coordinate}</div>
+            <div className="coordinate-readout" ref={coordinateRef}>x --  y --</div>
             <div className="map-scale-label">full-resolution x/y</div>
           </div>
         </section>
@@ -1881,8 +1977,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 setSplitNucleusMode(!splitNucleusMode);
                 setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
                }}
-               onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
+              onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
+              onAddVisibleNuclei={() => {
+                const extent = mapEditorRef.current?.getVisibleExtent();
+                if (extent) void transferNucleusProposals(undefined, extent, "visible safe");
+              }}
               onAddAllNuclei={() => void transferNucleusProposals()}
+              onNextUntyped={() => selectNextUntypedCell(profileDocument)}
             />
           ) : selections.length > 1 ? (
             <BulkInspector
@@ -1980,11 +2081,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             bulkSelectMode={bulkSelectMode}
             onToggleOpen={() => setTableOpen(!tableOpen)}
             onToggleBulk={() => {
-              setBulkSelectMode(!bulkSelectMode);
-              setDrawMode(null);
-              setAnnotationMode(null);
-              setPolygonOperation(null);
-              setVertexDeleteMode(false);
+              const activate = !bulkSelectMode;
+              cancelActiveTool();
+              setBulkSelectMode(activate);
             }}
             onSelect={(ids, mode) =>
               mapEditorRef.current?.selectFeatures(activeDocument.spec.group_id, ids, mode)
@@ -1997,7 +2096,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "cell" | "nucleus" | "lasso" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "lasso" | "split" | "undo" | "redo" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -2009,7 +2108,11 @@ function ToolIcon({ name }: { name: "select" | "cell" | "nucleus" | "lasso" | "u
   }
   const paths = {
     select: "M4 2.5 15.5 11 10 12l-2.5 5.5Z",
+    bulk: "M3.5 3.5h8v8h-8Zm5 5h8v8h-8Z",
+    empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
+    fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
+    split: "M5 3c5 1 5 13 10 14M3 10h14",
     undo: "M8 5 3.5 9 8 13M4 9h7c3 0 5 1.5 5 5",
     redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5"
   } as const;
@@ -2073,7 +2176,9 @@ function ProfileInspector({
   onPolygonOperation,
   onSplitNucleus,
   onAddSelectedNuclei,
-  onAddAllNuclei
+  onAddVisibleNuclei,
+  onAddAllNuclei,
+  onNextUntyped
 }: {
   document: GroupDocument;
   selections: SelectedAnnotation[];
@@ -2109,7 +2214,9 @@ function ProfileInspector({
   onPolygonOperation: (operation: PolygonOperation) => void;
   onSplitNucleus: () => void;
   onAddSelectedNuclei: () => void;
+  onAddVisibleNuclei: () => void;
   onAddAllNuclei: () => void;
+  onNextUntyped: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [activeResult, setActiveResult] = useState(0);
@@ -2146,10 +2253,12 @@ function ProfileInspector({
       ? item.properties.cell_type_candidates.filter((value): value is string => typeof value === "string")
       : []
   ));
-  const incompleteCells = contextCells.filter((item) =>
-    !item.cell_type &&
-    (!Array.isArray(item.cell_type_candidates) || item.cell_type_candidates.length === 0)
-  );
+  const incompleteCells = document.payload.geojson.features.filter((feature) => {
+    const item = feature.properties ?? {};
+    return item.annotation_kind === "Cell" &&
+      !item.cell_type &&
+      (!Array.isArray(item.cell_type_candidates) || item.cell_type_candidates.length === 0);
+  });
   const selectedIds = new Set(profileSelections.map((item) => item.id));
   const diagnostics = document.payload.diagnostics.filter((item) =>
     selectedIds.size === 0 || selectedIds.has(item.nucleus_id) || item.containing_cell_ids.some((id) => selectedIds.has(id))
@@ -2177,6 +2286,41 @@ function ProfileInspector({
 
   useEffect(() => setActiveResult(0), [query]);
 
+  const proposalActions = (
+    <div className="nucleus-proposal-action">
+      <div>
+        <Button
+          tone="primary"
+          disabled={selectedProposalCount === 0 || nucleusProposalPending}
+          onClick={onAddSelectedNuclei}
+        >
+          {nucleusProposalPending
+            ? "Transferring..."
+            : `Transfer selected${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
+        </Button>
+        <Button
+          disabled={!nucleusProposalsAvailable || nucleusProposalPending}
+          onClick={onAddVisibleNuclei}
+        >
+          Transfer visible safe
+        </Button>
+        <Button
+          disabled={!nucleusProposalsAvailable || nucleusProposalPending}
+          onClick={onAddAllNuclei}
+        >
+          Transfer all safe{proposalCount ? ` (${proposalCount})` : ""}
+        </Button>
+      </div>
+      {nucleusProposalsAvailable && (
+        <small>Safe transfer skips occupied cells, empty regions, and nuclei with at least 50% overlap.</small>
+      )}
+      {!nucleusProposalsAvailable && <small>No Cellpose proposals are available yet.</small>}
+      {nucleusProposalMessage && (
+        <small className={nucleusProposalError ? "warning-text" : ""}>{nucleusProposalMessage}</small>
+      )}
+    </div>
+  );
+
   return (
     <div className="profile-inspector">
       <section className="profile-target" aria-label="Classification target">
@@ -2201,7 +2345,17 @@ function ProfileInspector({
         )}
       </section>
 
-      {emptyRegionTypes.length > 0 && (
+      {selectedProposalCount > 0 && (
+        <section className="profile-proposal-review">
+          <div className="profile-section-heading">
+            <h3>Cellpose review</h3>
+            <span>read-only evidence</span>
+          </div>
+          {proposalActions}
+        </section>
+      )}
+
+      {selectedProposalCount === 0 && emptyRegionTypes.length > 0 && (
         <section className="profile-empty-regions">
           <div className="profile-section-heading">
             <h3>Empty regions</h3>
@@ -2225,7 +2379,7 @@ function ProfileInspector({
         </section>
       )}
 
-      <section className="profile-classification">
+      {selectedProposalCount === 0 && <section className="profile-classification">
         <div className="profile-section-heading">
           <h3>Cell type</h3>
           <span><kbd>1</kbd>–<kbd>9</kbd> <kbd>0</kbd> <kbd>-</kbd> assign</span>
@@ -2282,39 +2436,20 @@ function ProfileInspector({
           <Button disabled={!classifiable} onClick={() => onPrimary(null)}>Clear primary</Button>
           <Button disabled={classifiableUnits.length === 0} onClick={onClearCandidates}>Clear candidates</Button>
         </div>
-      </section>
+      </section>}
 
       <section className="profile-context">
         <h3>Context</h3>
-        <div className="nucleus-proposal-action">
-          <div>
-            <Button
-              tone="primary"
-              disabled={selectedProposalCount === 0 || nucleusProposalPending}
-              onClick={onAddSelectedNuclei}
-            >
-              {nucleusProposalPending
-                ? "Transferring..."
-                : `Transfer selected${selectedProposalCount ? ` (${selectedProposalCount})` : ""}`}
-            </Button>
-            <Button
-              disabled={!nucleusProposalsAvailable || nucleusProposalPending}
-              onClick={onAddAllNuclei}
-            >
-              Transfer all safe{proposalCount ? ` (${proposalCount})` : ""}
-            </Button>
-          </div>
-          {nucleusProposalsAvailable && (
-            <small>Safe transfer skips occupied cells, empty regions, and substantially overlapping nuclei.</small>
-          )}
-          {!nucleusProposalsAvailable && <small>No Cellpose proposals are available yet.</small>}
-          {nucleusProposalMessage && (
-            <small className={nucleusProposalError ? "warning-text" : ""}>{nucleusProposalMessage}</small>
-          )}
-        </div>
+        {selectedProposalCount === 0 && proposalActions}
         <dl>
           <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty</dd></div>
-           <div><dt>Completeness</dt><dd className={incompleteCells.length ? "warning-text" : ""}>{incompleteCells.length ? `${incompleteCells.length} ${profileSelections.length ? "selected " : ""}cells need a type` : `${profileSelections.length ? "Selected" : "All"} cells complete`}</dd></div>
+          <div>
+            <dt>Completeness</dt>
+            <dd className={incompleteCells.length ? "warning-text" : ""}>
+              {incompleteCells.length ? `${incompleteCells.length} cells need a type` : "All cells complete"}
+              {incompleteCells.length > 0 && <button type="button" className="next-incomplete" onClick={onNextUntyped}>Next untyped</button>}
+            </dd>
+          </div>
         </dl>
         {diagnostics.map((item) => (
           <Notice tone="warning" key={item.nucleus_id}>
@@ -2680,7 +2815,7 @@ function AnnotationTable({
               disabled={matchingRows.length === 0}
               onClick={() => onSelect(matchingRows.map((row) => row.id).filter(Boolean), "replace")}
             >
-              Select visible ({matchingRows.length})
+              Select matches ({matchingRows.length})
             </Button>
             <Button disabled={selectedIds.size === 0} onClick={onClear}>Clear selection</Button>
           </div>
@@ -3471,6 +3606,7 @@ function ExpressionControl({
   }, [expression.available, expression.search_url, query]);
 
   function selectFeature(feature: ExpressionFeature): void {
+    onLayerChange({ visible: true });
     onViewStateChange({
       feature,
       vmin: String(feature.default_vmin),
@@ -3611,6 +3747,7 @@ function LayerControl({
         <label className="visibility-toggle" title={visible ? "Hide layer" : "Show layer"}>
           <input
             type="checkbox"
+            aria-label={`${visible ? "Hide" : "Show"} ${label}`}
             checked={visible}
             disabled={disabled}
             onChange={(event) => onChange({ visible: event.target.checked })}
@@ -3626,6 +3763,7 @@ function LayerControl({
         <span>Opacity</span>
         <input
           type="range"
+          aria-label={`Opacity for ${label}`}
           min="0"
           max="1"
           step="0.05"
@@ -3814,7 +3952,7 @@ function SaveIndicator({ documents }: { documents: GroupDocument[] }) {
   const dirty = documents.some((document) => document.status === "dirty");
   const status = conflicts ? "Conflict" : errors ? "Save failed" : saving ? "Saving draft" : dirty ? "Unsaved changes" : "All changes saved";
   const tone = conflicts || errors ? "problem" : saving || dirty ? "working" : "saved";
-  return <div className={`save-indicator ${tone}`}><i />{status}</div>;
+  return <div className={`save-indicator ${tone}`} role="status" aria-live="polite"><i />{status}</div>;
 }
 
 function Loading({ label, fullPage = false }: { label: string; fullPage?: boolean }) {

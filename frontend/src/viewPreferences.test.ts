@@ -116,7 +116,7 @@ describe("transcript view preferences", () => {
     });
   });
 
-  it("isolates a failed grouped refresh and clears its restored genes", async () => {
+  it("isolates a failed grouped refresh without losing restored genes", async () => {
     const restored: OverlayViewState = {
       groups: [{
         id: "first",
@@ -134,11 +134,17 @@ describe("transcript view preferences", () => {
       restoredGeneNames(restored),
       async () => { throw new Error("temporary search failure"); }
     );
-    const [successfulCategories, failedCategories] = await Promise.all([successful, failed]);
+    const [successfulRefresh, failedRefresh] = await Promise.all([successful, failed]);
 
-    expect(successfulCategories).toEqual([{ name: "Marco", count: 20, scaling_count: 2_000 }]);
+    expect(successfulRefresh).toEqual({
+      categories: [{ name: "Marco", count: 20, scaling_count: 2_000 }],
+      failedNames: []
+    });
     expect(mergeRestoredOverlayCategories(
-      restored, restoredGeneNames(restored), failedCategories
-    ).groups[0].genes).toEqual([]);
+      restored,
+      restoredGeneNames(restored),
+      failedRefresh.categories,
+      failedRefresh.failedNames
+    ).groups[0].genes).toEqual(restored.groups[0].genes);
   });
 });

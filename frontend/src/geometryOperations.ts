@@ -6,6 +6,18 @@ function unionPolygons(items: polygonClipping.MultiPolygon[]): polygonClipping.M
   return result;
 }
 
+export function combinePolygonCoordinates(
+  subject: polygonClipping.MultiPolygon,
+  operands: polygonClipping.MultiPolygon[],
+  operation: "union" | "difference"
+): polygonClipping.MultiPolygon {
+  if (operands.length === 0) return [];
+  const combinedOperands = unionPolygons(operands);
+  return operation === "union"
+    ? polygonClipping.union(subject, combinedOperands)
+    : polygonClipping.difference(subject, combinedOperands);
+}
+
 function cutCorridor(coordinates: number[][], halfWidth: number): polygonClipping.MultiPolygon {
   const polygons: polygonClipping.MultiPolygon[] = [];
   for (let index = 1; index < coordinates.length; index += 1) {

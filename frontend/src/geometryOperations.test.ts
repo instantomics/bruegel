@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type polygonClipping from "polygon-clipping";
-import { enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
+import { combinePolygonCoordinates, enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
 
 const square: polygonClipping.MultiPolygon = [[[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]]];
 
@@ -52,5 +52,17 @@ describe("enclosed region filling", () => {
   it("rejects the unbounded outside component and an open enclosure", () => {
     expect(enclosedRegionAtPoint(walls, [1, 1], [0, 0, 10, 10])).toBeNull();
     expect(enclosedRegionAtPoint(walls.slice(0, 3), [5, 5], [0, 0, 10, 10])).toBeNull();
+  });
+});
+
+describe("selected cell operations", () => {
+  it("unions selected cell polygons and subtracts their combined shape", () => {
+    const overlapping = rectangle(5, 0, 15, 10);
+    const union = combinePolygonCoordinates(square, [overlapping], "union");
+    const difference = combinePolygonCoordinates(square, [overlapping], "difference");
+
+    expect(union).toHaveLength(1);
+    expect(union[0][0]).toEqual(expect.arrayContaining([[0, 0], [15, 10]]));
+    expect(difference).toEqual([[[[0, 0], [5, 0], [5, 10], [0, 10], [0, 0]]]]);
   });
 });

@@ -309,6 +309,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [defaultCellType, setDefaultCellType] = useState<string | null>("Uncertain");
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
+  const [emphasizedGroupId, setEmphasizedGroupId] = useState<string | null>(null);
+  const [pulsingOverlayIds, setPulsingOverlayIds] = useState<Set<string>>(new Set());
   const [typeCommand, setTypeCommand] = useState<TypeCommand | null>(null);
   const [polygonOperation, setPolygonOperation] = useState<PolygonOperation | null>(null);
   const [splitNucleusMode, setSplitNucleusMode] = useState(false);
@@ -392,6 +394,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         setProfileDisplayMode(profilePreferences.colorMode);
         setProfileLineWeight(profilePreferences.lineWeight);
+        setEmphasizedGroupId(null);
+        setPulsingOverlayIds(new Set());
         setDefaultCellType(detail.annotation_profile ? null : "Uncertain");
         const profileGroup = detail.groups.find(
           (group) => group.group_id === detail.annotation_profile?.group_id
@@ -1303,6 +1307,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
+  const selectedProfileCellIds = new Set(selections.flatMap((item) =>
+    item.groupId === profileDocument?.spec.group_id && item.properties.annotation_kind === "Cell"
+      ? [item.id]
+      : []
+  ));
+  const focusedProfileCellId = selection && selection.groupId === profileDocument?.spec.group_id
+    ? selection.properties.annotation_kind === "Cell"
+      ? selection.id
+      : selection.properties.annotation_kind === "Nucleus" && selection.properties.parent_cell_id
+        ? String(selection.properties.parent_cell_id)
+        : null
+    : null;
+  const canCombineSelectedCells = Boolean(
+    profileDocument?.spec.editable &&
+    profileDocument.status !== "conflict" &&
+    focusedProfileCellId &&
+    selectedProfileCellIds.has(focusedProfileCellId) &&
+    selectedProfileCellIds.size >= 2
+  );
   const proposalInstanceIds = new Set(
     nucleusProposalDocument?.payload.geojson.features.flatMap((feature) => {
       const value = feature.properties?.instance_id ?? feature.id;
@@ -1522,8 +1545,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 setting={layerSettings[`overlay:${layer.overlay_id}`]}
                 viewState={overlayViewStates[layer.overlay_id]}
                 csrfToken={project.csrf_token}
+                pulsing={pulsingOverlayIds.has(layer.overlay_id)}
                 onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
                 onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+                onPulse={() => {
+                  updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
+                  setPulsingOverlayIds((current) => {
+                    const next = new Set(current);
+                    if (next.has(layer.overlay_id)) next.delete(layer.overlay_id);
+                    else next.add(layer.overlay_id);
+                    return next;
+                  });
+                }}
               />
             ))}
           </LayerSection>
@@ -1564,6 +1597,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     }}
                     onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
                   />
+                  {isProfile && document.spec.group_id === profileDocument?.spec.group_id && (
+                    <div className="layer-mode-control">
+                      <Button
+                        active={emphasizedGroupId === document.spec.group_id}
+                        title="Use strong cell-type fills and dim the evidence layers"
+                        onClick={() => {
+                          const activate = emphasizedGroupId !== document.spec.group_id;
+                          setEmphasizedGroupId(activate ? document.spec.group_id : null);
+                          if (activate) updateLayer(`group:${document.spec.group_id}`, { visible: true });
+                        }}
+                      >Cell focus</Button>
+                      <small>Strong fill · dims other layers</small>
+                    </div>
+                  )}
                   {active && choices.length > 0 && !isProfile && (
                     <div className="cell-type-legend" aria-label="Cell type colours">
                       {choices.map((choice, index) => (
@@ -1662,6 +1709,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="lasso" />Lasso</Button>
+                <Button
+                  disabled={!canCombineSelectedCells}
+                  title="Merge selected cells; the focused cell retains its identity and type"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.combineSelectedCells("union");
+                  }}
+                ><ToolIcon name="union" />Union cells</Button>
+                <Button
+                  disabled={!canCombineSelectedCells}
+                  title="Subtract the other selected cells from the focused cell"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.combineSelectedCells("difference");
+                  }}
+                ><ToolIcon name="subtract" />Subtract cells</Button>
                 <Button
                   active={splitNucleusMode}
                   disabled={!selectedEditableNucleus}
@@ -1860,6 +1923,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               profileGroupId={project.annotation_profile?.group_id ?? null}
               profileDisplayMode={profileDisplayMode}
               profileLineWeight={profileLineWeight}
+              emphasizedGroupId={emphasizedGroupId}
+              pulsingOverlayIds={[...pulsingOverlayIds]}
               lockedGroupIds={documents
                 .filter((document) =>
                   document.status === "conflict" ||
@@ -2096,7 +2161,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "lasso" | "split" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "lasso" | "union" | "subtract" | "split" | "undo" | "redo" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -2112,6 +2177,8 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
     fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
+    union: "M3 5h9v9H3Zm5 1h9v9H8Z",
+    subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
     split: "M5 3c5 1 5 13 10 14M3 10h14",
     undo: "M8 5 3.5 9 8 13M4 9h7c3 0 5 1.5 5 5",
     redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5"
@@ -2470,7 +2537,7 @@ function ProfileInspector({
             )}
             {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
               <Button key={operation} active={polygonOperation === operation} onClick={() => onPolygonOperation(operation)}>
-                {operation === "intersection" ? "Intersect" : operation === "difference" ? "Subtract" : "Union"}
+                {operation === "intersection" ? "Keep drawn overlap" : operation === "difference" ? "Subtract drawn area" : "Add drawn area"}
               </Button>
             ))}
           </div>
@@ -2881,15 +2948,19 @@ function OverlayControl({
   setting,
   viewState,
   csrfToken,
+  pulsing,
   onLayerChange,
-  onViewStateChange
+  onViewStateChange,
+  onPulse
 }: {
   overlay: OverlayLayerSpec;
   setting?: { visible: boolean; opacity: number };
   viewState?: OverlayViewState;
   csrfToken: string;
+  pulsing: boolean;
   onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
   onViewStateChange: (change: Partial<OverlayViewState>) => void;
+  onPulse: () => void;
 }) {
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<OverlayCategory[]>([]);
@@ -2911,6 +2982,9 @@ function OverlayControl({
   groupsRef.current = groups;
   const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0] ?? null;
   const selectedGenes = groups.flatMap((group) => group.genes);
+  const hasVisibleGenes = groups.some((group) =>
+    group.enabled && group.genes.some((gene) => gene.enabled)
+  );
   const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
 
   useEffect(() => {
@@ -3256,12 +3330,22 @@ function OverlayControl({
         <div className="expression-body">
           <div className="overlay-group-heading">
             <span>{groups.length} colours · {selectedGenes.length} genes · saved in this browser</span>
-            <button
-              ref={configureButtonRef}
-              type="button"
-              className="overlay-configure-button"
-              onClick={() => setConfigureOpen(true)}
-            >Configure</button>
+            <div className="overlay-group-actions">
+              <button
+                type="button"
+                className={`layer-mode-button ${pulsing ? "active" : ""}`}
+                aria-pressed={pulsing}
+                disabled={!hasVisibleGenes}
+                title="Pulse the visible transcript markers"
+                onClick={onPulse}
+              >Pulse</button>
+              <button
+                ref={configureButtonRef}
+                type="button"
+                className="overlay-configure-button"
+                onClick={() => setConfigureOpen(true)}
+              >Configure</button>
+            </div>
           </div>
           {groups.length > 0 ? (
             <div className="transcript-color-groups transcript-summary-groups">

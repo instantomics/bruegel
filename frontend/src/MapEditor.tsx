@@ -23,7 +23,7 @@ import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
-import { enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
+import { combinePolygonCoordinates, enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
 import { fullyContains } from "./profileSemantics";
 import type {
@@ -69,6 +69,8 @@ interface MapEditorProps {
   profileGroupId: string | null;
   profileDisplayMode: ProfileDisplayMode;
   profileLineWeight: ProfileLineWeight;
+  emphasizedGroupId: string | null;
+  pulsingOverlayIds: string[];
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
@@ -78,6 +80,7 @@ interface MapEditorProps {
 
 export interface MapEditorHandle {
   undoLastSplitCut: () => void;
+  combineSelectedCells: (operation: "union" | "difference") => void;
   deleteSelected: () => void;
   updateSelectedProperty: (
     name: string,
@@ -223,7 +226,8 @@ function vectorStyle(
   spec: VectorGroupSpec,
   profile: boolean,
   displayMode: ProfileDisplayMode,
-  lineWeight: ProfileLineWeight
+  lineWeight: ProfileLineWeight,
+  emphasized: boolean
 ): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
   const incompleteStyle = new Style({
@@ -255,7 +259,7 @@ function vectorStyle(
           width: profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7,
           lineDash: profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
-        fill: new Fill({ color: `${color}24` }),
+        fill: new Fill({ color: `${color}${emphasized ? "b8" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),
@@ -335,6 +339,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     profileGroupId,
     profileDisplayMode,
     profileLineWeight,
+    emphasizedGroupId,
+    pulsingOverlayIds,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -367,6 +373,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
   const profileDisplayModeRef = useRef(profileDisplayMode);
   const profileLineWeightRef = useRef(profileLineWeight);
+  const emphasizedGroupIdRef = useRef(emphasizedGroupId);
 
   activeGroupRef.current = activeGroupId;
   drawPropertiesRef.current = drawProperties;
@@ -379,8 +386,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   bulkSelectModeRef.current = bulkSelectMode;
   profileDisplayModeRef.current = profileDisplayMode;
   profileLineWeightRef.current = profileLineWeight;
+  emphasizedGroupIdRef.current = emphasizedGroupId;
   lockedGroupIdsRef.current = new Set(lockedGroupIds);
   const lockedGroupIdsKey = lockedGroupIds.join("\0");
+  const pulsingOverlayIdsKey = pulsingOverlayIds.join("\0");
 
   function profileSelectStyle(): (feature: FeatureLike) => Style | Style[] {
     const styles = new globalThis.Map<string, ReturnType<typeof vectorStyle>>();
@@ -399,14 +408,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const groupId = String(feature.get("_bruegel_group") ?? "");
       const spec = groupSpecsRef.current.get(groupId);
       if (!spec) return halo;
-      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}`;
+      const emphasized = groupId === emphasizedGroupIdRef.current;
+      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}:${emphasized}`;
       let style = styles.get(styleKey);
       if (!style) {
         style = vectorStyle(
           spec,
           true,
           profileDisplayModeRef.current,
-          profileLineWeightRef.current
+          profileLineWeightRef.current,
+          emphasized
         );
         styles.set(styleKey, style);
       }
@@ -692,6 +703,61 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const latest = cuts?.getFeatures().at(-1);
       if (latest) cuts?.removeFeature(latest);
     },
+    combineSelectedCells(operation) {
+      if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+      const source = sourcesRef.current.get(profileGroupId);
+      if (!source) return;
+      const selectedCells = [...new Set(selectedFeatures().filter((feature) =>
+        feature.get("_bruegel_group") === profileGroupId && feature.get("annotation_kind") === "Cell"
+      ))];
+      const focused = focusedFeatureRef.current;
+      const subject = focused?.get("annotation_kind") === "Cell"
+        ? focused
+        : focused?.get("annotation_kind") === "Nucleus" && focused.get("parent_cell_id")
+          ? source.getFeatures().find((feature) =>
+              feature.get("annotation_kind") === "Cell" &&
+              featureIdentifier(feature) === String(focused.get("parent_cell_id"))
+            ) ?? null
+          : null;
+      if (!subject || !selectedCells.includes(subject) || selectedCells.length < 2) {
+        onOperationErrorRef.current("Select at least two cells and focus the cell that should retain its identity.");
+        return;
+      }
+      const subjectGeometry = subject.getGeometry();
+      const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
+      const operands = selectedCells.filter((feature) => feature !== subject);
+      const operandCoordinates = operands.flatMap((feature) => {
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        return coordinates ? [coordinates] : [];
+      });
+      if (!subjectCoordinates || operandCoordinates.length !== operands.length) {
+        onOperationErrorRef.current("All selected cells must have polygon geometry.");
+        return;
+      }
+      try {
+        const result = combinePolygonCoordinates(subjectCoordinates, operandCoordinates, operation);
+        if (result.length === 0) {
+          onOperationErrorRef.current("Subtracting those cells would remove the focused cell completely.");
+          return;
+        }
+        subject.setGeometry(
+          result.length === 1
+            ? new OlPolygon(result[0] as number[][][])
+            : new OlMultiPolygon(result as number[][][][])
+        );
+        if (operation === "union") {
+          for (const operand of operands) source.removeFeature(operand);
+        }
+        focusedFeatureRef.current = subject;
+        onOperationErrorRef.current(null);
+        emitGroup(profileGroupId, true);
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The selected cell operation failed."
+        );
+      }
+    },
     deleteSelected() {
       const changedGroups = new Set<string>();
       for (const feature of selectedFeatures()) {
@@ -884,7 +950,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const size = map?.getSize();
       if (!map || !size) return null;
       const [xmin, mapYmin, xmax, mapYmax] = map.getView().calculateExtent(size);
-      return [xmin, -mapYmax, xmax, -mapYmin];
+      const [projectXmin, projectYmin, projectXmax, projectYmax] = project.coordinate_extent;
+      const visible: [number, number, number, number] = [
+        Math.max(projectXmin, xmin),
+        Math.max(projectYmin, -mapYmax),
+        Math.min(projectXmax, xmax),
+        Math.min(projectYmax, -mapYmin)
+      ];
+      return visible[0] < visible[2] && visible[1] < visible[3] ? visible : null;
     },
   }));
 
@@ -892,6 +965,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!targetRef.current) return;
     const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
     const extent: [number, number, number, number] = [xmin, -ymax, xmax, -ymin];
+    const overscrollX = Math.min(64, (xmax - xmin) * .08);
+    const overscrollY = Math.min(64, (ymax - ymin) * .08);
+    const viewExtent: [number, number, number, number] = [
+      xmin - overscrollX,
+      -ymax - overscrollY,
+      xmax + overscrollX,
+      -ymin + overscrollY
+    ];
     const mapProjection = new Projection({
       code: `BRUEGEL-MAP:${project.project_id}`,
       units: "pixels",
@@ -1017,7 +1098,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           group.spec,
           group.spec.group_id === profileGroupId,
           profileDisplayMode,
-          profileLineWeight
+          profileLineWeight,
+          group.spec.group_id === emphasizedGroupId
         ),
         visible: group.spec.visible,
         opacity: group.spec.opacity,
@@ -1036,7 +1118,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       view: new View({
         projection: mapProjection,
         center: [(xmin + xmax) / 2, -(ymin + ymax) / 2],
-        extent,
+        extent: viewExtent,
         resolutions: viewResolutions(maximumLevels),
         constrainResolution: false,
         showFullExtent: true
@@ -1133,23 +1215,42 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           group.spec,
           group.spec.group_id === profileGroupId,
           profileDisplayMode,
-          profileLineWeight
+          profileLineWeight,
+          group.spec.group_id === emphasizedGroupId
         ));
       }
     }
-  }, [groups, profileDisplayMode, profileGroupId, profileLineWeight]);
+  }, [emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
-  }, [profileDisplayMode, profileGroupId, profileLineWeight]);
+  }, [emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
+    const pulsingKeys = new Set(pulsingOverlayIds.map(overlayKey));
+    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    let animationFrame = 0;
     for (const [key, setting] of Object.entries(layerSettings)) {
       const layer = layersRef.current.get(key);
       layer?.setVisible(setting.visible);
-      layer?.setOpacity(setting.opacity);
     }
-  }, [layerSettings]);
+    function applyOpacities(timestamp: number): void {
+      const pulseOpacity = reducedMotion || pulsingKeys.size === 0
+        ? 1
+        : .58 + .42 * (.5 + .5 * Math.sin(timestamp / 360));
+      for (const [key, setting] of Object.entries(layerSettings)) {
+        const layer = layersRef.current.get(key);
+        if (!layer) continue;
+        const focusOpacity = emphasizedGroupId && key !== groupKey(emphasizedGroupId) ? .16 : 1;
+        layer.setOpacity(setting.opacity * focusOpacity * (pulsingKeys.has(key) ? pulseOpacity : 1));
+      }
+      if (!reducedMotion && pulsingKeys.size > 0) {
+        animationFrame = window.requestAnimationFrame(applyOpacities);
+      }
+    }
+    applyOpacities(0);
+    return () => window.cancelAnimationFrame(animationFrame);
+  }, [emphasizedGroupId, layerSettings, pulsingOverlayIdsKey]);
 
   useEffect(() => {
     for (const overlay of project.overlays) {

@@ -790,6 +790,12 @@ code,
   cursor: pointer;
 }
 
+.overlay-group-heading .layer-mode-button.active {
+  color: #fff;
+  background: var(--pt-accent, #2463a8);
+  border-color: var(--pt-accent, #2463a8);
+}
+
 .overlay-group-heading > div {
   display: flex;
   flex: 0 0 auto;
@@ -800,6 +806,30 @@ code,
   flex: 0 0 auto;
   padding: 3px 7px;
   font-size: 9px;
+}
+
+.layer-mode-control {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0 7px 7px 32px;
+}
+
+.layer-mode-control .pt-button {
+  min-height: 27px;
+  padding: 3px 7px;
+  font-size: 9px;
+}
+
+.layer-mode-control .pt-button-active {
+  color: #fff;
+  background: var(--pt-accent, #2463a8);
+  border-color: var(--pt-accent, #2463a8);
+}
+
+.layer-mode-control small {
+  color: var(--pt-text-muted, #68717d);
+  font-size: 8px;
 }
 
 .transcript-color-groups {

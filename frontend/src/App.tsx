@@ -1534,7 +1534,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     profileDocument?.spec.editable &&
     profileDocument.status !== "conflict" &&
     selection?.groupId === profileDocument.spec.group_id &&
-    ["Cell", "Nucleus"].includes(String(selection.properties.annotation_kind))
+    ["Cell", "Nucleus", "Empty"].includes(String(selection.properties.annotation_kind))
   );
   const proposalInstanceIds = new Set(
     nucleusProposalDocument?.payload.geojson.features.flatMap((feature) => {
@@ -1959,7 +1959,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ><ToolIcon name="include" />Include nucleus</Button>
                 <Button
                   disabled={!canRemoveFocusedOverlaps}
-                  title="Trim overlapping editable boundaries from the focused cell or nucleus, preserving its paired boundary"
+                  title="Trim overlapping editable boundaries from the focused cell, nucleus, or empty region, preserving paired cell/nucleus boundaries"
                   onClick={() => {
                     cancelActiveTool();
                     mapEditorRef.current?.removeFocusedOverlaps();

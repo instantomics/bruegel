@@ -763,7 +763,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (
       !focused ||
       focused.get("_bruegel_group") !== profileGroupId ||
-      !["Cell", "Nucleus"].includes(String(focused.get("annotation_kind")))
+      !["Cell", "Nucleus", "Empty"].includes(String(focused.get("annotation_kind")))
     ) return null;
     return focused;
   }
@@ -880,14 +880,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const subjectGeometry = subject?.getGeometry();
       const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
       if (!source || !subject || !subjectGeometry || !subjectCoordinates) {
-        onOperationErrorRef.current("Focus an editable cell or nucleus before removing overlaps.");
+        onOperationErrorRef.current("Focus an editable cell, nucleus, or empty region before removing overlaps.");
         return;
       }
       const subjectId = featureIdentifier(subject);
       const subjectKind = String(subject.get("annotation_kind"));
       const parentCellId = String(subject.get("parent_cell_id") ?? "");
       const overlaps = source.getFeatures().flatMap((feature) => {
-        if (feature === subject || !["Cell", "Nucleus"].includes(String(feature.get("annotation_kind")))) return [];
+        if (feature === subject || !["Cell", "Nucleus", "Empty"].includes(String(feature.get("annotation_kind")))) return [];
         if (
           (subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) ||
           (subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
@@ -902,7 +902,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         }
       });
       if (overlaps.length === 0) {
-        onOperationErrorRef.current("This boundary does not overlap another editable cell or nucleus.");
+        onOperationErrorRef.current("This boundary does not overlap another editable cell, nucleus, or empty region.");
         return;
       }
       try {

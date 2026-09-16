@@ -88,6 +88,7 @@ export interface MapEditorHandle {
   isModifyingGroup: (groupId: string) => boolean;
   undoLastSplitCut: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
+  createCellFromFocusedNucleus: () => void;
   includeSelectedNuclei: () => void;
   removeFocusedOverlaps: () => void;
   deleteSelected: () => void;
@@ -823,6 +824,49 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           error instanceof Error ? error.message : "The selected cell operation failed."
         );
       }
+    },
+    createCellFromFocusedNucleus() {
+      if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+      const source = sourcesRef.current.get(profileGroupId);
+      const spec = groupSpecsRef.current.get(profileGroupId);
+      const nucleus = focusedFeatureRef.current;
+      const geometry = nucleus?.getGeometry();
+      if (
+        !source ||
+        !spec ||
+        !nucleus ||
+        nucleus.get("_bruegel_group") !== profileGroupId ||
+        nucleus.get("annotation_kind") !== "Nucleus" ||
+        nucleus.get("parent_cell_id") ||
+        !(geometry instanceof OlPolygon || geometry instanceof OlMultiPolygon)
+      ) {
+        onOperationErrorRef.current("Focus a standalone editable nucleus before creating a cell.");
+        return;
+      }
+      const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
+      const defaults = Object.fromEntries(
+        spec.fields.map((field) => [field.name, structuredClone(field.default ?? (field.multiple ? [] : null))])
+      );
+      const cell = new OlFeature({
+        ...defaults,
+        ...spec.fixed_properties,
+        geometry: geometry.clone(),
+        annotation_kind: "Cell",
+        cell_type: nucleus.get("cell_type") ?? null,
+        cell_type_candidates: Array.isArray(nucleus.get("cell_type_candidates"))
+          ? structuredClone(nucleus.get("cell_type_candidates"))
+          : [],
+        parent_cell_id: null,
+        empty_region_type: null,
+        instance_id: identifier
+      });
+      cell.setId(identifier);
+      cell.set("_bruegel_group", profileGroupId, true);
+      source.addFeature(cell);
+      reconcileProfileSource(profileGroupId);
+      setSelectedFeatures([cell], cell);
+      onOperationErrorRef.current(null);
+      emitGroup(profileGroupId, true);
     },
     includeSelectedNuclei() {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;

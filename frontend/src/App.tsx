@@ -1482,6 +1482,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
+  const canCreateCellFromNucleus = Boolean(
+    selectedEditableNucleus &&
+    selection?.groupId === profileDocument?.spec.group_id &&
+    !selection.properties.parent_cell_id
+  );
   const cellViewDensities = Object.fromEntries(
     cellDensityState.result?.cells.map((cell) => [cell.annotation_id, cell.density]) ?? []
   );
@@ -1949,6 +1954,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="lasso" />Lasso</Button>
+                <Button
+                  disabled={!canCreateCellFromNucleus}
+                  title="Create a cell with the focused standalone nucleus boundary and pair the nucleus to it"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.createCellFromFocusedNucleus();
+                  }}
+                ><ToolIcon name="cell" />Create cell</Button>
                 <Button
                   disabled={!canIncludeSelectedNuclei}
                   title="Expand the selected cell to include touching selected editable nuclei"

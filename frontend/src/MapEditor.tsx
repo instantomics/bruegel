@@ -1547,7 +1547,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const source = sourcesRef.current.get(groupId);
     if (!spec || !groupIsEditable(groupId) || !source || !spec.geometry_types.includes(drawMode)) return;
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
-    const draw = new Draw({ source, type: olType });
+    const draw = new Draw({ source, type: olType, stopClick: true });
     const snap = new Snap({ source });
     draw.on("drawend", (event) => {
       const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;

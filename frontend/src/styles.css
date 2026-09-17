@@ -1998,29 +1998,49 @@ code,
 .profile-workbench .annotation-table-scroll code { font-size: 10px; }
 
 .profile-workbench .map-toolbar {
-  min-height: 52px;
-  padding: 6px 8px;
+  min-height: 64px;
+  padding: 4px 8px;
 }
 
 .profile-tools {
+  align-items: stretch;
+  gap: 0;
+}
+
+.profile-tool-cluster {
+  flex: 0 0 auto;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  gap: 3px;
+  padding: 1px 9px 3px;
+  border-right: 1px solid var(--pt-border, #d9dde2);
+}
+
+.profile-tool-cluster:first-child { padding-left: 2px; }
+.profile-tool-cluster:last-of-type { border-right: 0; }
+
+.profile-tool-label {
+  color: var(--pt-text-muted, #68717d);
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: .08em;
+  line-height: 1;
+  text-transform: uppercase;
+}
+
+.profile-tool-actions {
+  display: flex;
   align-items: center;
   gap: 4px;
 }
 
 .profile-tools .pt-button {
-  min-height: 36px;
+  min-height: 34px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
   padding: 5px 8px;
   font-size: 11px;
-}
-
-.profile-tool-divider {
-  width: 1px;
-  height: 30px;
-  margin: 0 3px;
-  background: var(--pt-border, #d9dde2);
 }
 
 .type-command {

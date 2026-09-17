@@ -2554,10 +2554,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           <AnnotationTable
             key={activeDocument.spec.group_id}
             document={activeDocument}
+            documents={documents}
             selections={selections}
             open={tableOpen}
             bulkSelectMode={bulkSelectMode}
             onToggleOpen={() => setTableOpen(!tableOpen)}
+            onActivate={(groupId) => {
+              setActiveGroupId(groupId);
+              if (!tableOpen) setTableOpen(true);
+            }}
             onToggleBulk={() => {
               const activate = !bulkSelectMode;
               cancelActiveTool();
@@ -3503,19 +3508,23 @@ function BulkFieldControl({
 
 function AnnotationTable({
   document,
+  documents,
   selections,
   open,
   bulkSelectMode,
   onToggleOpen,
+  onActivate,
   onToggleBulk,
   onSelect,
   onClear
 }: {
   document: GroupDocument;
+  documents: GroupDocument[];
   selections: SelectedAnnotation[];
   open: boolean;
   bulkSelectMode: boolean;
   onToggleOpen: () => void;
+  onActivate: (groupId: string) => void;
   onToggleBulk: () => void;
   onSelect: (ids: string[], mode: "replace" | "add" | "toggle") => void;
   onClear: () => void;
@@ -3580,28 +3589,53 @@ function AnnotationTable({
   )?.choices;
 
   return (
-    <section className="annotation-table-panel" aria-label="Annotations table">
-      <header className="annotation-table-header">
-        <div>
-          <strong>Annotations</strong>
-          <Badge>{selectedIds.size} selected · {rows.length} total</Badge>
+    <section className="annotation-table-panel" aria-label="Annotation tables">
+      <header className="annotation-table-tabs">
+        <div className="annotation-table-tablist" role="tablist" aria-label="Vector groups">
+          {documents.map((item) => {
+            const active = item.spec.group_id === document.spec.group_id;
+            const selectedCount = selections.filter(
+              (selection) => selection.groupId === item.spec.group_id
+            ).length;
+            return (
+              <button
+                id={`annotation-table-tab-${item.spec.group_id}`}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                aria-controls={active && open ? "annotation-table-content" : undefined}
+                className={active ? "active" : ""}
+                onClick={() => onActivate(item.spec.group_id)}
+                key={item.spec.group_id}
+              >
+                <span>{item.spec.label}</span>
+                <small>{selectedCount > 0 ? `${selectedCount} selected · ` : ""}{item.payload.geojson.features.length}</small>
+              </button>
+            );
+          })}
         </div>
-        <div>
-          <Button active={bulkSelectMode} aria-pressed={bulkSelectMode} onClick={onToggleBulk}>
-            Bulk select
-          </Button>
-          <Button
-            aria-expanded={open}
-            aria-controls="annotation-table-content"
-            onClick={onToggleOpen}
-          >
-            {open ? "Hide table" : "Show table"}
-          </Button>
-        </div>
+        <button
+          type="button"
+          className="annotation-table-toggle"
+          aria-label={open ? "Collapse annotation tables" : "Expand annotation tables"}
+          title={open ? "Collapse annotation tables" : "Expand annotation tables"}
+          aria-expanded={open}
+          aria-controls="annotation-table-content"
+          onClick={onToggleOpen}
+        >
+          <svg viewBox="0 0 12 12" aria-hidden="true">
+            <path d={open ? "m2 4 4 4 4-4" : "m2 8 4-4 4 4"} />
+          </svg>
+        </button>
       </header>
       {open && (
-        <>
-          <div id="annotation-table-content" className="annotation-table-tools">
+        <div
+          id="annotation-table-content"
+          className="annotation-table-content"
+          role="tabpanel"
+          aria-labelledby={`annotation-table-tab-${document.spec.group_id}`}
+        >
+          <div className="annotation-table-tools">
             <input
               className="pt-input"
               type="search"
@@ -3632,6 +3666,9 @@ function AnnotationTable({
                 {cellTypeOptions.map((choice) => <option key={String(choice)}>{String(choice)}</option>)}
               </select>
             )}
+            <Button active={bulkSelectMode} aria-pressed={bulkSelectMode} onClick={onToggleBulk}>
+              Multiple select
+            </Button>
             <Button
               disabled={matchingRows.length === 0}
               onClick={() => onSelect(matchingRows.map((row) => row.id).filter(Boolean), "replace")}
@@ -3689,7 +3726,7 @@ function AnnotationTable({
               </tbody>
             </table>
           </div>
-        </>
+        </div>
       )}
     </section>
   );

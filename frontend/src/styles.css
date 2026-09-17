@@ -1704,31 +1704,83 @@ code,
   border-top: 1px solid var(--pt-border-strong, #b8c0c9);
 }
 
-.annotation-table-header {
+.annotation-table-tabs {
   min-height: 42px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding: 5px 10px;
+  gap: 8px;
+  padding: 0 8px 0 0;
   background: var(--pt-surface-subtle, #f8f9fa);
   border-bottom: 1px solid var(--pt-border, #d9dde2);
 }
 
-.annotation-table-header > div {
+.annotation-table-tablist {
+  min-width: 0;
   display: flex;
+  align-self: stretch;
   align-items: center;
-  gap: 8px;
+  overflow-x: auto;
 }
 
-.annotation-table-header strong {
-  font-size: 12px;
+.annotation-table-tablist > button {
+  min-width: 130px;
+  height: 100%;
+  display: grid;
+  align-content: center;
+  gap: 1px;
+  padding: 4px 12px;
+  color: var(--pt-text-muted, #68717d);
+  background: transparent;
+  border: 0;
+  border-right: 1px solid var(--pt-border, #d9dde2);
+  cursor: pointer;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.annotation-table-tablist > button:hover,
+.annotation-table-tablist > button:focus-visible { background: var(--pt-accent-subtle, #eaf2fb); }
+
+.annotation-table-tablist > button.active {
+  color: var(--pt-text, #20252b);
+  background: var(--pt-surface, #fff);
+  box-shadow: inset 0 3px var(--pt-accent, #2463a8);
+}
+
+.annotation-table-tablist span { font-size: 11px; font-weight: 650; }
+.annotation-table-tablist small { color: var(--pt-text-muted, #68717d); font-size: 8px; }
+
+.annotation-table-toggle {
+  flex: 0 0 auto;
+  width: 32px;
+  height: 32px;
+  display: inline-flex;
+  justify-content: center;
+  align-items: center;
+  padding: 0;
+  color: var(--pt-text-muted, #68717d);
+  background: transparent;
+  border: 0;
+  cursor: pointer;
+  font-size: 9px;
+}
+
+.annotation-table-toggle:hover,
+.annotation-table-toggle:focus-visible { color: var(--pt-text, #20252b); background: var(--pt-accent-subtle, #eaf2fb); }
+.annotation-table-toggle > svg { width: 12px; height: 12px; }
+.annotation-table-toggle path { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
+
+.annotation-table-content {
+  min-height: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
 }
 
 .annotation-table-tools {
   display: grid;
-  grid-template-columns: minmax(150px, 1.2fr) minmax(150px, 1fr) minmax(140px, 1fr) auto auto;
+  grid-template-columns: minmax(150px, 1.2fr) minmax(150px, 1fr) minmax(140px, 1fr) auto auto auto;
   gap: 5px;
   padding: 6px 10px;
   border-bottom: 1px solid var(--pt-border, #d9dde2);

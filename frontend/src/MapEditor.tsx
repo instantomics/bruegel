@@ -245,6 +245,14 @@ function overlayTileUrl(
   return requestUrl.toString();
 }
 
+function overlayTileStateKey(
+  overlay: OverlayLayerSpec,
+  state: OverlayViewState | undefined,
+  levelCount: number
+): string {
+  return overlayTileUrl(overlay, state, levelCount, [0, 0, 0]) ?? `${overlay.overlay_id}:empty`;
+}
+
 function vectorStyle(
   spec: VectorGroupSpec,
   profile: boolean,
@@ -1310,6 +1318,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         source: new TileImage({
           projection: mapProjection,
           tileGrid,
+          key: overlayTileStateKey(
+            overlay,
+            overlayViewStates[overlay.overlay_id],
+            overlayLevels
+          ),
           tileUrlFunction: (coordinate) =>
             overlayTileUrl(
               overlay,
@@ -1614,10 +1627,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const baseState = state
         ? { ...state, groups: state.groups.filter((group) => !pulsingGroupIds.has(group.id)) }
         : state;
-      source.setTileUrlFunction((coordinate) =>
-        overlayTileUrl(overlay, baseState, levelCount, coordinate)
+      source.setTileUrlFunction(
+        (coordinate) => overlayTileUrl(overlay, baseState, levelCount, coordinate),
+        overlayTileStateKey(overlay, baseState, levelCount)
       );
-      source.refresh();
       if (!overlay.category_tile_url) continue;
       for (const groupId of pulsingGroupIds) {
         const group = state?.groups.find((item) => item.id === groupId);
@@ -1644,10 +1657,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           map.addLayer(pulseLayer);
         }
         const pulseSource = pulseLayer.getSource();
-        pulseSource?.setTileUrlFunction((coordinate) =>
-          overlayTileUrl(overlay, { groups: [group] }, levelCount, coordinate)
+        const pulseState = { groups: [group] };
+        pulseSource?.setTileUrlFunction(
+          (coordinate) => overlayTileUrl(overlay, pulseState, levelCount, coordinate),
+          overlayTileStateKey(overlay, pulseState, levelCount)
         );
-        pulseSource?.refresh();
         pulseLayer.setVisible(Boolean(
           layerSettings[overlayKey(overlay.overlay_id)]?.visible &&
           group.enabled &&

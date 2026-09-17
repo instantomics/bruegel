@@ -1643,6 +1643,32 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setOperationError(null);
   }
 
+  function toggleProfilePolygonOperation(operation: PolygonOperation): void {
+    setPolygonOperation(polygonOperation === operation ? null : operation);
+    setSplitNucleusMode(false);
+    setFillEmptyRegionType(null);
+    setExpandToGapMode(false);
+    setVertexDeleteMode(false);
+    setDrawMode(null);
+    setLassoMode(false);
+    setBulkSelectMode(false);
+    setAnnotationMode(null);
+    setOperationError(null);
+  }
+
+  function toggleProfileVertexDelete(): void {
+    setVertexDeleteMode(!vertexDeleteMode);
+    setPolygonOperation(null);
+    setSplitNucleusMode(false);
+    setFillEmptyRegionType(null);
+    setExpandToGapMode(false);
+    setDrawMode(null);
+    setLassoMode(false);
+    setBulkSelectMode(false);
+    setAnnotationMode(null);
+    setOperationError(null);
+  }
+
   return (
     <main className={`workbench ${isProfile ? "profile-workbench" : ""}`}>
       <header className="workbench-header">
@@ -2047,6 +2073,30 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   }}
                 ><ToolIcon name="split" />Split</Button>
                 <Button
+                  active={polygonOperation === "union"}
+                  disabled={!selectedEditablePolygon}
+                  title="Draw an area to add to the focused polygon"
+                  onClick={() => toggleProfilePolygonOperation("union")}
+                ><ToolIcon name="union" />Add area</Button>
+                <Button
+                  active={polygonOperation === "intersection"}
+                  disabled={!selectedEditablePolygon}
+                  title="Draw an area and keep only its overlap with the focused polygon"
+                  onClick={() => toggleProfilePolygonOperation("intersection")}
+                ><ToolIcon name="trim" />Keep overlap</Button>
+                <Button
+                  active={polygonOperation === "difference"}
+                  disabled={!selectedEditablePolygon}
+                  title="Draw an area to subtract from the focused polygon"
+                  onClick={() => toggleProfilePolygonOperation("difference")}
+                ><ToolIcon name="subtract" />Subtract area</Button>
+                <Button
+                  active={vertexDeleteMode}
+                  disabled={!selectedEditablePolygon}
+                  title="Click a vertex on the focused polygon to remove it"
+                  onClick={toggleProfileVertexDelete}
+                >Delete vertex</Button>
+                <Button
                   tone="danger"
                   disabled={editableSelectionCount === 0}
                   title="Delete the selected cell, nucleus, or empty region (Delete or Backspace)"
@@ -2222,7 +2272,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </>
             )}
           </div>
-          {!isProfile && operationError && <div className="operation-error" role="alert">{operationError}</div>}
+          {operationError && <div className="operation-error" role="alert">{operationError}</div>}
           <div className="map-frame">
             <MapEditor
               ref={mapEditorRef}
@@ -2314,11 +2364,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               displayMode={profileDisplayMode}
               lineWeight={profileLineWeight}
               searchRef={cellTypeSearchRef}
-              selectedEditablePolygon={selectedEditablePolygon}
-              vertexDeleteMode={vertexDeleteMode}
-              polygonOperation={polygonOperation}
-              splitNucleusMode={splitNucleusMode}
-              operationError={operationError}
               emptyRegionTypes={emptyRegionTypes}
               emptyRegionType={emptyRegionType}
               nucleusProposalsAvailable={Boolean(
@@ -2356,18 +2401,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onLineWeight={setProfileLineWeight}
               onLocate={() => mapEditorRef.current?.zoomToSelected()}
               onClear={() => mapEditorRef.current?.clearSelection()}
-              onDelete={() => mapEditorRef.current?.deleteSelected()}
-              onVertexDelete={() => {
-                setVertexDeleteMode(!vertexDeleteMode); setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setDrawMode(null); setLassoMode(false);
-              }}
-              onPolygonOperation={(operation) => {
-                setPolygonOperation(polygonOperation === operation ? null : operation);
-                setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
-              }}
-               onSplitNucleus={() => {
-                setSplitNucleusMode(!splitNucleusMode);
-                setPolygonOperation(null); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
-               }}
               onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
               onAddVisibleNuclei={() => {
                 const extent = mapEditorRef.current?.getVisibleExtent();
@@ -2941,11 +2974,6 @@ function ProfileInspector({
   displayMode,
   lineWeight,
   searchRef,
-  selectedEditablePolygon,
-  vertexDeleteMode,
-  polygonOperation,
-  splitNucleusMode,
-  operationError,
   emptyRegionTypes,
   emptyRegionType,
   nucleusProposalsAvailable,
@@ -2963,10 +2991,6 @@ function ProfileInspector({
   onLineWeight,
   onLocate,
   onClear,
-  onDelete,
-  onVertexDelete,
-  onPolygonOperation,
-  onSplitNucleus,
   onAddSelectedNuclei,
   onAddVisibleNuclei,
   onAddAllNuclei,
@@ -2979,11 +3003,6 @@ function ProfileInspector({
   displayMode: ProfileDisplayMode;
   lineWeight: ProfileLineWeight;
   searchRef: React.RefObject<HTMLInputElement | null>;
-  selectedEditablePolygon: boolean;
-  vertexDeleteMode: boolean;
-  polygonOperation: PolygonOperation | null;
-  splitNucleusMode: boolean;
-  operationError: string | null;
   emptyRegionTypes: string[];
   emptyRegionType: string | null;
   nucleusProposalsAvailable: boolean;
@@ -3001,10 +3020,6 @@ function ProfileInspector({
   onLineWeight: (weight: ProfileLineWeight) => void;
   onLocate: () => void;
   onClear: () => void;
-  onDelete: () => void;
-  onVertexDelete: () => void;
-  onPolygonOperation: (operation: PolygonOperation) => void;
-  onSplitNucleus: () => void;
   onAddSelectedNuclei: () => void;
   onAddVisibleNuclei: () => void;
   onAddAllNuclei: () => void;
@@ -3117,7 +3132,6 @@ function ProfileInspector({
     <div className="profile-inspector">
       <section className="profile-target" aria-label="Classification target">
         <span>Target</span><strong>{target}</strong>
-        {focused && <small>Editing geometry {focused.id}</small>}
         {focused && (
           <label className="profile-kind-choice">
             <span>Annotation kind</span>
@@ -3147,7 +3161,7 @@ function ProfileInspector({
         </section>
       )}
 
-      {selectedProposalCount === 0 && emptyRegionTypes.length > 0 && (
+      {selectedProposalCount === 0 && emptyRegionTypes.length > 0 && (emptyRegions.length > 0 || profileSelections.length === 0) && (
         <section className="profile-empty-regions">
           <div className="profile-section-heading">
             <h3>Empty regions</h3>
@@ -3232,7 +3246,7 @@ function ProfileInspector({
 
       <section className="profile-context">
         <h3>Context</h3>
-        {selectedProposalCount === 0 && proposalActions}
+        {selectedProposalCount === 0 && (nucleusProposalsAvailable || nucleusProposalPending || nucleusProposalMessage) && proposalActions}
         <dl>
           <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty</dd></div>
           <div>
@@ -3251,23 +3265,7 @@ function ProfileInspector({
         <div className="profile-context-actions">
           <Button disabled={selections.length === 0} onClick={onLocate}>Locate</Button>
           <Button disabled={selections.length === 0} onClick={onClear}>Clear selection</Button>
-           <Button tone="danger" disabled={profileSelections.length === 0 || !document.spec.editable} onClick={onDelete}>Delete unit</Button>
         </div>
-        {selectedEditablePolygon && (
-          <div className="profile-geometry-tools">
-            <span>Focused polygon</span>
-            <Button active={vertexDeleteMode} onClick={onVertexDelete}>Delete vertex</Button>
-            {["Cell", "Nucleus"].includes(String(focused?.properties.annotation_kind)) && (
-              <Button active={splitNucleusMode} onClick={onSplitNucleus}>Split <kbd>S</kbd></Button>
-            )}
-            {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
-              <Button key={operation} active={polygonOperation === operation} onClick={() => onPolygonOperation(operation)}>
-                {operation === "intersection" ? "Keep drawn overlap" : operation === "difference" ? "Subtract drawn area" : "Add drawn area"}
-              </Button>
-            ))}
-          </div>
-        )}
-        {operationError && <p className="operation-error profile-operation-error" role="alert">{operationError}</p>}
       </section>
 
       <section className="profile-display">

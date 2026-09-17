@@ -2049,8 +2049,7 @@ code,
   background: var(--pt-surface-subtle, #f8f9fa);
 }
 
-.profile-target > span,
-.profile-target small {
+.profile-target > span {
   color: var(--pt-text-muted, #68717d);
   font-size: 11px;
 }
@@ -2208,7 +2207,6 @@ code,
 
 .profile-clear-types,
 .profile-context-actions,
-.profile-geometry-tools,
 .profile-display-modes,
 .profile-line-weight {
   display: flex;
@@ -2225,9 +2223,6 @@ code,
 .profile-context dd { margin: 0; line-height: 1.35; }
 .warning-text { color: var(--pt-danger, #a13d35); }
 .profile-context .pt-notice { margin-bottom: 10px; font-size: 11px; line-height: 1.4; }
-.profile-geometry-tools { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--pt-border, #d9dde2); }
-.profile-geometry-tools > span { width: 100%; color: var(--pt-text-muted, #68717d); font-size: 11px; }
-.profile-operation-error { margin: 10px 0 0; border: 1px solid #d9aaa5; }
 .profile-display small { display: block; margin-top: 8px; color: var(--pt-text-muted, #68717d); line-height: 1.4; }
 .profile-line-weight { align-items: center; margin-top: 8px; }
 .profile-line-weight > span { margin-right: auto; color: var(--pt-text-muted, #68717d); font-size: 11px; }

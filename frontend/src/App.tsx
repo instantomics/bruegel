@@ -2019,6 +2019,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="split" />Split</Button>
+                <Button
+                  tone="danger"
+                  disabled={editableSelectionCount === 0}
+                  title="Delete the selected cell, nucleus, or empty region (Delete or Backspace)"
+                  aria-keyshortcuts="Delete Backspace"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.deleteSelected();
+                  }}
+                >Delete</Button>
                 <span className="profile-tool-divider" />
                 <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
                   <ToolIcon name="undo" />Undo

@@ -130,9 +130,5 @@ export function enclosedRegionAtPoint(
   ]]];
   const available = polygonClipping.difference(project, unionPolygons(occupied));
   const region = available.find((polygon) => polygonContainsPoint(polygon, point));
-  if (!region) return null;
-  const touchesBoundary = region[0].some(([x, y]) =>
-    x === xmin || x === xmax || y === ymin || y === ymax
-  );
-  return touchesBoundary ? null : region;
+  return region ?? null;
 }

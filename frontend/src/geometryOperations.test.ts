@@ -59,9 +59,19 @@ describe("enclosed region filling", () => {
     ]);
   });
 
-  it("rejects the unbounded outside component and an open enclosure", () => {
-    expect(enclosedRegionAtPoint(walls, [1, 1], [0, 0, 10, 10])).toBeNull();
-    expect(enclosedRegionAtPoint(walls.slice(0, 3), [5, 5], [0, 0, 10, 10])).toBeNull();
+  it("uses the project edge as a valid enclosing boundary", () => {
+    const edgeWalls = [
+      rectangle(0, 2, 4, 3),
+      rectangle(0, 7, 4, 8),
+      rectangle(3, 3, 4, 7)
+    ];
+    expect(enclosedRegionAtPoint(edgeWalls, [1, 5], [0, 0, 10, 10])).toEqual([
+      [[0, 3], [3, 3], [3, 7], [0, 7], [0, 3]]
+    ]);
+  });
+
+  it("requires at least one existing boundary", () => {
+    expect(enclosedRegionAtPoint([], [1, 1], [0, 0, 10, 10])).toBeNull();
   });
 });
 

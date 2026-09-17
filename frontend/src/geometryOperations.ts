@@ -132,3 +132,15 @@ export function enclosedRegionAtPoint(
   const region = available.find((polygon) => polygonContainsPoint(polygon, point));
   return region ?? null;
 }
+
+export function expandPolygonToEnclosedRegion(
+  subject: polygonClipping.MultiPolygon,
+  occupied: polygonClipping.MultiPolygon[],
+  point: number[],
+  extent: [number, number, number, number]
+): polygonClipping.MultiPolygon | null {
+  const region = enclosedRegionAtPoint(occupied, point, extent);
+  if (!region) return null;
+  const expanded = polygonClipping.union(subject, region);
+  return expanded.length <= subject.length ? expanded : null;
+}

@@ -3,6 +3,7 @@ import type polygonClipping from "polygon-clipping";
 import {
   combinePolygonCoordinates,
   enclosedRegionAtPoint,
+  expandPolygonToEnclosedRegion,
   growPolygonCoordinates,
   splitPolygonCoordinates
 } from "./geometryOperations";
@@ -88,6 +89,25 @@ describe("selected cell operations", () => {
 
   it("keeps a disconnected nucleus separate so inclusion can reject it", () => {
     expect(combinePolygonCoordinates(square, [rectangle(20, 0, 25, 5)], "union")).toHaveLength(2);
+  });
+
+  it("expands into a clicked adjacent gap but rejects a disconnected gap", () => {
+    const subject = rectangle(2, 2, 4, 8);
+    const walls = [
+      subject,
+      rectangle(6, 2, 8, 8),
+      rectangle(4, 2, 6, 4),
+      rectangle(4, 6, 6, 8)
+    ];
+    expect(expandPolygonToEnclosedRegion(subject, walls, [5, 5], [0, 0, 20, 10])).toEqual([
+      [[[2, 2], [4, 2], [4, 4], [6, 4], [6, 6], [4, 6], [4, 8], [2, 8], [2, 2]]]
+    ]);
+    expect(expandPolygonToEnclosedRegion(
+      rectangle(12, 2, 14, 8),
+      walls,
+      [5, 5],
+      [0, 0, 20, 10]
+    )).toBeNull();
   });
 });
 

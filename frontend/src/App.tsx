@@ -336,6 +336,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [splitNucleusMode, setSplitNucleusMode] = useState(false);
   const [emptyRegionType, setEmptyRegionType] = useState<string | null>(null);
   const [fillEmptyRegionType, setFillEmptyRegionType] = useState<string | null>(null);
+  const [expandToGapMode, setExpandToGapMode] = useState(false);
   const [vertexDeleteMode, setVertexDeleteMode] = useState(false);
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
@@ -433,6 +434,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         setEmptyRegionType(profileGroup ? emptyRegionTypeChoices(profileGroup)[0] ?? null : null);
         setFillEmptyRegionType(null);
+        setExpandToGapMode(false);
         setExpressionViewStates(initialExpressionViewStates(detail));
         setOverlayViewStates(restoredOverlayStates);
         setPendingOverlayScaling(new Set(
@@ -835,6 +837,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setPolygonOperation(null);
       setSplitNucleusMode(false);
       setFillEmptyRegionType(null);
+      setExpandToGapMode(false);
       setVertexDeleteMode(false);
       setOperationError(null);
       return;
@@ -847,6 +850,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setPolygonOperation(null);
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
+    setExpandToGapMode(false);
     setVertexDeleteMode(false);
     setOperationError(null);
     updateLayer(`group:${annotationDocument.spec.group_id}`, { visible: true });
@@ -862,13 +866,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           setTypeCommand(null);
           return;
         }
-        if (drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || vertexDeleteMode || annotationMode || bulkSelectMode) {
+        if (drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || expandToGapMode || vertexDeleteMode || annotationMode || bulkSelectMode) {
           setDrawMode(null);
           setLassoMode(false);
           setAnnotationMode(null);
           setPolygonOperation(null);
           setSplitNucleusMode(false);
           setFillEmptyRegionType(null);
+          setExpandToGapMode(false);
           setVertexDeleteMode(false);
           setBulkSelectMode(false);
           setOperationError(null);
@@ -936,6 +941,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setPolygonOperation(null);
         setSplitNucleusMode(false);
         setFillEmptyRegionType(null);
+        setExpandToGapMode(false);
         setVertexDeleteMode(false);
         setOperationError(null);
         return;
@@ -952,6 +958,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setSplitNucleusMode(true);
         setBulkSelectMode(false);
         setFillEmptyRegionType(null);
+        setExpandToGapMode(false);
         setDrawMode(null);
         setLassoMode(false);
         setAnnotationMode(null);
@@ -975,6 +982,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setAnnotationMode(null);
         setPolygonOperation(null);
         setSplitNucleusMode(false);
+        setExpandToGapMode(false);
         setVertexDeleteMode(false);
         setOperationError(null);
         return;
@@ -1001,6 +1009,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setPolygonOperation(null);
         setSplitNucleusMode(false);
         setFillEmptyRegionType(null);
+        setExpandToGapMode(false);
         setVertexDeleteMode(false);
         setOperationError(null);
         return;
@@ -1047,13 +1056,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setPolygonOperation(null);
       setSplitNucleusMode(false);
       setFillEmptyRegionType(null);
+      setExpandToGapMode(false);
       setVertexDeleteMode(false);
       setOperationError(null);
       updateLayer(`group:${active.spec.group_id}`, { visible: true });
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, typeCommand, vertexDeleteMode]);
+  }, [activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, typeCommand, vertexDeleteMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -1189,6 +1199,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ) {
       setPolygonOperation(null);
       setSplitNucleusMode(false);
+      setExpandToGapMode(false);
       setVertexDeleteMode(false);
     }
     if (next.length > 0) {
@@ -1209,6 +1220,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setDrawMode(null);
     setAnnotationMode(null);
     setPolygonOperation(null);
+    setExpandToGapMode(false);
     setVertexDeleteMode(false);
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
@@ -1238,6 +1250,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setPolygonOperation(null);
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
+    setExpandToGapMode(false);
     setVertexDeleteMode(false);
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
@@ -1601,6 +1614,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       : {};
   const activeToolHint = splitNucleusMode
     ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path. Backspace removes the latest path; Enter applies the split."
+    : expandToGapMode
+      ? "Click an enclosed gap touching the focused cell to expand the cell into it."
     : polygonOperation
       ? `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
       : fillEmptyRegionType
@@ -1623,6 +1638,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setPolygonOperation(null);
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
+    setExpandToGapMode(false);
     setVertexDeleteMode(false);
     setOperationError(null);
   }
@@ -1901,12 +1917,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             {isProfile ? (
               <div className="tool-group profile-tools">
                 <Button
-                  active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !vertexDeleteMode}
+                  active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !expandToGapMode && !vertexDeleteMode}
                   title="Select and edit biological units (V)"
                   aria-keyshortcuts="V"
                   onClick={() => {
                     setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
-                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
+                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="select" />Select</Button>
                 <Button
@@ -1915,7 +1931,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   title="Select multiple annotations or read-only Cellpose proposals"
                   onClick={() => {
                     setBulkSelectMode(!bulkSelectMode); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
-                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
+                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="bulk" />Bulk select</Button>
                 <Button
@@ -1945,7 +1961,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       onClick={() => {
                          setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
                         setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
-                        setPolygonOperation(null); setSplitNucleusMode(false); setVertexDeleteMode(false);
+                        setPolygonOperation(null); setSplitNucleusMode(false); setExpandToGapMode(false); setVertexDeleteMode(false);
                         setOperationError(null);
                       }}
                     ><ToolIcon name="fill" />Fill empty</Button>
@@ -1957,7 +1973,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   aria-keyshortcuts="R"
                   onClick={() => {
                     setLassoMode(!lassoMode); setBulkSelectMode(false); setDrawMode(null); setAnnotationMode(null);
-                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
+                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="lasso" />Lasso</Button>
                 <Button
@@ -1984,6 +2000,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     mapEditorRef.current?.expandFocusedCell();
                   }}
                 ><ToolIcon name="expand" />Expand</Button>
+                <Button
+                  active={expandToGapMode}
+                  disabled={!canExpandFocusedCell}
+                  title="Expand the focused cell into a clicked enclosed gap that touches it"
+                  onClick={() => {
+                    setExpandToGapMode(!expandToGapMode);
+                    setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
+                    setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
+                    setOperationError(null);
+                  }}
+                ><ToolIcon name="expand" />Expand to</Button>
                 <Button
                   disabled={!canRemoveFocusedOverlaps}
                   title="Trim overlapping editable boundaries from the focused cell, nucleus, or empty region, preserving paired cell/nucleus boundaries"
@@ -2016,7 +2043,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   onClick={() => {
                     setSplitNucleusMode(!splitNucleusMode);
                     setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
-                    setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false);
+                    setPolygonOperation(null); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false);
                   }}
                 ><ToolIcon name="split" />Split</Button>
                 <Button
@@ -2210,6 +2237,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               lassoMode={lassoMode}
               splitNucleusMode={splitNucleusMode}
               fillEmptyRegionType={fillEmptyRegionType}
+              expandToGapMode={expandToGapMode}
               polygonOperation={polygonOperation}
               vertexDeleteMode={vertexDeleteMode}
               bulkSelectMode={bulkSelectMode}
@@ -2235,6 +2263,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               }}
               onOperationError={setOperationError}
               onSplitComplete={() => setSplitNucleusMode(false)}
+              onExpandToComplete={() => setExpandToGapMode(false)}
             />
             {activeToolHint && (
               <div className="vertex-help tool-guidance" role="status">
@@ -2329,15 +2358,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onClear={() => mapEditorRef.current?.clearSelection()}
               onDelete={() => mapEditorRef.current?.deleteSelected()}
               onVertexDelete={() => {
-                setVertexDeleteMode(!vertexDeleteMode); setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setDrawMode(null); setLassoMode(false);
+                setVertexDeleteMode(!vertexDeleteMode); setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setDrawMode(null); setLassoMode(false);
               }}
               onPolygonOperation={(operation) => {
                 setPolygonOperation(polygonOperation === operation ? null : operation);
-                setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                setSplitNucleusMode(false); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
               }}
                onSplitNucleus={() => {
                 setSplitNucleusMode(!splitNucleusMode);
-                setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
+                setPolygonOperation(null); setFillEmptyRegionType(null); setExpandToGapMode(false); setVertexDeleteMode(false); setDrawMode(null); setLassoMode(false); setAnnotationMode(null);
                }}
               onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
               onAddVisibleNuclei={() => {

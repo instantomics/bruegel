@@ -26,6 +26,7 @@ import { annotationColor, missingRequiredFields, profileAnnotationColor } from "
 import {
   combinePolygonCoordinates,
   enclosedRegionAtPoint,
+  expandPolygonToEnclosedRegion,
   growPolygonCoordinates,
   splitPolygonCoordinates
 } from "./geometryOperations";
@@ -69,6 +70,7 @@ interface MapEditorProps {
   lassoMode: boolean;
   splitNucleusMode: boolean;
   fillEmptyRegionType: string | null;
+  expandToGapMode: boolean;
   polygonOperation: PolygonOperation | null;
   vertexDeleteMode: boolean;
   bulkSelectMode: boolean;
@@ -87,6 +89,7 @@ interface MapEditorProps {
   onCoordinateChange: (coordinate: string) => void;
   onOperationError: (message: string | null) => void;
   onSplitComplete: () => void;
+  onExpandToComplete: () => void;
 }
 
 export interface MapEditorHandle {
@@ -364,6 +367,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     lassoMode,
     splitNucleusMode,
     fillEmptyRegionType,
+    expandToGapMode,
     polygonOperation,
     vertexDeleteMode,
     bulkSelectMode,
@@ -381,7 +385,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     onSelectionChange,
     onCoordinateChange,
     onOperationError,
-    onSplitComplete
+    onSplitComplete,
+    onExpandToComplete
   },
   ref
 ) {
@@ -405,6 +410,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onCoordinateChangeRef = useRef(onCoordinateChange);
   const onOperationErrorRef = useRef(onOperationError);
   const onSplitCompleteRef = useRef(onSplitComplete);
+  const onExpandToCompleteRef = useRef(onExpandToComplete);
   const vertexDeleteModeRef = useRef(vertexDeleteMode);
   const bulkSelectModeRef = useRef(bulkSelectMode);
   const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
@@ -425,6 +431,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   onCoordinateChangeRef.current = onCoordinateChange;
   onOperationErrorRef.current = onOperationError;
   onSplitCompleteRef.current = onSplitComplete;
+  onExpandToCompleteRef.current = onExpandToComplete;
   vertexDeleteModeRef.current = vertexDeleteMode;
   bulkSelectModeRef.current = bulkSelectMode;
   profileDisplayModeRef.current = profileDisplayMode;
@@ -1879,6 +1886,67 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       select?.setActive(true);
     };
   }, [splitNucleusMode, lockedGroupIdsKey]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const source = profileGroupId ? sourcesRef.current.get(profileGroupId) : null;
+    const subject = focusedProfileCell();
+    const subjectGeometry = subject?.getGeometry();
+    const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
+    if (
+      !map ||
+      !source ||
+      !profileGroupId ||
+      !expandToGapMode ||
+      !subject ||
+      !subjectCoordinates ||
+      !groupIsEditable(profileGroupId)
+    ) return;
+    const select = selectRef.current;
+    select?.setActive(false);
+    onOperationErrorRef.current(null);
+
+    function expandToGap(event: { coordinate: number[] }): void {
+      const occupied = source!.getFeatures().flatMap((feature) => {
+        if (!["Cell", "Empty"].includes(String(feature.get("annotation_kind") ?? ""))) return [];
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        return coordinates ? [coordinates] : [];
+      });
+      const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+      try {
+        const result = expandPolygonToEnclosedRegion(
+          subjectCoordinates!,
+          occupied,
+          event.coordinate,
+          [xmin, -ymax, xmax, -ymin]
+        );
+        if (!result) {
+          onOperationErrorRef.current("Click an enclosed gap that touches the focused cell.");
+          return;
+        }
+        subject!.setGeometry(
+          result.length === 1
+            ? new OlPolygon(result[0] as number[][][])
+            : new OlMultiPolygon(result as number[][][][])
+        );
+        focusedFeatureRef.current = subject!;
+        onOperationErrorRef.current(null);
+        emitGroup(profileGroupId!, true);
+        onExpandToCompleteRef.current();
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The cell could not be expanded into that gap."
+        );
+      }
+    }
+
+    map.on("singleclick", expandToGap);
+    return () => {
+      map.un("singleclick", expandToGap);
+      select?.setActive(true);
+    };
+  }, [expandToGapMode, lockedGroupIdsKey]);
 
   useEffect(() => {
     const map = mapRef.current;

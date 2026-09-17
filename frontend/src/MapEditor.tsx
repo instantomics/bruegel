@@ -10,7 +10,7 @@ import OlMap from "ol/Map";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
-import { altKeyOnly, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
+import { altKeyOnly, pointerMove, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
 import { createEmpty, extend, intersects } from "ol/extent";
 import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
@@ -261,6 +261,10 @@ function vectorStyle(
       stroke: new Stroke({ color: "#ffffff", width: 2 })
     })
   });
+  const hoverStyle = new Style({
+    stroke: new Stroke({ color: "rgba(255,255,255,.8)", width: 2.5 }),
+    fill: new Fill({ color: "rgba(255,255,255,.1)" })
+  });
   return (feature) => {
     const kind = feature.get("annotation_kind");
     const color = profile && emphasized && kind === "Cell" && cellViewColorBy === "gene_density"
@@ -300,9 +304,10 @@ function vectorStyle(
     );
     const profileIncomplete = profile && kind === "Cell" &&
       !feature.get("cell_type") && !(feature.get("cell_type_candidates") as unknown[] | undefined)?.length;
-    return missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic")
+    const base = missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic")
       ? [incompleteStyle, style]
-      : style;
+      : [style];
+    return feature.get("_bruegel_hover") ? [...base, hoverStyle] : base;
   };
 }
 
@@ -1392,6 +1397,23 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.getView().fit(extent, { padding: [24, 24, 24, 24] });
 
     const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
+    const hover = new Select({
+      condition: pointerMove,
+      layers: (layer) => Boolean(layer.get("bruegelGroupId")),
+      filter: (feature) => feature.get("annotation_kind") === "Cell",
+      hitTolerance: 4,
+      style: null
+    });
+    hover.on("select", (event) => {
+      for (const feature of event.deselected) {
+        feature.unset("_bruegel_hover", true);
+        feature.changed();
+      }
+      for (const feature of event.selected) {
+        feature.set("_bruegel_hover", true, true);
+        feature.changed();
+      }
+    });
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
       hitTolerance: coarsePointer ? 14 : 7,
@@ -1457,18 +1479,29 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         emitGroup(groupId, true);
       }
     });
+    map.addInteraction(hover);
     map.addInteraction(select);
     map.addInteraction(modify);
     map.on("pointermove", (event) => {
       const [x, y] = event.coordinate;
       onCoordinateChangeRef.current(`x ${x.toFixed(1)}  y ${(-y).toFixed(1)}`);
     });
-    map.getViewport().addEventListener("mouseleave", () => onCoordinateChangeRef.current("x --  y --"));
+    const clearPointerState = () => {
+      for (const feature of hover.getFeatures().getArray()) {
+        feature.unset("_bruegel_hover", true);
+        feature.changed();
+      }
+      hover.getFeatures().clear();
+      onCoordinateChangeRef.current("x --  y --");
+    };
+    map.getViewport().addEventListener("mouseleave", clearPointerState);
 
     mapRef.current = map;
     selectRef.current = select;
     return () => {
       select.getFeatures().clear();
+      clearPointerState();
+      map.getViewport().removeEventListener("mouseleave", clearPointerState);
       focusedFeatureRef.current = null;
       emitSelection();
       map.setTarget(undefined);

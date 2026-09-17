@@ -134,6 +134,7 @@ type BruegelVectorLayer = VectorLayer<VectorSource<VectorFeature>>;
 
 const geojsonFormat = new GeoJSON();
 const OVERZOOM_LEVELS = 3;
+const PULSE_RING_RADII = [4, 9, 14] as const;
 
 function rasterKey(id: string): string {
   return `raster:${id}`;
@@ -143,8 +144,8 @@ function overlayKey(id: string): string {
   return `overlay:${id}`;
 }
 
-function pulsingOverlayKey(overlayId: string, groupId: string): string {
-  return `overlay-pulse:${overlayId}:${groupId}`;
+function pulsingOverlayKey(overlayId: string, groupId: string, ringIndex: number): string {
+  return `overlay-pulse:${overlayId}:${groupId}:${ringIndex}`;
 }
 
 function expressionKey(id: string): string {
@@ -218,7 +219,8 @@ function overlayTileUrl(
   overlay: OverlayLayerSpec,
   state: OverlayViewState | undefined,
   levelCount: number,
-  tileCoordinate: number[] | null
+  tileCoordinate: number[] | null,
+  ringRadius?: number
 ): string | undefined {
   const visibleGroups = (state?.groups ?? []).filter((group) => group.enabled);
   const visibleGenes = visibleGroups.flatMap((group) =>
@@ -242,15 +244,20 @@ function overlayTileUrl(
     requestUrl.searchParams.append("color", category.color);
     requestUrl.searchParams.append("size", String(category.size));
   }
+  if (ringRadius !== undefined) {
+    requestUrl.searchParams.set("effect", "ring");
+    requestUrl.searchParams.set("ring_radius", String(ringRadius));
+  }
   return requestUrl.toString();
 }
 
 function overlayTileStateKey(
   overlay: OverlayLayerSpec,
   state: OverlayViewState | undefined,
-  levelCount: number
+  levelCount: number,
+  ringRadius?: number
 ): string {
-  return overlayTileUrl(overlay, state, levelCount, [0, 0, 0]) ?? `${overlay.overlay_id}:empty`;
+  return overlayTileUrl(overlay, state, levelCount, [0, 0, 0], ringRadius) ?? `${overlay.overlay_id}:empty`;
 }
 
 function vectorStyle(
@@ -1558,39 +1565,42 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight]);
 
   useEffect(() => {
-    const pulsingLayers = new Map(pulsingOverlayGroups.map(({ overlayId, groupId }) => [
-      pulsingOverlayKey(overlayId, groupId),
-      overlayKey(overlayId)
-    ]));
+    const pulsingLayers = new Map(pulsingOverlayGroups.flatMap(({ overlayId, groupId }) =>
+      PULSE_RING_RADII.map((_, ringIndex) => [
+        pulsingOverlayKey(overlayId, groupId, ringIndex),
+        { settingKey: overlayKey(overlayId), ringIndex }
+      ] as const)
+    ));
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     let animationFrame = 0;
     for (const [key, setting] of Object.entries(layerSettings)) {
       const layer = layersRef.current.get(key);
       layer?.setVisible(setting.visible);
-    }
-    for (const { overlayId, groupId } of pulsingOverlayGroups) {
-      const group = overlayViewStates[overlayId]?.groups.find((item) => item.id === groupId);
-      layersRef.current.get(pulsingOverlayKey(overlayId, groupId))?.setVisible(Boolean(
-        layerSettings[overlayKey(overlayId)]?.visible &&
-        group?.enabled &&
-        group.genes.some((gene) => gene.enabled)
-      ));
-    }
-    function applyOpacities(timestamp: number): void {
-      const pulseOpacity = reducedMotion || pulsingLayers.size === 0
-        ? 1
-        : .58 + .42 * (.5 + .5 * Math.sin(timestamp / 360));
-      for (const [key, setting] of Object.entries(layerSettings)) {
-        const layer = layersRef.current.get(key);
-        if (!layer) continue;
+      if (layer) {
         const focusOpacity = emphasizedGroupId && key !== groupKey(emphasizedGroupId) ? .16 : 1;
         layer.setOpacity(setting.opacity * focusOpacity);
       }
-      for (const [key, settingKey] of pulsingLayers) {
+    }
+    for (const { overlayId, groupId } of pulsingOverlayGroups) {
+      const group = overlayViewStates[overlayId]?.groups.find((item) => item.id === groupId);
+      for (const [ringIndex] of PULSE_RING_RADII.entries()) {
+        layersRef.current.get(pulsingOverlayKey(overlayId, groupId, ringIndex))?.setVisible(Boolean(
+          layerSettings[overlayKey(overlayId)]?.visible &&
+          group?.enabled &&
+          group.genes.some((gene) => gene.enabled)
+        ));
+      }
+    }
+    function applyOpacities(timestamp: number): void {
+      const pulsePosition = (timestamp % 1800) / 1800 * (PULSE_RING_RADII.length + 1) - 1;
+      for (const [key, { settingKey, ringIndex }] of pulsingLayers) {
         const layer = layersRef.current.get(key);
         const setting = layerSettings[settingKey];
         if (layer && setting) {
           const focusOpacity = emphasizedGroupId ? .16 : 1;
+          const pulseOpacity = reducedMotion
+            ? ringIndex === 1 ? .65 : 0
+            : Math.max(0, 1 - Math.abs(ringIndex - pulsePosition));
           layer.setOpacity(setting.opacity * focusOpacity * pulseOpacity);
         }
       }
@@ -1624,49 +1634,48 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       if (!source) continue;
       const state = overlayViewStates[overlay.overlay_id];
       const pulsingGroupIds = pulsingByOverlay.get(overlay.overlay_id) ?? new Set<string>();
-      const baseState = state
-        ? { ...state, groups: state.groups.filter((group) => !pulsingGroupIds.has(group.id)) }
-        : state;
       source.setTileUrlFunction(
-        (coordinate) => overlayTileUrl(overlay, baseState, levelCount, coordinate),
-        overlayTileStateKey(overlay, baseState, levelCount)
+        (coordinate) => overlayTileUrl(overlay, state, levelCount, coordinate),
+        overlayTileStateKey(overlay, state, levelCount)
       );
       if (!overlay.category_tile_url) continue;
       for (const groupId of pulsingGroupIds) {
         const group = state?.groups.find((item) => item.id === groupId);
         if (!group) continue;
-        const key = pulsingOverlayKey(overlay.overlay_id, groupId);
-        desiredPulseKeys.add(key);
-        let pulseLayer = layersRef.current.get(key);
-        if (!(pulseLayer instanceof TileLayer)) {
-          pulseLayer = new TileLayer({
-            source: new TileImage({
-              projection: mapProjection,
-              tileGrid: new TileGrid({
-                extent,
-                origin: [xmin, -ymin],
-                resolutions: viewResolutions(levelCount),
-                tileSize
+        for (const [ringIndex, ringRadius] of PULSE_RING_RADII.entries()) {
+          const key = pulsingOverlayKey(overlay.overlay_id, groupId, ringIndex);
+          desiredPulseKeys.add(key);
+          let pulseLayer = layersRef.current.get(key);
+          if (!(pulseLayer instanceof TileLayer)) {
+            pulseLayer = new TileLayer({
+              source: new TileImage({
+                projection: mapProjection,
+                tileGrid: new TileGrid({
+                  extent,
+                  origin: [xmin, -ymin],
+                  resolutions: viewResolutions(levelCount),
+                  tileSize
+                }),
+                transition: 0,
+                wrapX: false
               }),
-              transition: 0,
-              wrapX: false
-            }),
-            zIndex: 30
-          });
-          layersRef.current.set(key, pulseLayer);
-          map.addLayer(pulseLayer);
+              zIndex: 30 + ringIndex
+            });
+            layersRef.current.set(key, pulseLayer);
+            map.addLayer(pulseLayer);
+          }
+          const pulseSource = pulseLayer.getSource();
+          const pulseState = { groups: [group] };
+          pulseSource?.setTileUrlFunction(
+            (coordinate) => overlayTileUrl(overlay, pulseState, levelCount, coordinate, ringRadius),
+            overlayTileStateKey(overlay, pulseState, levelCount, ringRadius)
+          );
+          pulseLayer.setVisible(Boolean(
+            layerSettings[overlayKey(overlay.overlay_id)]?.visible &&
+            group.enabled &&
+            group.genes.some((gene) => gene.enabled)
+          ));
         }
-        const pulseSource = pulseLayer.getSource();
-        const pulseState = { groups: [group] };
-        pulseSource?.setTileUrlFunction(
-          (coordinate) => overlayTileUrl(overlay, pulseState, levelCount, coordinate),
-          overlayTileStateKey(overlay, pulseState, levelCount)
-        );
-        pulseLayer.setVisible(Boolean(
-          layerSettings[overlayKey(overlay.overlay_id)]?.visible &&
-          group.enabled &&
-          group.genes.some((gene) => gene.enabled)
-        ));
       }
     }
     for (const [key, layer] of layersRef.current) {

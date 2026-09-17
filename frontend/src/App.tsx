@@ -347,7 +347,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     error: boolean;
   }>({ pending: false, message: null, error: false });
   const [selections, setSelections] = useState<SelectedAnnotation[]>([]);
-  const [tableOpen, setTableOpen] = useState(() => !window.matchMedia("(max-width: 620px)").matches);
+  const [tableOpen, setTableOpen] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
   const [importState, setImportState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
@@ -2559,8 +2559,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             bulkSelectMode={bulkSelectMode}
             onToggleOpen={() => setTableOpen(!tableOpen)}
             onActivate={(groupId) => {
+              if (groupId === activeDocument.spec.group_id && tableOpen) {
+                setTableOpen(false);
+                return;
+              }
               setActiveGroupId(groupId);
-              if (!tableOpen) setTableOpen(true);
+              setTableOpen(true);
             }}
             onToggleBulk={() => {
               const activate = !bulkSelectMode;

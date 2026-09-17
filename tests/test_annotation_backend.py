@@ -636,6 +636,21 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
     )
     small_pixels = np.asarray(Image.open(io.BytesIO(small_tile.content)))
     assert np.count_nonzero(small_pixels[..., 3]) < np.count_nonzero(pixels[..., 3])
+    ring_tile = client.get(
+        "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png",
+        params={
+            "gene": "EPCAM",
+            "color": "#12ab34",
+            "size": "4",
+            "effect": "ring",
+            "ring_radius": "9",
+        },
+    )
+    ring_pixels = np.asarray(Image.open(io.BytesIO(ring_tile.content)))
+    assert ring_tile.status_code == 200
+    assert ring_pixels[10, 20, 3] == 0
+    assert ring_pixels[..., 3].max() > 0
+    assert ring_tile.headers["etag"] != tile.headers["etag"]
 
     boundary_params = {"gene": "ACTB", "color": "#12ab34", "size": "10"}
     boundary_left = client.get(

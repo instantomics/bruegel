@@ -1775,6 +1775,8 @@ def create_annotation_app(
         genes: list[str],
         colors: list[str],
         sizes: list[float],
+        effect: Literal["dot", "ring"],
+        ring_radius: float,
     ) -> Response:
         overlay = _categorical_overlay(project, overlay_id)
         selection = _category_selection(genes, colors, sizes)
@@ -1788,6 +1790,9 @@ def create_annotation_app(
                 category_selection_cache.popitem(last=False)
         else:
             category_selection_cache.move_to_end(key)
+        rendering_effect = {"effect": effect}
+        if effect == "ring":
+            rendering_effect["ring_radius"] = ring_radius
         etag = _asset_etag(
             overlay.path,
             {
@@ -1796,6 +1801,7 @@ def create_annotation_app(
                 "selectors": _overlay_selectors(overlay),
                 "selection": selection,
                 "tile": [z, x, y],
+                **rendering_effect,
             },
         )
         if _etag_matches(request, etag):
@@ -1804,6 +1810,8 @@ def create_annotation_app(
             *loaded,
             colors={gene: color for gene, color, _ in selection},
             sizes={gene: size for gene, _, size in selection},
+            effect=effect,
+            ring_radius=ring_radius,
             dimensions=_project_dimensions(project),
             z=z,
             x=x,
@@ -1877,6 +1885,8 @@ def create_annotation_app(
         gene: Annotated[list[str] | None, Query()] = None,
         color: Annotated[list[str] | None, Query()] = None,
         size: Annotated[list[float] | None, Query()] = None,
+        effect: Literal["dot", "ring"] = "dot",
+        ring_radius: float = Query(default=6, ge=2, le=20),
     ) -> Response:
         return category_tile_response(
             _project(catalog, project_id),
@@ -1888,6 +1898,8 @@ def create_annotation_app(
             gene or [],
             color or [],
             size or [],
+            effect,
+            ring_radius,
         )
 
     @app.post(
@@ -1999,6 +2011,8 @@ def create_annotation_app(
         gene: Annotated[list[str] | None, Query()] = None,
         color: Annotated[list[str] | None, Query()] = None,
         size: Annotated[list[float] | None, Query()] = None,
+        effect: Literal["dot", "ring"] = "dot",
+        ring_radius: float = Query(default=6, ge=2, le=20),
     ) -> Response:
         return category_tile_response(
             _direct_project(descriptor, app.state.view_roots),
@@ -2010,6 +2024,8 @@ def create_annotation_app(
             gene or [],
             color or [],
             size or [],
+            effect,
+            ring_radius,
         )
 
     @app.get(
@@ -3180,6 +3196,8 @@ def _render_categorical_overlay_tile(
     *,
     colors: dict[str, str],
     sizes: dict[str, float],
+    effect: Literal["dot", "ring"],
+    ring_radius: float,
     dimensions: tuple[int, int, list[list[int]]],
     z: int,
     x: int,
@@ -3198,7 +3216,8 @@ def _render_categorical_overlay_tile(
     if z >= max(0, max_zoom - 5):
         xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
         ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
-        margin = max(max(sizes.values()), 0.5 * scale)
+        effect_margin = ring_radius * scale if effect == "ring" else 0
+        margin = max(max(sizes.values()) + effect_margin, 0.5 * scale)
         left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
         selected = (
             np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
@@ -3212,7 +3231,13 @@ def _render_categorical_overlay_tile(
             category = str(values[index])
             color = rgb_colors[category]
             radius = max(0.5, sizes[category] / scale)
-            draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(*color, 210))
+            bounds = (px - radius, py - radius, px + radius, py + radius)
+            if effect == "ring":
+                radius += ring_radius
+                bounds = (px - radius, py - radius, px + radius, py + radius)
+                draw.ellipse(bounds, outline=(*color, 230), width=2)
+            else:
+                draw.ellipse(bounds, fill=(*color, 210))
     output = io.BytesIO()
     canvas.save(output, format="PNG", optimize=True)
     return output.getvalue()

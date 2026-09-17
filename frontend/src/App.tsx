@@ -1525,10 +1525,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const onlySelectedProfileCellId = selectedProfileCellIds.size === 1
     ? [...selectedProfileCellIds][0]
     : null;
-  const selectedStandaloneNucleusCount = selections.filter((item) =>
+  const selectedProfileNucleusCount = selections.filter((item) =>
     item.groupId === profileDocument?.spec.group_id &&
-    item.properties.annotation_kind === "Nucleus" &&
-    !item.properties.parent_cell_id
+    item.properties.annotation_kind === "Nucleus"
   ).length;
   const canEditProfile = Boolean(
     profileDocument?.spec.editable && profileDocument.status !== "conflict"
@@ -1547,7 +1546,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const canIncludeSelectedNuclei = Boolean(
     canEditProfile &&
     onlySelectedProfileCellId &&
-    selectedStandaloneNucleusCount > 0
+    selectedProfileNucleusCount > 0
   );
   const canExpandFocusedCell = Boolean(
     canEditProfile &&
@@ -2030,12 +2029,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="cell" />From nucleus</Button>
                     <Button
                       disabled={!canIncludeSelectedNuclei}
-                      title="Select one cell and at least one standalone nucleus to expand the cell around them"
+                      title="Expand one selected cell to include its linked or separately selected nuclei"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.includeSelectedNuclei();
                       }}
-                    ><ToolIcon name="include" />Include nuclei</Button>
+                    ><ToolIcon name="include" />Include</Button>
                     <Button
                       disabled={!canExpandFocusedCell}
                       title="Select one cell to grow it outward by 5 pixels without crossing cells or empty regions"
@@ -2043,7 +2042,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.expandFocusedCell();
                       }}
-                    ><ToolIcon name="expand" />Grow 5 px</Button>
+                    ><ToolIcon name="expand" />Grow</Button>
                     <Button
                       active={expandToGapMode}
                       disabled={!canExpandFocusedCell}
@@ -2054,7 +2053,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                         setOperationError(null);
                       }}
-                    ><ToolIcon name="expand" />Fill cell gap</Button>
+                    ><ToolIcon name="expand" />Fill</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
                       title="Select at least two cells; merge them while the focused cell keeps its identity and type"
@@ -2062,7 +2061,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("union");
                       }}
-                    ><ToolIcon name="union" />Merge selected</Button>
+                    ><ToolIcon name="union" />Merge</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
                       title="Select at least two cells; subtract every other selected cell from the focused cell"
@@ -2070,7 +2069,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("difference");
                       }}
-                    ><ToolIcon name="subtract" />Subtract selected</Button>
+                    ><ToolIcon name="subtract" />Subtract</Button>
                   </div>
                 </div>
 
@@ -2084,7 +2083,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.removeFocusedOverlaps();
                       }}
-                    ><ToolIcon name="trim" />Trim overlaps</Button>
+                    ><ToolIcon name="trim" />Trim</Button>
                     <Button
                       active={splitNucleusMode}
                       disabled={!selectedSplittableBoundary}
@@ -2101,19 +2100,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area to add to it"
                       onClick={() => toggleProfilePolygonOperation("union")}
-                    ><ToolIcon name="union" />Add drawn area</Button>
+                    ><ToolIcon name="union" />Add</Button>
                     <Button
                       active={polygonOperation === "intersection"}
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area whose overlap should be kept"
                       onClick={() => toggleProfilePolygonOperation("intersection")}
-                    ><ToolIcon name="trim" />Keep drawn overlap</Button>
+                    ><ToolIcon name="trim" />Intersect</Button>
                     <Button
                       active={polygonOperation === "difference"}
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area to cut out of it"
                       onClick={() => toggleProfilePolygonOperation("difference")}
-                    ><ToolIcon name="subtract" />Cut drawn area</Button>
+                    ><ToolIcon name="subtract" />Cut</Button>
                     <Button
                       active={vertexDeleteMode}
                       disabled={!selectedEditablePolygon}
@@ -2135,7 +2134,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.deleteSelected();
                       }}
-                    >Delete selected</Button>
+                    >Delete</Button>
                     <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
                       <ToolIcon name="undo" />Undo
                     </Button>

@@ -1,10 +1,15 @@
 import { describe, expect, it } from "vitest";
 import type polygonClipping from "polygon-clipping";
-import { combinePolygonCoordinates, enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
+import {
+  combinePolygonCoordinates,
+  enclosedRegionAtPoint,
+  growPolygonCoordinates,
+  splitPolygonCoordinates
+} from "./geometryOperations";
 
 const square: polygonClipping.MultiPolygon = [[[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]]];
 
-describe("staged nucleus splitting", () => {
+describe("staged boundary splitting", () => {
   it("splits a polygon with a crossing line", () => {
     const result = splitPolygonCoordinates(square, [[[-1, 5], [11, 5]]]);
     expect(result).toHaveLength(2);
@@ -28,6 +33,11 @@ describe("staged nucleus splitting", () => {
       rectangle(20, 20, 30, 30)[0]
     ];
     expect(splitPolygonCoordinates(multipart, [[[-1, 12], [31, 12]]], 0.1)).toEqual([]);
+  });
+
+  it("accepts a multi-vertex cut path", () => {
+    const result = splitPolygonCoordinates(square, [[[-1, 7], [5, 7], [5, 3], [11, 3]]]);
+    expect(result).toHaveLength(2);
   });
 });
 
@@ -68,5 +78,27 @@ describe("selected cell operations", () => {
 
   it("keeps a disconnected nucleus separate so inclusion can reject it", () => {
     expect(combinePolygonCoordinates(square, [rectangle(20, 0, 25, 5)], "union")).toHaveLength(2);
+  });
+});
+
+describe("cell growth", () => {
+  it("grows one step without crossing cells or the project boundary", () => {
+    const result = growPolygonCoordinates(
+      rectangle(2, 2, 4, 4),
+      [rectangle(5, 0, 8, 8)],
+      [0, 0, 10, 10],
+      2
+    );
+    const xs = result.flatMap((polygon) => polygon.flatMap((ring) => ring.map(([x]) => x)));
+    const ys = result.flatMap((polygon) => polygon.flatMap((ring) => ring.map(([, y]) => y)));
+    expect(Math.min(...xs)).toBe(0);
+    expect(Math.max(...xs)).toBe(5);
+    expect(Math.min(...ys)).toBe(0);
+    expect(Math.max(...ys)).toBe(6);
+  });
+
+  it("preserves existing overlap instead of trimming the original cell", () => {
+    const result = growPolygonCoordinates(square, [rectangle(8, 0, 12, 10)], [-5, -5, 15, 15], 2);
+    expect(combinePolygonCoordinates(square, [result], "difference")).toEqual([]);
   });
 });

@@ -946,7 +946,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
-        selection?.properties.annotation_kind === "Nucleus"
+        ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind))
       ) {
         event.preventDefault();
         setSplitNucleusMode(true);
@@ -1482,6 +1482,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
+  const selectedSplittableBoundary = selectedEditablePolygon &&
+    ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind));
   const canCreateCellFromNucleus = Boolean(
     selectedEditableNucleus &&
     selection?.groupId === profileDocument?.spec.group_id &&
@@ -1510,10 +1512,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const onlySelectedProfileCellId = selectedProfileCellIds.size === 1
     ? [...selectedProfileCellIds][0]
     : null;
-  const selectedAdjacentNucleusCount = selections.filter((item) =>
+  const selectedNucleusCount = selections.filter((item) =>
     item.groupId === profileDocument?.spec.group_id &&
-    item.properties.annotation_kind === "Nucleus" &&
-    String(item.properties.parent_cell_id ?? "") !== onlySelectedProfileCellId
+    item.properties.annotation_kind === "Nucleus"
   ).length;
   const focusedProfileCellId = selection && selection.groupId === profileDocument?.spec.group_id
     ? selection.properties.annotation_kind === "Cell"
@@ -1533,7 +1534,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     profileDocument?.spec.editable &&
     profileDocument.status !== "conflict" &&
     onlySelectedProfileCellId &&
-    selectedAdjacentNucleusCount > 0
+    selectedNucleusCount > 0
+  );
+  const canExpandFocusedCell = Boolean(
+    profileDocument?.spec.editable &&
+    profileDocument.status !== "conflict" &&
+    focusedProfileCellId
   );
   const canRemoveFocusedOverlaps = Boolean(
     profileDocument?.spec.editable &&
@@ -1594,7 +1600,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           }
       : {};
   const activeToolHint = splitNucleusMode
-    ? "Draw cuts across the focused nucleus. Backspace removes the latest cut; Enter applies the split."
+    ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path. Backspace removes the latest path; Enter applies the split."
     : polygonOperation
       ? `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
       : fillEmptyRegionType
@@ -1964,12 +1970,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ><ToolIcon name="cell" />Create cell</Button>
                 <Button
                   disabled={!canIncludeSelectedNuclei}
-                  title="Expand the selected cell to include touching selected editable nuclei"
+                  title="Expand the selected cell to include its selected editable nuclei"
                   onClick={() => {
                     cancelActiveTool();
                     mapEditorRef.current?.includeSelectedNuclei();
                   }}
                 ><ToolIcon name="include" />Include nucleus</Button>
+                <Button
+                  disabled={!canExpandFocusedCell}
+                  title="Grow the focused cell outward by 5 pixels without crossing other cells or empty regions"
+                  onClick={() => {
+                    cancelActiveTool();
+                    mapEditorRef.current?.expandFocusedCell();
+                  }}
+                ><ToolIcon name="expand" />Expand</Button>
                 <Button
                   disabled={!canRemoveFocusedOverlaps}
                   title="Trim overlapping editable boundaries from the focused cell, nucleus, or empty region, preserving paired cell/nucleus boundaries"
@@ -1996,15 +2010,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ><ToolIcon name="subtract" />Subtract cells</Button>
                 <Button
                   active={splitNucleusMode}
-                  disabled={!selectedEditableNucleus}
-                  title="Split the focused nucleus with staged cut lines (S)"
+                  disabled={!selectedSplittableBoundary}
+                  title="Split the focused cell or nucleus with staged multi-point cut paths (S)"
                   aria-keyshortcuts="S"
                   onClick={() => {
                     setSplitNucleusMode(!splitNucleusMode);
                     setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
                     setPolygonOperation(null); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                   }}
-                ><ToolIcon name="split" />Split nucleus</Button>
+                ><ToolIcon name="split" />Split</Button>
                 <span className="profile-tool-divider" />
                 <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
                   <ToolIcon name="undo" />Undo
@@ -2216,7 +2230,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               <div className="vertex-help tool-guidance" role="status">
                 <span>{activeToolHint}</span>
                 <div>
-                  {splitNucleusMode && <Button onClick={() => mapEditorRef.current?.undoLastSplitCut()}>Undo cut</Button>}
+                  {splitNucleusMode && <Button onClick={() => mapEditorRef.current?.undoLastSplitCut()}>Undo path</Button>}
                   <Button onClick={cancelActiveTool}>Cancel <kbd>Esc</kbd></Button>
                 </div>
               </div>
@@ -2828,7 +2842,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "focus" | "include" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -2845,6 +2859,7 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
     focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
     include: "M3 6h8v8H3Zm7 2h7v7h-7Zm3.5 1.5v4m-2-2h4",
+    expand: "M7 7 3 3m0 0v4m0-4h4m6 4 4-4m0 0v4m0-4h-4M7 13l-4 4m0 0v-4m0 4h4m6-4 4 4m0 0v-4m0 4h-4",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
     pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
     trim: "M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5",
@@ -3203,8 +3218,8 @@ function ProfileInspector({
           <div className="profile-geometry-tools">
             <span>Focused polygon</span>
             <Button active={vertexDeleteMode} onClick={onVertexDelete}>Delete vertex</Button>
-            {focused?.properties.annotation_kind === "Nucleus" && (
-              <Button active={splitNucleusMode} onClick={onSplitNucleus}>Split nucleus <kbd>S</kbd></Button>
+            {["Cell", "Nucleus"].includes(String(focused?.properties.annotation_kind)) && (
+              <Button active={splitNucleusMode} onClick={onSplitNucleus}>Split <kbd>S</kbd></Button>
             )}
             {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
               <Button key={operation} active={polygonOperation === operation} onClick={() => onPolygonOperation(operation)}>

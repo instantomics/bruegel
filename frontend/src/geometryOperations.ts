@@ -47,6 +47,47 @@ function cutCorridor(coordinates: number[][], halfWidth: number): polygonClippin
   return unionPolygons(polygons);
 }
 
+function circle(x: number, y: number, radius: number, segments = 16): polygonClipping.MultiPolygon {
+  const ring: polygonClipping.Ring = Array.from({ length: segments }, (_, index) => {
+    const angle = 2 * Math.PI * index / segments;
+    return [x + Math.cos(angle) * radius, y + Math.sin(angle) * radius] as [number, number];
+  });
+  ring.push([...ring[0]]);
+  return [[ring]];
+}
+
+function bufferedPolygon(
+  subject: polygonClipping.MultiPolygon,
+  distance: number
+): polygonClipping.MultiPolygon {
+  const additions: polygonClipping.MultiPolygon[] = [subject];
+  for (const polygon of subject) {
+    for (const ring of polygon) {
+      additions.push(cutCorridor(ring, distance));
+      for (const [x, y] of ring) additions.push(circle(x, y, distance));
+    }
+  }
+  return unionPolygons(additions);
+}
+
+export function growPolygonCoordinates(
+  subject: polygonClipping.MultiPolygon,
+  obstacles: polygonClipping.MultiPolygon[],
+  extent: [number, number, number, number],
+  distance: number
+): polygonClipping.MultiPolygon {
+  if (!(distance > 0)) throw new Error("Growth distance must be positive.");
+  const [xmin, ymin, xmax, ymax] = extent;
+  const project: polygonClipping.MultiPolygon = [[[
+    [xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax], [xmin, ymin]
+  ]]];
+  const buffered = bufferedPolygon(subject, distance);
+  const available = obstacles.length > 0
+    ? polygonClipping.difference(buffered, unionPolygons(obstacles))
+    : buffered;
+  return polygonClipping.intersection(project, polygonClipping.union(subject, available));
+}
+
 export function splitPolygonCoordinates(
   subject: polygonClipping.MultiPolygon,
   lines: number[][][],

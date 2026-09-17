@@ -23,7 +23,12 @@ import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
-import { combinePolygonCoordinates, enclosedRegionAtPoint, splitPolygonCoordinates } from "./geometryOperations";
+import {
+  combinePolygonCoordinates,
+  enclosedRegionAtPoint,
+  growPolygonCoordinates,
+  splitPolygonCoordinates
+} from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
 import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics";
 import { cellDensityColor } from "./cellViewSemantics";
@@ -90,6 +95,7 @@ export interface MapEditorHandle {
   combineSelectedCells: (operation: "union" | "difference") => void;
   createCellFromFocusedNucleus: () => void;
   includeSelectedNuclei: () => void;
+  expandFocusedCell: () => void;
   removeFocusedOverlaps: () => void;
   deleteSelected: () => void;
   updateSelectedProperty: (
@@ -883,13 +889,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         return;
       }
       const subject = cells[0];
-      const subjectId = featureIdentifier(subject);
       const nuclei = selected.filter((feature) =>
-        feature.get("annotation_kind") === "Nucleus" &&
-        String(feature.get("parent_cell_id") ?? "") !== subjectId
+        feature.get("annotation_kind") === "Nucleus"
       );
       if (nuclei.length === 0) {
-        onOperationErrorRef.current("Select at least one editable nucleus that is not already inside this cell.");
+        onOperationErrorRef.current("Select the cell with at least one editable nucleus to include.");
         return;
       }
       const subjectGeometry = subject.getGeometry();
@@ -916,6 +920,51 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       } catch (error) {
         onOperationErrorRef.current(
           error instanceof Error ? error.message : "The nucleus could not be included in the cell."
+        );
+      }
+    },
+    expandFocusedCell() {
+      if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+      const source = sourcesRef.current.get(profileGroupId);
+      const subject = focusedProfileCell();
+      const subjectGeometry = subject?.getGeometry();
+      const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
+      if (!source || !subject || !subjectCoordinates) {
+        onOperationErrorRef.current("Focus an editable cell before expanding it.");
+        return;
+      }
+      const obstacles = source.getFeatures().flatMap((feature) => {
+        if (
+          feature === subject ||
+          !["Cell", "Empty"].includes(String(feature.get("annotation_kind")))
+        ) return [];
+        const geometry = feature.getGeometry();
+        const coordinates = geometry ? polygonCoordinates(geometry) : null;
+        return coordinates ? [coordinates] : [];
+      });
+      const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+      try {
+        const result = growPolygonCoordinates(
+          subjectCoordinates,
+          obstacles,
+          [xmin, -ymax, xmax, -ymin],
+          5
+        );
+        if (result.length === 0) {
+          onOperationErrorRef.current("The cell could not be expanded within the project boundary.");
+          return;
+        }
+        subject.setGeometry(
+          result.length === 1
+            ? new OlPolygon(result[0] as number[][][])
+            : new OlMultiPolygon(result as number[][][][])
+        );
+        focusedFeatureRef.current = subject;
+        onOperationErrorRef.current(null);
+        emitGroup(profileGroupId, true);
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The cell could not be expanded."
         );
       }
     },
@@ -1710,7 +1759,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       !map ||
       !splitNucleusMode ||
       !selected ||
-      selected.get("annotation_kind") !== "Nucleus" ||
+      !["Cell", "Nucleus"].includes(String(selected.get("annotation_kind"))) ||
       !source ||
       !groupIsEditable(groupId) ||
       !subject ||
@@ -1728,7 +1777,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       }),
       zIndex: 50
     });
-    const draw = new Draw({ source: cuts, type: "LineString", maxPoints: 2 });
+    const draw = new Draw({ source: cuts, type: "LineString" });
     const select = selectRef.current;
     select?.setActive(false);
     onOperationErrorRef.current(null);
@@ -1755,13 +1804,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         return geometry instanceof OlLineString ? [geometry.getCoordinates()] : [];
       });
       if (!subjectCoordinates || lines.length === 0) {
-        onOperationErrorRef.current("Draw at least one cut line across the nucleus.");
+        onOperationErrorRef.current("Draw at least one cut path across the focused boundary.");
         return;
       }
       try {
         const result = splitPolygonCoordinates(subjectCoordinates, lines);
         if (result.length < 2) {
-          onOperationErrorRef.current("The cut lines must cross the nucleus and divide it into at least two pieces.");
+          onOperationErrorRef.current("The cut paths must cross the boundary and divide it into at least two pieces.");
           return;
         }
         const properties = normalizeProperties(splitSubject);
@@ -1783,7 +1832,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         onSplitCompleteRef.current();
       } catch (error) {
         onOperationErrorRef.current(
-          error instanceof Error ? error.message : "The nucleus split failed."
+          error instanceof Error ? error.message : "The boundary split failed."
         );
       }
     }

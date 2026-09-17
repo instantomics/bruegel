@@ -272,10 +272,12 @@ function vectorStyle(
     const styleKey = `${color}:${profile ? String(kind) : "generic"}`;
     let style = styles.get(styleKey);
     if (!style) {
+      const strokeWidth = profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7;
       style = new Style({
         stroke: new Stroke({
           color,
-          width: profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7,
+          width: strokeWidth,
+          offset: profile && kind === "Cell" ? strokeWidth / 2 : undefined,
           lineDash: profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
         fill: new Fill({ color: `${color}${emphasized && kind === "Cell" ? "b8" : "24"}` }),

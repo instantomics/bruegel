@@ -68,6 +68,7 @@ _CATEGORY_INDEX_CACHE_SIZE = 8
 _CATEGORY_SELECTION_CACHE_SIZE = 16
 _TRANSCRIPT_OVERLAY_CACHE_SIZE = 4
 _FEATURE_CACHE_SIZE = 32
+_RENDERED_POINT_TILE_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_SELECTED_CATEGORIES = 64
 _MAX_NUCLEUS_PROPOSAL_SELECTION = 10_000
 _NUCLEUS_PROPOSAL_OVERLAP_FRACTION = 0.5
@@ -1113,6 +1114,31 @@ def create_annotation_app(
     feature_cache: OrderedDict[
         tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
     ] = OrderedDict()
+    rendered_point_tile_cache: OrderedDict[str, bytes] = OrderedDict()
+    rendered_point_tile_cache_bytes = 0
+    rendered_point_tile_cache_lock = threading.Lock()
+
+    def cached_rendered_point_tile(key: str) -> bytes | None:
+        with rendered_point_tile_cache_lock:
+            tile = rendered_point_tile_cache.get(key)
+            if tile is not None:
+                rendered_point_tile_cache.move_to_end(key)
+            return tile
+
+    def cache_rendered_point_tile(key: str, tile: bytes) -> None:
+        nonlocal rendered_point_tile_cache_bytes
+        if len(tile) > _RENDERED_POINT_TILE_CACHE_BYTES:
+            return
+        with rendered_point_tile_cache_lock:
+            previous = rendered_point_tile_cache.pop(key, None)
+            if previous is not None:
+                rendered_point_tile_cache_bytes -= len(previous)
+            rendered_point_tile_cache[key] = tile
+            rendered_point_tile_cache_bytes += len(tile)
+            while rendered_point_tile_cache_bytes > _RENDERED_POINT_TILE_CACHE_BYTES:
+                _, evicted = rendered_point_tile_cache.popitem(last=False)
+                rendered_point_tile_cache_bytes -= len(evicted)
+
     app = FastAPI(title="Bruegel annotations", version="1")
     app.add_middleware(
         TrustedHostMiddleware,
@@ -1631,8 +1657,13 @@ def create_annotation_app(
         )
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-        dimensions = _project_dimensions(project)
-        tile = _render_overlay_tile(*loaded, dimensions=dimensions, z=z, x=x, y=y)
+        cache_key = f"{project.project_id}:{etag}"
+        tile = cached_rendered_point_tile(cache_key)
+        if tile is None:
+            dimensions = _project_dimensions(project)
+            tile = _render_overlay_tile(*loaded, dimensions=dimensions, z=z, x=x, y=y)
+            if tile is not None:
+                cache_rendered_point_tile(cache_key, tile)
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
         return Response(
@@ -1679,7 +1710,14 @@ def create_annotation_app(
         )
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-        tile = _render_overlay_tile(*loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y)
+        cache_key = f"{project.project_id}:{etag}"
+        tile = cached_rendered_point_tile(cache_key)
+        if tile is None:
+            tile = _render_overlay_tile(
+                *loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y
+            )
+            if tile is not None:
+                cache_rendered_point_tile(cache_key, tile)
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
         return Response(
@@ -1806,17 +1844,22 @@ def create_annotation_app(
         )
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-        tile = _render_categorical_overlay_tile(
-            *loaded,
-            colors={gene: color for gene, color, _ in selection},
-            sizes={gene: size for gene, _, size in selection},
-            effect=effect,
-            ring_radius=ring_radius,
-            dimensions=_project_dimensions(project),
-            z=z,
-            x=x,
-            y=y,
-        )
+        cache_key = f"{project.project_id}:{etag}"
+        tile = cached_rendered_point_tile(cache_key)
+        if tile is None:
+            tile = _render_categorical_overlay_tile(
+                *loaded,
+                colors={gene: color for gene, color, _ in selection},
+                sizes={gene: size for gene, _, size in selection},
+                effect=effect,
+                ring_radius=ring_radius,
+                dimensions=_project_dimensions(project),
+                z=z,
+                x=x,
+                y=y,
+            )
+            if tile is not None:
+                cache_rendered_point_tile(cache_key, tile)
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
         return Response(

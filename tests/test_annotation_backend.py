@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow as pa
@@ -14,6 +15,7 @@ from fastapi.testclient import TestClient
 from PIL import Image
 from shapely.geometry import shape
 
+from bruegel import annotation_server
 from bruegel.annotation_projects import ManifestError, discover_annotation_projects
 from bruegel.annotation_server import _load_overlay, create_annotation_app
 from bruegel.annotations import normalize_polygon_annotations
@@ -691,6 +693,43 @@ def test_categorical_overlay_search_and_tile(project_client: tuple[TestClient, P
         ],
     )
     assert many_genes.status_code == 200
+
+
+def test_point_tile_rendering_is_cached(
+    project_client: tuple[TestClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, _ = project_client
+    render_counts = {"numeric": 0, "categorical": 0}
+    render_numeric = annotation_server._render_overlay_tile
+    render_categorical = annotation_server._render_categorical_overlay_tile
+
+    def counted_numeric(*args: Any, **kwargs: Any) -> bytes | None:
+        render_counts["numeric"] += 1
+        return render_numeric(*args, **kwargs)
+
+    def counted_categorical(*args: Any, **kwargs: Any) -> bytes | None:
+        render_counts["categorical"] += 1
+        return render_categorical(*args, **kwargs)
+
+    monkeypatch.setattr(annotation_server, "_render_overlay_tile", counted_numeric)
+    monkeypatch.setattr(
+        annotation_server, "_render_categorical_overlay_tile", counted_categorical
+    )
+
+    numeric_url = "/api/v1/annotations/sample/overlays/score/1/0/0.png"
+    categorical_url = "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png"
+    categorical_params = {"gene": "EPCAM", "color": "#12ab34", "size": "4"}
+    numeric_responses = [client.get(numeric_url), client.get(numeric_url)]
+    categorical_responses = [
+        client.get(categorical_url, params=categorical_params),
+        client.get(categorical_url, params=categorical_params),
+    ]
+
+    assert all(response.status_code == 200 for response in numeric_responses)
+    assert all(response.status_code == 200 for response in categorical_responses)
+    assert numeric_responses[0].content == numeric_responses[1].content
+    assert categorical_responses[0].content == categorical_responses[1].content
+    assert render_counts == {"numeric": 1, "categorical": 1}
 
 
 def test_transcript_enrichment_compares_polygon_with_annotation_or_field(

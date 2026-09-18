@@ -3535,6 +3535,53 @@ function AnnotationTable({
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState("");
   const [cellTypeFilter, setCellTypeFilter] = useState("");
+  const tabHeader = (
+    <header className="annotation-table-tabs">
+      <div className="annotation-table-tablist" role="tablist" aria-label="Vector groups">
+        {documents.map((item) => {
+          const active = item.spec.group_id === document.spec.group_id;
+          const selectedCount = selections.filter(
+            (selection) => selection.groupId === item.spec.group_id
+          ).length;
+          return (
+            <button
+              id={`annotation-table-tab-${item.spec.group_id}`}
+              type="button"
+              role="tab"
+              aria-selected={active}
+              aria-controls={active && open ? "annotation-table-content" : undefined}
+              className={active ? "active" : ""}
+              onClick={() => onActivate(item.spec.group_id)}
+              key={item.spec.group_id}
+            >
+              <span>{item.spec.label}</span>
+              <small>{selectedCount > 0 ? `${selectedCount} selected · ` : ""}{item.payload.geojson.features.length}</small>
+            </button>
+          );
+        })}
+      </div>
+      <button
+        type="button"
+        className="annotation-table-toggle"
+        aria-label={open ? "Collapse annotation tables" : "Expand annotation tables"}
+        title={open ? "Collapse annotation tables" : "Expand annotation tables"}
+        aria-expanded={open}
+        aria-controls="annotation-table-content"
+        onClick={onToggleOpen}
+      >
+        <svg viewBox="0 0 12 12" aria-hidden="true">
+          <path d={open ? "m2 4 4 4 4-4" : "m2 8 4-4 4 4"} />
+        </svg>
+      </button>
+    </header>
+  );
+  if (!open) {
+    return (
+      <section className="annotation-table-panel" aria-label="Annotation tables">
+        {tabHeader}
+      </section>
+    );
+  }
   const selectedIds = new Set(
     selections
       .filter((selection) => selection.groupId === document.spec.group_id)
@@ -3593,44 +3640,7 @@ function AnnotationTable({
 
   return (
     <section className="annotation-table-panel" aria-label="Annotation tables">
-      <header className="annotation-table-tabs">
-        <div className="annotation-table-tablist" role="tablist" aria-label="Vector groups">
-          {documents.map((item) => {
-            const active = item.spec.group_id === document.spec.group_id;
-            const selectedCount = selections.filter(
-              (selection) => selection.groupId === item.spec.group_id
-            ).length;
-            return (
-              <button
-                id={`annotation-table-tab-${item.spec.group_id}`}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                aria-controls={active && open ? "annotation-table-content" : undefined}
-                className={active ? "active" : ""}
-                onClick={() => onActivate(item.spec.group_id)}
-                key={item.spec.group_id}
-              >
-                <span>{item.spec.label}</span>
-                <small>{selectedCount > 0 ? `${selectedCount} selected · ` : ""}{item.payload.geojson.features.length}</small>
-              </button>
-            );
-          })}
-        </div>
-        <button
-          type="button"
-          className="annotation-table-toggle"
-          aria-label={open ? "Collapse annotation tables" : "Expand annotation tables"}
-          title={open ? "Collapse annotation tables" : "Expand annotation tables"}
-          aria-expanded={open}
-          aria-controls="annotation-table-content"
-          onClick={onToggleOpen}
-        >
-          <svg viewBox="0 0 12 12" aria-hidden="true">
-            <path d={open ? "m2 4 4 4 4-4" : "m2 8 4-4 4 4"} />
-          </svg>
-        </button>
-      </header>
+      {tabHeader}
       {open && (
         <div
           id="annotation-table-content"

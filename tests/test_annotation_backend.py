@@ -732,6 +732,63 @@ def test_point_tile_rendering_is_cached(
     assert render_counts == {"numeric": 1, "categorical": 1}
 
 
+def test_cached_category_tiles_skip_evicted_point_data(
+    project_client: tuple[TestClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client, root = project_client
+    monkeypatch.setattr(annotation_server, "_CATEGORY_SELECTION_CACHE_SIZE", 0)
+    url = "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png"
+    params = {"gene": "EPCAM", "color": "#12ab34", "size": "4"}
+    first = client.get(url, params=params)
+    assert first.status_code == 200
+
+    def unexpected_load(*args, **kwargs):
+        raise AssertionError("cached tiles must not reload the point dataset")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(annotation_server, "_load_categorical_overlay", unexpected_load)
+        assert client.get(url, params=params).content == first.content
+        assert client.get(
+            url, params=params, headers={"If-None-Match": first.headers["etag"]}
+        ).status_code == 304
+
+    changed_style = client.get(url, params={**params, "color": "#ff0000"})
+    assert changed_style.content != first.content
+    # The on-disk asset identity must invalidate the encoded tile as well as the points.
+    pq.write_table(
+        pa.table({"x": [200.0], "y": [100.0], "gene": ["EPCAM"], "value": [1.0]}),
+        root / "input" / "points.parquet",
+    )
+    changed_data = client.get(url, params=params)
+    assert changed_data.status_code == 200
+    assert changed_data.headers["etag"] != first.headers["etag"]
+    assert changed_data.content != first.content
+
+
+def test_raster_tiles_cache_encoded_images(
+    project_client: tuple[TestClient, Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import Mock
+
+    client, root = project_client
+    reader = Mock(wraps=annotation_server._read_raster_tile)
+    monkeypatch.setattr(annotation_server, "_read_raster_tile", reader)
+    url = "/api/v1/annotations/sample/rasters/histology/1/0/0.jpg"
+    first = client.get(url)
+    assert first.status_code == 200
+    assert client.get(url).content == first.content
+    assert reader.call_count == 1
+    assert client.get(url, headers={"If-None-Match": first.headers["etag"]}).status_code == 304
+    assert reader.call_count == 1
+    raster = zarr.open_group(str(root / "input" / "image.ome.zarr"), mode="a")
+    raster["0"][:] = 240
+    raster.attrs["render_revision"] = 2
+    changed = client.get(url)
+    assert reader.call_count == 2
+    assert changed.headers["etag"] != first.headers["etag"]
+    assert changed.content != first.content
+
+
 def test_transcript_enrichment_compares_polygon_with_annotation_or_field(
     project_client: tuple[TestClient, Path],
 ) -> None:

@@ -284,7 +284,9 @@ function vectorStyle(
   });
   return (feature) => {
     const kind = feature.get("annotation_kind");
-    const color = profile && emphasized && kind === "Cell" && cellViewColorBy === "gene_density"
+    const segmentationRegion = profile ? kind === "Cell"
+      : ["Polygon", "MultiPolygon"].includes(feature.getGeometry()?.getType() ?? "");
+    const color = emphasized && segmentationRegion && cellViewColorBy === "gene_density"
       ? cellDensityColor(cellViewDensities[featureIdentifier(feature as VectorFeature)], cellViewDensityMaximum)
       : profile
       ? profileAnnotationColor(
@@ -307,7 +309,7 @@ function vectorStyle(
           offset: profile && kind === "Cell" ? strokeWidth / 2 : undefined,
           lineDash: profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
-        fill: new Fill({ color: `${color}${emphasized && kind === "Cell" ? "b8" : "24"}` }),
+        fill: new Fill({ color: `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),
@@ -663,7 +665,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     return (selectRef.current?.getFeatures().getArray() as VectorFeature[] | undefined) ?? [];
   }
 
-  function emitSelection(): void {
+  function updateModifySelection(): void {
     const features = selectedFeatures();
     const modifyFeatures = modifyFeaturesRef.current;
     modifyFeatures.clear();
@@ -675,6 +677,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const groupId = String(features[0].get("_bruegel_group") ?? "");
       if (groupIsEditable(groupId)) modifyFeatures.push(features[0]);
     }
+  }
+
+  useEffect(updateModifySelection, [lockedGroupIdsKey]);
+
+  function emitSelection(): void {
+    const features = selectedFeatures();
+    const focused = focusedFeatureRef.current;
+    updateModifySelection();
     onSelectionChangeRef.current(
       features.flatMap((feature) => {
         const selection = selectionFor(feature, feature === focused || features.length === 1);

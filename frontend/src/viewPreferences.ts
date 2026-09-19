@@ -1,3 +1,4 @@
+import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import type {
   OverlayCategory,
   OverlayViewState,
@@ -11,20 +12,28 @@ import type {
   TranscriptGene
 } from "./types";
 
-const MAX_GENES = 64;
 const COLOR_PATTERN = /^#[0-9a-fA-F]{6}$/;
 
 export interface ProfileViewPreferences {
   colorMode: ProfileDisplayMode;
   lineWeight: ProfileLineWeight;
   layers: LayerSettings;
-  cellViewEnabled: boolean;
   cellViewColorBy: CellViewColorBy;
   cellViewGene: string | null;
 }
 
-function preferenceKey(projectId: string): string {
-  return `bruegel.ui.transcript-colors.v1:${projectId}`;
+export type WorkingMode = "annotation" | "exploration";
+export type DisplayView = "standard" | "segmentation";
+export interface ViewerPreferences {
+  mode: WorkingMode;
+  view: DisplayView;
+  segmentationGroupId: string | null;
+}
+
+function preferenceKey(projectId: string, mode: WorkingMode): string {
+  return mode === "annotation"
+    ? `bruegel.ui.transcript-colors.v1:${projectId}`
+    : `bruegel.ui.exploration-transcripts.v1:${projectId}`;
 }
 
 function normalizeGene(value: unknown, groupSize: number): TranscriptGene | null {
@@ -92,14 +101,14 @@ function normalizeGroup(value: unknown, index: number): TranscriptColorGroup | n
 export function normalizeOverlayViewState(value: unknown): OverlayViewState | null {
   if (!value || typeof value !== "object") return null;
   const state = value as Partial<OverlayViewState>;
-  if (!Array.isArray(state.groups) || state.groups.length > MAX_GENES) return null;
+  if (!Array.isArray(state.groups) || state.groups.length > MAX_OVERLAY_GENES) return null;
   const groups = state.groups.map(normalizeGroup);
   if (groups.some((group) => group === null)) return null;
   const normalized = groups as TranscriptColorGroup[];
   const ids = normalized.map((group) => group.id);
   const genes = normalized.flatMap((group) => group.genes.map((gene) => gene.name));
   if (
-    genes.length > MAX_GENES ||
+    genes.length > MAX_OVERLAY_GENES ||
     new Set(ids).size !== ids.length ||
     new Set(genes).size !== genes.length
   ) return null;
@@ -164,10 +173,10 @@ export function emptyOverlayViewStates(project: ProjectDetail): OverlayViewState
   );
 }
 
-export function loadOverlayViewStates(project: ProjectDetail): OverlayViewStates {
+export function loadOverlayViewStates(project: ProjectDetail, mode: WorkingMode = "annotation"): OverlayViewStates {
   const empty = emptyOverlayViewStates(project);
   try {
-    const stored = window.localStorage.getItem(preferenceKey(project.project_id));
+    const stored = window.localStorage.getItem(preferenceKey(project.project_id, mode));
     if (!stored) return empty;
     const parsed: unknown = JSON.parse(stored);
     if (!parsed || typeof parsed !== "object") return empty;
@@ -200,10 +209,10 @@ export function persistableOverlayViewStates(states: OverlayViewStates): Overlay
   );
 }
 
-export function saveOverlayViewStates(projectId: string, states: OverlayViewStates): void {
+export function saveOverlayViewStates(projectId: string, states: OverlayViewStates, mode: WorkingMode = "annotation"): void {
   try {
     window.localStorage.setItem(
-      preferenceKey(projectId), JSON.stringify(persistableOverlayViewStates(states))
+      preferenceKey(projectId, mode), JSON.stringify(persistableOverlayViewStates(states))
     );
   } catch {
     // Annotation must remain usable when storage is disabled or full.
@@ -219,7 +228,6 @@ export function loadProfileViewPreferences(project: ProjectDetail): ProfileViewP
     colorMode: "type",
     lineWeight: "standard",
     layers: {},
-    cellViewEnabled: false,
     cellViewColorBy: "cell_type",
     cellViewGene: null
   };
@@ -259,7 +267,6 @@ export function loadProfileViewPreferences(project: ProjectDetail): ProfileViewP
       colorMode,
       lineWeight,
       layers,
-      cellViewEnabled: parsed.cellViewEnabled === true,
       cellViewColorBy,
       cellViewGene
     };
@@ -276,5 +283,39 @@ export function saveProfileViewPreferences(
     window.localStorage.setItem(profilePreferenceKey(projectId), JSON.stringify(preferences));
   } catch {
     // Annotation must remain usable when storage is disabled or full.
+  }
+}
+
+export function loadViewerPreferences(project: ProjectDetail): ViewerPreferences {
+  const polygonGroups = project.groups.filter((group) => group.geometry_types.includes("polygon"));
+  const fallback: ViewerPreferences = {
+    mode: project.groups.some((group) => group.editable) ? "annotation" : "exploration",
+    view: "standard",
+    segmentationGroupId: polygonGroups.find((group) => group.group_id === project.annotation_profile?.group_id)?.group_id
+      ?? polygonGroups[0]?.group_id ?? null
+  };
+  try {
+    const stored = window.localStorage.getItem(`bruegel.ui.viewer.v1:${project.project_id}`);
+    if (!stored) {
+      // Preserve the user's existing cell-view preference when moving to independent views.
+      const previous = JSON.parse(window.localStorage.getItem(profilePreferenceKey(project.project_id)) ?? "{}");
+      return previous.cellViewEnabled && fallback.segmentationGroupId
+        ? { ...fallback, view: "segmentation" } : fallback;
+    }
+    const parsed = JSON.parse(stored);
+    return {
+      mode: parsed.mode === "annotation" || parsed.mode === "exploration" ? parsed.mode : fallback.mode,
+      view: parsed.view === "segmentation" && polygonGroups.length > 0 ? "segmentation" : "standard",
+      segmentationGroupId: polygonGroups.some((group) => group.group_id === parsed.segmentationGroupId)
+        ? parsed.segmentationGroupId : fallback.segmentationGroupId
+    };
+  } catch { return fallback; }
+}
+
+export function saveViewerPreferences(projectId: string, preferences: ViewerPreferences): void {
+  try {
+    window.localStorage.setItem(`bruegel.ui.viewer.v1:${projectId}`, JSON.stringify(preferences));
+  } catch {
+    // Viewing remains available when browser storage is disabled.
   }
 }

@@ -24,6 +24,8 @@ import {
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
+import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
+import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
   ANNOTATION_PALETTE,
   cellTypeChoices,
@@ -48,7 +50,11 @@ import {
   refreshRestoredOverlayCategories,
   restoredGeneNames,
   saveProfileViewPreferences,
-  saveOverlayViewStates
+  saveOverlayViewStates,
+  loadViewerPreferences,
+  saveViewerPreferences,
+  type WorkingMode,
+  type DisplayView
 } from "./viewPreferences";
 import type {
   AnnotationValue,
@@ -245,7 +251,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
-  const [overlayViewStates, setOverlayViewStates] = useState<OverlayViewStates>({});
+  const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
+  const [displayView, setDisplayView] = useState<DisplayView>("standard");
+  const [segmentationGroupId, setSegmentationGroupId] = useState<string | null>(null);
+  const [annotationOverlayStates, setAnnotationOverlayStates] = useState<OverlayViewStates>({});
+  const [explorationOverlayStates, setExplorationOverlayStates] = useState<OverlayViewStates>({});
+  const overlayViewStates = workingMode === "annotation" ? annotationOverlayStates : explorationOverlayStates;
+  const setOverlayViewStates = workingMode === "annotation" ? setAnnotationOverlayStates : setExplorationOverlayStates;
   const [overlayPreferencesReady, setOverlayPreferencesReady] = useState(false);
   const [pendingOverlayScaling, setPendingOverlayScaling] = useState<Set<string>>(new Set());
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
@@ -255,7 +267,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [defaultCellType, setDefaultCellType] = useState<string | null>("Uncertain");
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
-  const [emphasizedGroupId, setEmphasizedGroupId] = useState<string | null>(null);
+  const emphasizedGroupId = displayView === "segmentation" ? segmentationGroupId : null;
   const [cellViewColorBy, setCellViewColorBy] = useState<CellViewColorBy>("cell_type");
   const [cellViewGene, setCellViewGene] = useState<OverlayCategory | null>(null);
   const [cellDensityState, setCellDensityState] = useState<{
@@ -331,9 +343,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         if (!active) return;
         const restoredOverlayStates = loadOverlayViewStates(detail);
+        const restoredExplorationStates = loadOverlayViewStates(detail, "exploration");
+        const viewerPreferences = loadViewerPreferences(detail);
         const scalingRefreshes = detail.overlays.flatMap((overlay) => {
-          const state = restoredOverlayStates[overlay.overlay_id];
-          const names = state ? restoredGeneNames(state) : [];
+          const names = [...new Set([
+            ...restoredGeneNames(restoredOverlayStates[overlay.overlay_id]),
+            ...restoredGeneNames(restoredExplorationStates[overlay.overlay_id])
+          ])];
           return overlay.category_scaling_required && overlay.category_search_url && names.length > 0
             ? [{ overlay, names }]
             : [];
@@ -344,9 +360,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         documentsRef.current = groups;
         const rasterPresentation = inferRasterPresentation(detail.rasters);
         const restoredLayerSettings = {
-          ...initialLayerSettings(detail, restoredOverlayStates),
-          ...(detail.annotation_profile ? profilePreferences.layers : {})
+          ...initialLayerSettings(detail, viewerPreferences.mode === "annotation" ? restoredOverlayStates : restoredExplorationStates),
+          ...profilePreferences.layers
         };
+        if (viewerPreferences.view === "segmentation" && viewerPreferences.segmentationGroupId) {
+          restoredLayerSettings[`group:${viewerPreferences.segmentationGroupId}`].visible = true;
+        }
         setRasterPlane(rasterPresentation.initialPlane);
         setLayerSettings(
           rasterPresentation.initialPlane === null
@@ -359,9 +378,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         );
         setProfileDisplayMode(profilePreferences.colorMode);
         setProfileLineWeight(profilePreferences.lineWeight);
-        setEmphasizedGroupId(
-          profilePreferences.cellViewEnabled ? detail.annotation_profile?.group_id ?? null : null
-        );
+        setWorkingMode(viewerPreferences.mode);
+        setDisplayView(viewerPreferences.view);
+        setSegmentationGroupId(viewerPreferences.segmentationGroupId);
         setCellViewColorBy(profilePreferences.cellViewColorBy);
         setCellViewGene(
           profilePreferences.cellViewGene
@@ -378,7 +397,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
         setExpressionViewStates(initialExpressionViewStates(detail));
-        setOverlayViewStates(restoredOverlayStates);
+        setAnnotationOverlayStates(restoredOverlayStates);
+        setExplorationOverlayStates(restoredExplorationStates);
         setPendingOverlayScaling(new Set(
           scalingRefreshes.map(({ overlay }) => overlay.overlay_id)
         ));
@@ -401,7 +421,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             })
           );
           if (!active) return;
-          setOverlayViewStates((current) => {
+          const mergeScaling = (current: OverlayViewStates) => {
             const next = { ...current };
             for (const refresh of refreshed) {
               next[refresh.overlayId] = mergeRestoredOverlayCategories(
@@ -409,7 +429,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               );
             }
             return next;
-          });
+          };
+          setAnnotationOverlayStates(mergeScaling);
+          setExplorationOverlayStates(mergeScaling);
         }
         if (!active) return;
         setPendingOverlayScaling(new Set());
@@ -479,20 +501,27 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
     const timer = window.setTimeout(
-      () => saveOverlayViewStates(project.project_id, overlayViewStates),
+      () => {
+        saveOverlayViewStates(project.project_id, annotationOverlayStates);
+        saveOverlayViewStates(project.project_id, explorationOverlayStates, "exploration");
+      },
       250
     );
     return () => window.clearTimeout(timer);
-  }, [overlayPreferencesReady, overlayViewStates, project]);
+  }, [overlayPreferencesReady, annotationOverlayStates, explorationOverlayStates, project]);
 
   useEffect(() => {
-    if (!project?.annotation_profile || !overlayPreferencesReady) return;
+    if (!project || !overlayPreferencesReady) return;
+    saveViewerPreferences(project.project_id, { mode: workingMode, view: displayView, segmentationGroupId });
+  }, [project, overlayPreferencesReady, workingMode, displayView, segmentationGroupId]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
     const timer = window.setTimeout(
       () => saveProfileViewPreferences(project.project_id, {
         colorMode: profileDisplayMode,
         lineWeight: profileLineWeight,
         layers: layerSettings,
-        cellViewEnabled: emphasizedGroupId === project.annotation_profile?.group_id,
         cellViewColorBy,
         cellViewGene: cellViewGene?.name ?? null
       }),
@@ -632,21 +661,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
   const cellViewOverlay = project?.overlays.find((overlay) => overlay.cell_density_url) ?? null;
-  const cellViewCells: AnnotationRegion[] = profileDocument?.payload.geojson.features.flatMap((feature) => {
-    if (feature.properties?.annotation_kind !== "Cell" || !feature.geometry) return [];
-    const identifier = feature.id ?? feature.properties.instance_id;
-    return identifier === null || identifier === undefined
-      ? []
-      : [{ annotation_id: String(identifier), geometry: feature.geometry }];
-  }) ?? [];
-  const cellViewGeometryKey = JSON.stringify(cellViewCells);
+  const segmentationDocument = documents?.find((item) => item.spec.group_id === emphasizedGroupId);
+  const cellViewCells = useMemo<AnnotationRegion[]>(() => {
+    if (!segmentationDocument || cellViewColorBy !== "gene_density") return [];
+    return segmentationDocument.payload.geojson.features.flatMap((feature) => {
+      if (!feature.geometry || !["Polygon", "MultiPolygon"].includes(feature.geometry.type)) return [];
+      if (segmentationDocument.spec.group_id === profileDocument?.spec.group_id && feature.properties?.annotation_kind !== "Cell") return [];
+      const identifier = feature.id ?? feature.properties?.instance_id;
+      return identifier === null || identifier === undefined
+        ? []
+        : [{ annotation_id: String(identifier), geometry: feature.geometry }];
+    });
+  }, [segmentationDocument?.payload.geojson, segmentationDocument?.spec.group_id, profileDocument?.spec.group_id, cellViewColorBy]);
 
   useEffect(() => {
     const url = cellViewOverlay?.cell_density_url;
     if (
       !project ||
       !url ||
-      emphasizedGroupId !== profileDocument?.spec.group_id ||
+      !emphasizedGroupId ||
       cellViewColorBy !== "gene_density" ||
       !cellViewGene ||
       cellViewCells.length === 0
@@ -664,9 +697,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         project.csrf_token,
         controller.signal
       ).then((result) => {
-        setCellDensityState({ pending: false, result, error: null });
+        if (!controller.signal.aborted) setCellDensityState({ pending: false, result, error: null });
       }).catch((error) => {
-        if (!(error instanceof DOMException && error.name === "AbortError")) {
+        if (!controller.signal.aborted) {
           setCellDensityState({ pending: false, result: null, error: messageFrom(error) });
         }
       });
@@ -678,10 +711,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }, [
     cellViewColorBy,
     cellViewGene?.name,
-    cellViewGeometryKey,
+    cellViewCells,
     cellViewOverlay?.cell_density_url,
     emphasizedGroupId,
-    profileDocument?.spec.group_id,
     project
   ]);
 
@@ -877,6 +909,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         return;
       }
       if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
+      if (workingMode === "exploration") {
+        if (key === "l" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+          event.preventDefault();
+          mapEditorRef.current?.zoomToSelected();
+        }
+        return;
+      }
       if (isProfile && typeCommand) {
         const step = advanceTypeCommand(typeCommand, event.key, cellTypeChoices(profileDocument!.spec).length);
         if (step.command !== typeCommand || event.key === "Enter") event.preventDefault();
@@ -1057,7 +1096,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, typeCommand, vertexDeleteMode]);
+  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, typeCommand, vertexDeleteMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -1525,7 +1564,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     item.properties.annotation_kind === "Nucleus"
   ).length;
   const canEditProfile = Boolean(
-    profileDocument?.spec.editable && profileDocument.status !== "conflict"
+    workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
   );
   const focusedProfileCellId = selection &&
     selection.groupId === profileDocument?.spec.group_id &&
@@ -1636,6 +1675,30 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setOperationError(null);
   }
 
+  function changeWorkingMode(mode: WorkingMode): void {
+    cancelActiveTool();
+    setTypeCommand(null);
+    setAssistanceOpen(false);
+    setWorkingMode(mode);
+    const states = mode === "annotation" ? annotationOverlayStates : explorationOverlayStates;
+    setLayerSettings((current) => {
+      const next = { ...current };
+      for (const overlay of project!.overlays) {
+        const key = `overlay:${overlay.overlay_id}`;
+        next[key] = { ...next[key], visible: Boolean(states[overlay.overlay_id]?.groups.some(
+          (group) => group.enabled && group.genes.some((gene) => gene.enabled)
+        )) || (!overlay.category_tile_url && overlay.visible) };
+      }
+      return next;
+    });
+  }
+
+  function changeDisplayView(view: DisplayView, groupId = segmentationGroupId): void {
+    setDisplayView(view);
+    setSegmentationGroupId(groupId);
+    if (view === "segmentation" && groupId) updateLayer(`group:${groupId}`, { visible: true });
+  }
+
   function toggleProfilePolygonOperation(operation: PolygonOperation): void {
     setPolygonOperation(polygonOperation === operation ? null : operation);
     setSplitNucleusMode(false);
@@ -1663,7 +1726,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }
 
   return (
-    <main className={`workbench ${isProfile ? "profile-workbench" : ""}`}>
+    <main className={`workbench ${isProfile ? "profile-workbench" : ""} ${workingMode}-workbench`}>
       <header className="workbench-header">
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
           <span>Bruegel</span>
@@ -1673,7 +1736,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           <code>{project.project_id}</code>
         </div>
         <div className="header-actions">
-          {profileDocument && (
+          {workingMode === "annotation" && profileDocument && (
             <Button onClick={() => setAssistanceOpen(true)}>Review cells</Button>
           )}
           {transcriptOverlay && (
@@ -1689,6 +1752,50 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             available={project.restart_available}
             hasUnsavedChanges={documents.some((document) => document.status !== "clean")}
           />
+        </div>
+        <div className="workbench-mode-controls">
+          <label>Mode
+            <select aria-label="Working mode" value={workingMode} onChange={(event) => changeWorkingMode(event.target.value as WorkingMode)}>
+              <option value="annotation">Annotation</option>
+              <option value="exploration">Exploration</option>
+            </select>
+          </label>
+          <label>View
+            <select aria-label="Display view" value={displayView} onChange={(event) => changeDisplayView(event.target.value as DisplayView)}>
+              <option value="standard">Standard</option>
+              <option value="segmentation" disabled={!segmentationGroupId}>Segmentation</option>
+            </select>
+          </label>
+          {displayView === "segmentation" && (
+            <>
+              <label>Layer
+                <select aria-label="Segmentation layer" value={segmentationGroupId ?? ""} onChange={(event) => changeDisplayView("segmentation", event.target.value)}>
+                  {project.groups.filter((group) => group.geometry_types.includes("polygon")).map((group) => (
+                    <option key={group.group_id} value={group.group_id}>{group.label}</option>
+                  ))}
+                </select>
+              </label>
+              <details className="view-settings">
+                <summary>View colors</summary>
+                <div className="view-settings-body">
+                  <CellViewControls
+                    overlay={cellViewOverlay}
+                    colorBy={cellViewColorBy}
+                    selectedGene={cellViewGene}
+                    densityState={cellDensityState}
+                    densityMaximum={cellViewDensityMaximum}
+                    selectedDensity={selection?.groupId === segmentationGroupId ? cellViewDensities[selection.id] : undefined}
+                    onColorBy={setCellViewColorBy}
+                    onGene={(gene) => {
+                      setCellViewGene(gene);
+                      setCellDensityState({ pending: false, result: null, error: null });
+                    }}
+                  />
+                </div>
+              </details>
+            </>
+          )}
+          {workingMode === "exploration" && <span className="mode-description">Read-only · search genes and inspect features</span>}
         </div>
       </header>
 
@@ -1804,7 +1911,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Point overlays">
-            {project.overlays.map((layer) => (
+            {project.overlays.map((layer) => workingMode === "exploration" ? (
+              <ExploreTranscriptControl
+                key={layer.overlay_id}
+                overlay={layer}
+                setting={layerSettings[`overlay:${layer.overlay_id}`]}
+                viewState={overlayViewStates[layer.overlay_id]}
+                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+              />
+            ) : (
               <OverlayControl
                 key={layer.overlay_id}
                 overlay={layer}
@@ -1881,37 +1997,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
                     </div>
                   )}
-                  {isProfile && spec.group_id === profileDocument?.spec.group_id && (
-                    <div className="layer-mode-control">
-                      <Button
-                        active={emphasizedGroupId === spec.group_id}
-                        title="Open a cell-centered view and choose how cells are colored"
-                        onClick={() => {
-                          const activate = emphasizedGroupId !== spec.group_id;
-                          setEmphasizedGroupId(activate ? spec.group_id : null);
-                          if (activate) updateLayer(`group:${spec.group_id}`, { visible: true });
-                        }}
-                      ><ToolIcon name="focus" />Cell view</Button>
-                      <small>{emphasizedGroupId === spec.group_id ? "Active · evidence dimmed" : "Cell-centered display"}</small>
-                      {emphasizedGroupId === spec.group_id && (
-                        <CellViewControls
-                          overlay={cellViewOverlay}
-                          colorBy={cellViewColorBy}
-                          selectedGene={cellViewGene}
-                          densityState={cellDensityState}
-                          densityMaximum={cellViewDensityMaximum}
-                          selectedDensity={selection?.properties.annotation_kind === "Cell"
-                            ? cellViewDensities[selection.id]
-                            : undefined}
-                          onColorBy={setCellViewColorBy}
-                          onGene={(gene) => {
-                            setCellViewGene(gene);
-                            setCellDensityState({ pending: false, result: null, error: null });
-                          }}
-                        />
-                      )}
-                    </div>
-                  )}
                   {active && choices.length > 0 && !isProfile && (
                     <div className="cell-type-legend" aria-label="Cell type colours">
                       {choices.map((choice, index) => (
@@ -1947,8 +2032,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         </aside>
 
         <section className="map-column">
-          <div className="map-toolbar" aria-label="Drawing tools">
-            {isProfile ? (
+          <div className="map-toolbar" aria-label={workingMode === "annotation" ? "Drawing tools" : "Exploration tools"}>
+            {workingMode === "exploration" ? (
+              <div className="tool-group">
+                <span className="mode-description">Inspect and navigate</span>
+                <Button active={!bulkSelectMode} onClick={() => setBulkSelectMode(false)}>Single</Button>
+                <Button active={bulkSelectMode} onClick={() => setBulkSelectMode(!bulkSelectMode)}>Multiple</Button>
+                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate</Button>
+              </div>
+            ) : isProfile ? (
               <div className="tool-group profile-tools">
                 <div className="profile-tool-cluster" aria-label="Selection tools">
                   <span className="profile-tool-label">Select</span>
@@ -2339,10 +2431,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               cellViewDensities={cellViewDensities}
               cellViewDensityMaximum={cellViewDensityMaximum}
               cellViewDensityRevision={cellViewDensityRevision}
-              pulsingOverlayGroups={pulsingTranscriptGroups}
+              pulsingOverlayGroups={workingMode === "annotation" ? pulsingTranscriptGroups : []}
               lockedGroupIds={documents
                 .filter((document) =>
                   document.status === "conflict" ||
+                  workingMode === "exploration" ||
                   (nucleusProposalState.pending && document.spec.group_id === profileDocument?.spec.group_id)
                 )
                 .map((document) => document.spec.group_id)}
@@ -2364,7 +2457,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 </div>
               </div>
             )}
-            {!isProfile && selectedEditablePolygon && !drawMode && !polygonOperation && (
+            {workingMode === "annotation" && !isProfile && selectedEditablePolygon && !drawMode && !polygonOperation && (
               <div className="vertex-help">
                 <span>Drag a handle to move it or an edge handle to add a point.</span>
                 <Button
@@ -2395,7 +2488,32 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   : undefined
             }
           />
-          {isProfile && profileDocument ? (
+          {workingMode === "exploration" ? (
+            <>
+              {selection && selectedDocument ? (
+                <section className="exploration-inspector">
+                  <strong>{selectedDocument.spec.label}</strong>
+                  <code>{selection.id}</code>
+                  <small>{selection.geometryType} · read-only in Exploration</small>
+                  <dl>
+                    {Object.entries(selection.properties).filter(([name, value]) =>
+                      name !== "instance_id" && value !== null && value !== "" &&
+                      (!Array.isArray(value) || value.length > 0)
+                    ).map(([name, value]) => (
+                      <div key={name}>
+                        <dt>{name.replaceAll("_", " ")}</dt>
+                        <dd>{Array.isArray(value) ? value.join(", ") : String(value)}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                </section>
+              ) : <div className="inspector-empty"><strong>Explore the data</strong><p>Search for genes in the layers panel, or select a feature to inspect its properties.</p></div>}
+              <div className="inspector-footer">
+                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate selection</Button>
+                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.clearSelection()}>Clear selection</Button>
+              </div>
+            </>
+          ) : isProfile && profileDocument ? (
             <ProfileInspector
               document={profileDocument}
               selections={selections}
@@ -2474,7 +2592,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             </div>
           )}
 
-          {activeDocument?.spec.editable && (
+          {workingMode === "annotation" && activeDocument?.spec.editable && (
             <div className="review-actions">
               {showingGeneratedInitial && (
                 <Notice className="generated-active">
@@ -2693,7 +2811,7 @@ function CellViewControls({
   return (
     <div className="cell-view-controls">
       <label>
-        <span>Color cells by</span>
+        <span>Color segments by</span>
         <select
           className="pt-input"
           value={colorBy}
@@ -2741,7 +2859,7 @@ function CellViewControls({
               <div><strong>{selectedGene.name}</strong><span>{densityState.pending ? "Calculating..." : unit}</span></div>
               <i aria-hidden="true" />
               <div><span>0</span><span>{densityState.result ? densityMaximum.toFixed(2) : "-"}</span></div>
-              {selectedDensity !== undefined && <small>Focused cell: {selectedDensity.toFixed(2)} {unit}</small>}
+              {selectedDensity !== undefined && <small>Focused feature: {selectedDensity.toFixed(2)} {unit}</small>}
             </div>
           )}
           {densityState.error && <small className="warning-text">{densityState.error}</small>}
@@ -3831,8 +3949,6 @@ function AnnotationTable({
     </section>
   );
 }
-
-const MAX_OVERLAY_GENES = 64;
 
 function OverlayControl({
   overlay,

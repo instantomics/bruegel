@@ -96,6 +96,8 @@ interface GroupHistory {
   redo: FeatureCollection[];
 }
 
+type GroupLoadState = { status: "loading" } | { status: "error"; error: string };
+
 const HISTORY_LIMIT = 50;
 const DIRECT_TYPE_KEYS = ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-"];
 
@@ -306,6 +308,8 @@ function Dashboard() {
 function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: string }) {
   const [project, setProject] = useState<ProjectDetail | null>(null);
   const [documents, setDocuments] = useState<GroupDocument[] | null>(null);
+  const [groupLoads, setGroupLoads] = useState<Record<string, GroupLoadState>>({});
+  const groupRequestsRef = useRef(new Map<string, AbortController>());
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
@@ -377,12 +381,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     let active = true;
     const controller = new AbortController();
     setOverlayPreferencesReady(false);
+    setGroupLoads({});
     (descriptor ? getDirectView(descriptor) : getProject(projectId))
       .then(async (detail) => {
         const groups = await Promise.all(
-          detail.groups.map(async (spec): Promise<GroupDocument> => ({
+          detail.groups.filter((spec) =>
+            spec.editable ||
+            spec.group_id === detail.annotation_profile?.group_id ||
+            spec.group_id === detail.annotation_profile?.nucleus_proposal_group_id
+          ).map(async (spec): Promise<GroupDocument> => ({
             spec,
-            payload: await getGroup(spec.url),
+            payload: await getGroup(spec.url, controller.signal),
             status: "clean",
             version: 0
           }))
@@ -479,8 +488,60 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     return () => {
       active = false;
       controller.abort();
+      for (const request of groupRequestsRef.current.values()) request.abort();
+      groupRequestsRef.current.clear();
     };
   }, [descriptor, projectId]);
+
+  async function loadReferenceGroup(spec: VectorGroupSpec): Promise<void> {
+    const groupId = spec.group_id;
+    if (
+      documentsRef.current?.some((item) => item.spec.group_id === groupId) ||
+      groupRequestsRef.current.has(groupId)
+    ) return;
+    const controller = new AbortController();
+    groupRequestsRef.current.set(groupId, controller);
+    setGroupLoads((current) => ({ ...current, [groupId]: { status: "loading" } }));
+    try {
+      const payload = await getGroup(spec.url, controller.signal);
+      if (controller.signal.aborted) return;
+      const current = documentsRef.current;
+      if (!current) return;
+      const next: GroupDocument[] = [
+        ...current,
+        { spec, payload, status: "clean", version: 0 }
+      ];
+      documentsRef.current = next;
+      setDocuments(next);
+      setGroupLoads((current) => {
+        const next = { ...current };
+        delete next[groupId];
+        return next;
+      });
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        setGroupLoads((current) => ({
+          ...current,
+          [groupId]: { status: "error", error: messageFrom(error) }
+        }));
+      }
+    } finally {
+      if (groupRequestsRef.current.get(groupId) === controller) {
+        groupRequestsRef.current.delete(groupId);
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!project || !documents) return;
+    for (const spec of project.groups) {
+      if (
+        !groupLoads[spec.group_id] &&
+        (layerSettings[`group:${spec.group_id}`]?.visible ||
+          (tableOpen && activeGroupId === spec.group_id) || enrichmentOpen)
+      ) void loadReferenceGroup(spec);
+    }
+  }, [project, documents, layerSettings, tableOpen, activeGroupId, groupLoads, enrichmentOpen]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -1471,6 +1532,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   const rasterPresentation = inferRasterPresentation(project.rasters);
   const activeDocument = documents.find((document) => document.spec.group_id === activeGroupId) ?? null;
+  const activeGroupSpec = project.groups.find((spec) => spec.group_id === activeGroupId) ?? null;
   const selectedDocument = documents.find((document) => document.spec.group_id === selection?.groupId) ?? null;
   const editableSelectionCount = selections.filter((item) =>
     documents.some(
@@ -1850,40 +1912,52 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Vector groups">
-            {documents.map((document) => {
-              const choices = cellTypeChoices(document.spec);
-              const active = document.spec.group_id === activeGroupId;
-              const incompleteIds = incompleteFeatureIds(document);
+            {project.groups.map((spec) => {
+              const document = documents.find((item) => item.spec.group_id === spec.group_id);
+              const loadState = groupLoads[spec.group_id];
+              const choices = cellTypeChoices(spec);
+              const active = spec.group_id === activeGroupId;
+              const incompleteIds = document ? incompleteFeatureIds(document) : [];
               return (
-                <div className="vector-layer-entry" key={document.spec.group_id}>
+                <div className="vector-layer-entry" key={spec.group_id}>
                   <LayerControl
-                    label={document.spec.label}
-                    detail={`${document.payload.geojson.features.length} features · ${document.spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`}
-                    color={document.spec.color}
+                    label={spec.label}
+                    detail={document
+                      ? `${document.payload.geojson.features.length} features · ${spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
+                      : loadState?.status === "loading" ? "Loading reference…"
+                        : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
+                    color={spec.color}
                     active={active}
-                    setting={layerSettings[`group:${document.spec.group_id}`]}
+                    setting={layerSettings[`group:${spec.group_id}`]}
                     onActivate={() => {
-                      if (document.spec.group_id !== activeGroupId) {
+                      if (spec.group_id !== activeGroupId) {
                         mapEditorRef.current?.clearSelection();
                       }
                       cancelActiveTool();
-                      setActiveGroupId(document.spec.group_id);
+                      setActiveGroupId(spec.group_id);
+                      void loadReferenceGroup(spec);
                     }}
-                    onChange={(change) => updateLayer(`group:${document.spec.group_id}`, change)}
+                    onChange={(change) => updateLayer(`group:${spec.group_id}`, change)}
                   />
-                  {isProfile && document.spec.group_id === profileDocument?.spec.group_id && (
+                  {loadState?.status === "error" && (
+                    <div className="operation-error" role="alert">
+                      <span>{loadState.error}</span>
+                      <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
+                    </div>
+                  )}
+                  {isProfile && spec.group_id === profileDocument?.spec.group_id && (
                     <div className="layer-mode-control">
                       <Button
-                        active={emphasizedGroupId === document.spec.group_id}
+                        active={emphasizedGroupId === spec.group_id}
                         title="Open a cell-centered view and choose how cells are colored"
                         onClick={() => {
-                          const activate = emphasizedGroupId !== document.spec.group_id;
-                          setEmphasizedGroupId(activate ? document.spec.group_id : null);
-                          if (activate) updateLayer(`group:${document.spec.group_id}`, { visible: true });
+                          const activate = emphasizedGroupId !== spec.group_id;
+                          setEmphasizedGroupId(activate ? spec.group_id : null);
+                          if (activate) updateLayer(`group:${spec.group_id}`, { visible: true });
                         }}
                       ><ToolIcon name="focus" />Cell view</Button>
-                      <small>{emphasizedGroupId === document.spec.group_id ? "Active · evidence dimmed" : "Cell-centered display"}</small>
-                      {emphasizedGroupId === document.spec.group_id && (
+                      <small>{emphasizedGroupId === spec.group_id ? "Active · evidence dimmed" : "Cell-centered display"}</small>
+                      {emphasizedGroupId === spec.group_id && (
                         <CellViewControls
                           overlay={cellViewOverlay}
                           colorBy={cellViewColorBy}
@@ -1906,15 +1980,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     <div className="cell-type-legend" aria-label="Cell type colours">
                       {choices.map((choice, index) => (
                         <span key={choice}>
-                          <i style={{ backgroundColor: cellTypeColor(document.spec, choice) }} />
+                          <i style={{ backgroundColor: cellTypeColor(spec, choice) }} />
                           {cellTypeShortcut(index) && <kbd>{cellTypeShortcut(index)}</kbd>}
                           {choice}
                         </span>
                       ))}
                       <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
                       {emptyRegionTypes.length > 0 && <span><i style={{ backgroundColor: "#6f6f6f" }} />Empty</span>}
-                      <span><i style={{ backgroundColor: document.spec.color }} />Not assigned</span>
-                      {incompleteIds.length > 0 && (
+                      <span><i style={{ backgroundColor: spec.color }} />Not assigned</span>
+                      {document && incompleteIds.length > 0 && (
                         <button
                           type="button"
                           className="next-incomplete"
@@ -2549,17 +2623,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           )}
         </aside>
 
-        {activeDocument && (
+        {activeGroupSpec && (
           <AnnotationTable
-            key={activeDocument.spec.group_id}
+            key={activeGroupSpec.group_id}
             document={activeDocument}
             documents={documents}
+            activeSpec={activeGroupSpec}
+            groupSpecs={project.groups}
+            groupLoads={groupLoads}
+            onRetry={() => void loadReferenceGroup(activeGroupSpec)}
             selections={selections}
             open={tableOpen}
             bulkSelectMode={bulkSelectMode}
             onToggleOpen={() => setTableOpen(!tableOpen)}
             onActivate={(groupId) => {
-              if (groupId === activeDocument.spec.group_id && tableOpen) {
+              if (groupId === activeGroupSpec.group_id && tableOpen) {
                 setTableOpen(false);
                 return;
               }
@@ -2572,7 +2650,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               setBulkSelectMode(activate);
             }}
             onSelect={(ids, mode) =>
-              mapEditorRef.current?.selectFeatures(activeDocument.spec.group_id, ids, mode)
+              mapEditorRef.current?.selectFeatures(activeGroupSpec.group_id, ids, mode)
             }
             onClear={() => mapEditorRef.current?.clearSelection()}
           />
@@ -2583,6 +2661,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           overlay={transcriptOverlay}
           target={selection}
           documents={documents}
+          referencesPending={documents.length !== project.groups.length}
+          referenceLoadError={Object.values(groupLoads).find((state) => state.status === "error")?.error ?? null}
+          onRetryReferences={() => {
+            for (const spec of project.groups) void loadReferenceGroup(spec);
+          }}
           csrfToken={project.csrf_token}
           onClose={() => setEnrichmentOpen(false)}
         />
@@ -2746,12 +2829,18 @@ function TranscriptEnrichmentModal({
   overlay,
   target,
   documents,
+  referencesPending,
+  referenceLoadError,
+  onRetryReferences,
   csrfToken,
   onClose
 }: {
   overlay: OverlayLayerSpec;
   target: SelectedAnnotation;
   documents: GroupDocument[];
+  referencesPending: boolean;
+  referenceLoadError: string | null;
+  onRetryReferences: () => void;
   csrfToken: string;
   onClose: () => void;
 }) {
@@ -2805,6 +2894,7 @@ function TranscriptEnrichmentModal({
   }, []);
 
   async function runAnalysis(): Promise<void> {
+    if (referencesPending && referenceMode !== "field") return;
     const url = overlay.transcript_enrichment_url;
     const geometry = target.feature.geometry;
     if (!url || !geometry || !["Polygon", "MultiPolygon"].includes(geometry.type)) return;
@@ -2913,9 +3003,17 @@ function TranscriptEnrichmentModal({
                 </select>
               </label>
             )}
-            {referenceMode === "annotated_cells" && <small>{cellReferences.length} other cell boundaries will be pooled.</small>}
+            {referencesPending && (
+              referenceLoadError ? (
+                <div className="operation-error" role="alert">
+                  <span>{referenceLoadError}</span>
+                  <Button onClick={onRetryReferences}>Retry loading references</Button>
+                </div>
+              ) : <small role="status">Loading reference groups…</small>
+            )}
+            {referenceMode === "annotated_cells" && !referencesPending && <small>{cellReferences.length} other cell boundaries will be pooled.</small>}
             {referenceMode === "field" && <small>Every molecule outside the target boundary will be pooled.</small>}
-            <Button tone="primary" disabled={pending} onClick={() => void runAnalysis()}>
+            <Button tone="primary" disabled={pending || (referencesPending && referenceMode !== "field")} onClick={() => void runAnalysis()}>
               {pending ? "Calculating..." : "Calculate enrichment"}
             </Button>
             {error && <p className="operation-error" role="alert">{error}</p>}
@@ -3512,6 +3610,10 @@ function BulkFieldControl({
 function AnnotationTable({
   document,
   documents,
+  activeSpec,
+  groupSpecs,
+  groupLoads,
+  onRetry,
   selections,
   open,
   bulkSelectMode,
@@ -3521,8 +3623,12 @@ function AnnotationTable({
   onSelect,
   onClear
 }: {
-  document: GroupDocument;
+  document: GroupDocument | null;
   documents: GroupDocument[];
+  activeSpec: VectorGroupSpec;
+  groupSpecs: VectorGroupSpec[];
+  groupLoads: Record<string, GroupLoadState>;
+  onRetry: () => void;
   selections: SelectedAnnotation[];
   open: boolean;
   bulkSelectMode: boolean;
@@ -3538,24 +3644,29 @@ function AnnotationTable({
   const tabHeader = (
     <header className="annotation-table-tabs">
       <div className="annotation-table-tablist" role="tablist" aria-label="Vector groups">
-        {documents.map((item) => {
-          const active = item.spec.group_id === document.spec.group_id;
+        {groupSpecs.map((spec) => {
+          const item = documents.find((candidate) => candidate.spec.group_id === spec.group_id);
+          const active = spec.group_id === activeSpec.group_id;
+          const loadState = groupLoads[spec.group_id];
           const selectedCount = selections.filter(
-            (selection) => selection.groupId === item.spec.group_id
+            (selection) => selection.groupId === spec.group_id
           ).length;
           return (
             <button
-              id={`annotation-table-tab-${item.spec.group_id}`}
+              id={`annotation-table-tab-${spec.group_id}`}
               type="button"
               role="tab"
               aria-selected={active}
               aria-controls={active && open ? "annotation-table-content" : undefined}
               className={active ? "active" : ""}
-              onClick={() => onActivate(item.spec.group_id)}
-              key={item.spec.group_id}
+              onClick={() => onActivate(spec.group_id)}
+              key={spec.group_id}
             >
-              <span>{item.spec.label}</span>
-              <small>{selectedCount > 0 ? `${selectedCount} selected · ` : ""}{item.payload.geojson.features.length}</small>
+              <span>{spec.label}</span>
+              <small>{selectedCount > 0 ? `${selectedCount} selected · ` : ""}{item
+                ? item.payload.geojson.features.length
+                : loadState?.status === "loading" ? "Loading…"
+                  : loadState?.status === "error" ? "Load failed" : "Not loaded"}</small>
             </button>
           );
         })}
@@ -3575,10 +3686,27 @@ function AnnotationTable({
       </button>
     </header>
   );
-  if (!open) {
+  if (!open || !document) {
+    const loadState = groupLoads[activeSpec.group_id];
     return (
       <section className="annotation-table-panel" aria-label="Annotation tables">
         {tabHeader}
+        {open && (
+          <div
+            id="annotation-table-content"
+            className="annotation-table-content"
+            role="tabpanel"
+            aria-labelledby={`annotation-table-tab-${activeSpec.group_id}`}
+            aria-busy={loadState?.status !== "error"}
+          >
+            {loadState?.status === "error" ? (
+              <div className="operation-error" role="alert">
+                <span>{loadState.error}</span>
+                <Button onClick={onRetry}>Retry loading {activeSpec.label}</Button>
+              </div>
+            ) : <Loading label={`Loading ${activeSpec.label}`} />}
+          </div>
+        )}
       </section>
     );
   }

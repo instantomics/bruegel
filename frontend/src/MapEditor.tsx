@@ -1377,34 +1377,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       allLayers.push(layer);
     }
 
-    for (const group of groups) {
-      const source = new VectorSource<VectorFeature>({ wrapX: false });
-      sourcesRef.current.set(group.spec.group_id, source);
-      source.addFeatures(readGroupFeatures(group.spec.group_id, group.payload.geojson));
-      const diagnosticIds = new Set(group.payload.diagnostics?.map((item) => item.nucleus_id) ?? []);
-      for (const feature of source.getFeatures()) {
-        feature.set("_bruegel_diagnostic", diagnosticIds.has(featureIdentifier(feature)), true);
-      }
-      const layer = new VectorLayer({
-        source,
-        style: vectorStyle(
-          group.spec,
-          group.spec.group_id === profileGroupId,
-          profileDisplayMode,
-          profileLineWeight,
-          group.spec.group_id === emphasizedGroupId,
-          cellViewColorBy,
-          cellViewDensities,
-          cellViewDensityMaximum
-        ),
-        visible: group.spec.visible,
-        opacity: group.spec.opacity,
-        zIndex: group.spec.editable ? 21 : 20,
-        properties: { bruegelGroupId: group.spec.group_id }
-      });
-      layersRef.current.set(groupKey(group.spec.group_id), layer);
-      allLayers.push(layer);
-    }
+    for (const group of groups) allLayers.push(createGroupLayer(group));
 
     const map = new OlMap({
       target: targetRef.current,
@@ -1543,12 +1516,40 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       layersRef.current.clear();
       expressionSourcesRef.current.clear();
       sourcesRef.current.clear();
+      groupSpecsRef.current.clear();
     };
   }, [project.project_id]);
 
+  function createGroupLayer(group: LoadedGroup): BruegelVectorLayer {
+    const groupId = group.spec.group_id;
+    groupSpecsRef.current.set(groupId, group.spec);
+    const source = new VectorSource<VectorFeature>({ wrapX: false });
+    sourcesRef.current.set(groupId, source);
+    source.addFeatures(readGroupFeatures(groupId, group.payload.geojson));
+    const diagnosticIds = new Set(group.payload.diagnostics?.map((item) => item.nucleus_id) ?? []);
+    for (const feature of source.getFeatures()) {
+      feature.set("_bruegel_diagnostic", diagnosticIds.has(featureIdentifier(feature)), true);
+    }
+    const setting = layerSettings[groupKey(groupId)];
+    const focusOpacity = emphasizedGroupId && groupId !== emphasizedGroupId ? .16 : 1;
+    const layer = new VectorLayer({
+      source,
+      visible: setting?.visible ?? group.spec.visible,
+      opacity: (setting?.opacity ?? group.spec.opacity) * focusOpacity,
+      zIndex: group.spec.editable ? 21 : 20,
+      properties: { bruegelGroupId: groupId }
+    });
+    layersRef.current.set(groupKey(groupId), layer);
+    return layer;
+  }
+
   useEffect(() => {
     for (const group of groups) {
-      const layer = layersRef.current.get(groupKey(group.spec.group_id));
+      let layer = layersRef.current.get(groupKey(group.spec.group_id));
+      if (!layer && mapRef.current) {
+        layer = createGroupLayer(group);
+        mapRef.current.addLayer(layer);
+      }
       if (layer instanceof VectorLayer) {
         layer.setStyle(vectorStyle(
           group.spec,

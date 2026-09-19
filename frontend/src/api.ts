@@ -105,8 +105,8 @@ function normalizeProject(project: ProjectDetail): ProjectDetail {
   };
 }
 
-export function getGroup(url: string): Promise<GroupPayload> {
-  return fetch(url, { headers: { Accept: "application/json" } }).then(
+export function getGroup(url: string, signal?: AbortSignal): Promise<GroupPayload> {
+  return fetch(url, { signal, headers: { Accept: "application/json" } }).then(
     readResponse<GroupPayload>
   );
 }

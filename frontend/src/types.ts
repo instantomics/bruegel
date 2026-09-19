@@ -5,6 +5,7 @@ export type AnnotationValue = JsonPrimitive | JsonPrimitive[];
 
 export interface ProjectSummary {
   project_id: string;
+  dataset_id: string;
   title: string;
   description: string;
   raster_available: boolean;

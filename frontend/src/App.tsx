@@ -12,7 +12,6 @@ import {
   getDirectView,
   getGroup,
   getProject,
-  getProjects,
   importGeneratedInitial,
   normalizeGroupPolygons,
   putGroup,
@@ -23,6 +22,8 @@ import {
   waitForRestart
 } from "./api";
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
+import { ProjectDashboard } from "./ProjectDashboard";
+import { AnnotationAssistance } from "./AnnotationAssistance";
 import {
   ANNOTATION_PALETTE,
   cellTypeChoices,
@@ -71,7 +72,6 @@ import type {
   ProfileDisplayMode,
   ProfileLineWeight,
   ProjectDetail,
-  ProjectIndex,
   SavedColorProfile,
   SelectedAnnotation,
   TranscriptEnrichmentReferenceMode,
@@ -234,75 +234,7 @@ export function App() {
   const projectId = routeProjectId();
   const descriptor = routeDirectDescriptor();
   if (descriptor) return <Workbench projectId="direct-view" descriptor={descriptor} />;
-  return projectId ? <Workbench projectId={projectId} /> : <Dashboard />;
-}
-
-function Dashboard() {
-  const [index, setIndex] = useState<ProjectIndex | null>(null);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    let active = true;
-    getProjects()
-      .then((result) => {
-        if (active) setIndex(result);
-      })
-      .catch((requestError) => {
-        if (active) setError(messageFrom(requestError));
-      });
-    return () => {
-      active = false;
-    };
-  }, []);
-
-  return (
-    <main className="dashboard">
-      <header className="dashboard-header">
-        <strong>Bruegel</strong>
-        <span>Image annotation</span>
-        {index && (
-          <RestartButton
-            csrfToken={index.csrf_token}
-            available={index.restart_available}
-            hasUnsavedChanges={false}
-          />
-        )}
-      </header>
-
-      <section className="project-section" aria-labelledby="projects-heading">
-        <header className="project-list-header">
-          <h1 id="projects-heading">Projects</h1>
-          {index && <Badge>{index.projects.length}</Badge>}
-        </header>
-        {error && <ErrorNotice message={error} />}
-        {!index && !error && <Loading label="Reading project manifests" />}
-        {index?.projects.length === 0 && (
-          <div className="empty-state">
-            <strong>No projects discovered</strong>
-            <span>Start the server with one or more roots containing a bruegel.toml manifest.</span>
-          </div>
-        )}
-        <div className="project-list">
-          {index?.projects.map((project) => (
-            <a className="project-row" href={project.href} key={project.project_id}>
-              <div className="project-row-main">
-                <strong>{project.title}</strong>
-                <span>{project.description || "No description"}</span>
-              </div>
-              <div className="project-row-meta">
-                <code>{project.project_id}</code>
-                <Badge tone={project.raster_available ? "success" : "warning"}>
-                  {project.raster_available ? "Raster ready" : "Raster unavailable"}
-                </Badge>
-                <span>{project.group_count} {project.group_count === 1 ? "group" : "groups"}</span>
-              </div>
-              <span className="project-open">Open</span>
-            </a>
-          ))}
-        </div>
-      </section>
-    </main>
-  );
+  return projectId ? <Workbench projectId={projectId} /> : <ProjectDashboard />;
 }
 
 function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: string }) {
@@ -345,6 +277,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
   const [enrichmentOpen, setEnrichmentOpen] = useState(false);
+  const [assistanceOpen, setAssistanceOpen] = useState(false);
   const [nucleusProposalState, setNucleusProposalState] = useState<{
     pending: boolean;
     message: string | null;
@@ -1740,6 +1673,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           <code>{project.project_id}</code>
         </div>
         <div className="header-actions">
+          {profileDocument && (
+            <Button onClick={() => setAssistanceOpen(true)}>Review cells</Button>
+          )}
           {transcriptOverlay && (
             <Button
               disabled={!canAnalyzeTranscripts}
@@ -2656,6 +2592,29 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           />
         )}
       </div>
+      {profileDocument && (
+        <AnnotationAssistance
+          project={project}
+          document={profileDocument}
+          open={assistanceOpen}
+          canEdit={canEditProfile}
+          onClose={() => setAssistanceOpen(false)}
+          onLocate={(id) => {
+            cancelActiveTool();
+            setActiveGroupId(profileDocument.spec.group_id);
+            mapEditorRef.current?.selectFeature(profileDocument.spec.group_id, id);
+            setAssistanceOpen(false);
+          }}
+          onApplyType={(id, cellType, candidate) => {
+            if (!canEditProfile) return;
+            cancelActiveTool();
+            setActiveGroupId(profileDocument.spec.group_id);
+            mapEditorRef.current?.selectFeature(profileDocument.spec.group_id, id);
+            if (candidate) mapEditorRef.current?.toggleSelectedCandidate(cellType);
+            else mapEditorRef.current?.classifySelected(cellType);
+          }}
+        />
+      )}
       {enrichmentOpen && transcriptOverlay?.transcript_enrichment_url && selection?.feature.geometry && (
         <TranscriptEnrichmentModal
           overlay={transcriptOverlay}

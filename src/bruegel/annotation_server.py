@@ -32,6 +32,7 @@ from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from ._tile_cache import TileCache
+from .annotation_assistance import register_annotation_assistance_routes
 from .annotation_profiles import (
     CellNucleusDiagnostic,
     reconcile_cell_nucleus_annotations,
@@ -54,6 +55,7 @@ from .annotations import (
     write_annotations_geojson,
 )
 from .direct_view import DirectViewError, resolve_direct_view
+from .project_management import register_project_management_routes
 
 EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
@@ -2165,6 +2167,9 @@ def create_annotation_app(
             media_type="image/png",
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
         )
+
+    register_project_management_routes(app, catalog)
+    register_annotation_assistance_routes(app, catalog, cached_transcript_overlay)
 
     @app.get("/")
     @app.get("/annotations/")

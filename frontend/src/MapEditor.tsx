@@ -12,11 +12,9 @@ import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
 import { altKeyOnly, pointerMove, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
 import { createEmpty, extend, intersects } from "ol/extent";
-import TileLayer from "ol/layer/Tile";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
 import { addCoordinateTransforms } from "ol/proj";
-import TileImage from "ol/source/TileImage";
 import VectorSource from "ol/source/Vector";
 import { Circle as CircleStyle, Fill, Stroke, Style } from "ol/style";
 import TileGrid from "ol/tilegrid/TileGrid";
@@ -33,6 +31,7 @@ import {
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
 import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics";
 import { cellDensityColor } from "./cellViewSemantics";
+import { createViewerTileLayer, ViewerTileSource, type ViewerTileLayer } from "./tileRendering";
 import type {
   AnnotationValue,
   CellViewColorBy,
@@ -409,8 +408,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const mapRef = useRef<OlMap | null>(null);
   const mapProjectionRef = useRef<Projection | null>(null);
   const canonicalProjectionRef = useRef<Projection | null>(null);
-  const layersRef = useRef(new globalThis.Map<string, TileLayer<TileImage> | BruegelVectorLayer>());
-  const expressionSourcesRef = useRef(new globalThis.Map<string, TileImage>());
+  const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer>());
+  const expressionSourcesRef = useRef(new globalThis.Map<string, ViewerTileSource>());
   const sourcesRef = useRef(new globalThis.Map<string, VectorSource<VectorFeature>>());
   const groupSpecsRef = useRef(new globalThis.Map(groups.map((group) => [group.spec.group_id, group.spec])));
   const lockedGroupIdsRef = useRef(new Set(lockedGroupIds));
@@ -1281,7 +1280,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     mapProjectionRef.current = mapProjection;
     canonicalProjectionRef.current = canonicalProjection;
 
-    const allLayers: Array<TileLayer<TileImage> | BruegelVectorLayer> = [];
+    const allLayers: Array<ViewerTileLayer | BruegelVectorLayer> = [];
     const maximumLevels = Math.max(1, ...project.rasters.map((raster) => raster.level_count));
     const overlayRaster = project.rasters.find((raster) => raster.available);
     const overlayLevels = overlayLevelCount(project);
@@ -1295,8 +1294,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         resolutions: resolutions(raster.level_count),
         tileSize: raster.tile_size
       });
-      const layer = new TileLayer({
-        source: new TileImage({
+      const layer = createViewerTileLayer({
+        source: new ViewerTileSource({
           projection: mapProjection,
           tileGrid,
           tileUrlFunction: (coordinate) => tileUrl(raster.tile_url, raster.level_count, coordinate),
@@ -1321,8 +1320,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         resolutions: viewResolutions(overlayLevels),
         tileSize: defaultTileSize
       });
-      const layer = new TileLayer({
-        source: new TileImage({
+      const layer = createViewerTileLayer({
+        source: new ViewerTileSource({
           projection: mapProjection,
           tileGrid,
           key: overlayTileStateKey(
@@ -1356,7 +1355,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         resolutions: viewResolutions(overlayLevels),
         tileSize: defaultTileSize
       });
-      const source = new TileImage({
+      const source = new ViewerTileSource({
         projection: mapProjection,
         tileGrid,
         tileUrlFunction: (coordinate) => expressionTileUrl(
@@ -1367,7 +1366,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         ),
         wrapX: false
       });
-      const layer = new TileLayer({
+      const layer = createViewerTileLayer({
         source,
         visible: expression.available && expression.visible,
         opacity: expression.opacity,
@@ -1522,6 +1521,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       onCoordinateChangeRef.current("x --  y --");
     };
     map.getViewport().addEventListener("mouseleave", clearPointerState);
+    const restoreRendering = () => map.render();
+    map.getViewport().addEventListener("webglcontextrestored", restoreRendering, true);
 
     mapRef.current = map;
     selectRef.current = select;
@@ -1529,9 +1530,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       select.getFeatures().clear();
       clearPointerState();
       map.getViewport().removeEventListener("mouseleave", clearPointerState);
+      map.getViewport().removeEventListener("webglcontextrestored", restoreRendering, true);
       focusedFeatureRef.current = null;
       emitSelection();
       map.setTarget(undefined);
+      for (const layer of layersRef.current.values()) layer.dispose();
+      map.dispose();
       mapRef.current = null;
       selectRef.current = null;
       modifyFeaturesRef.current.clear();
@@ -1571,7 +1575,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         { settingKey: overlayKey(overlayId), ringIndex }
       ] as const)
     ));
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const hasVisiblePulse = pulsingOverlayGroups.some(({ overlayId, groupId }) => {
+      const group = overlayViewStates[overlayId]?.groups.find((item) => item.id === groupId);
+      return layerSettings[overlayKey(overlayId)]?.visible && group?.enabled &&
+        group.genes.some((gene) => gene.enabled);
+    });
     let animationFrame = 0;
     for (const [key, setting] of Object.entries(layerSettings)) {
       const layer = layersRef.current.get(key);
@@ -1598,18 +1607,28 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         const setting = layerSettings[settingKey];
         if (layer && setting) {
           const focusOpacity = emphasizedGroupId ? .16 : 1;
-          const pulseOpacity = reducedMotion
+          const pulseOpacity = motionPreference.matches
             ? ringIndex === 1 ? .65 : 0
             : Math.max(0, 1 - Math.abs(ringIndex - pulsePosition));
           layer.setOpacity(setting.opacity * focusOpacity * pulseOpacity);
         }
       }
-      if (!reducedMotion && pulsingLayers.size > 0) {
+      if (!motionPreference.matches && hasVisiblePulse && !document.hidden) {
         animationFrame = window.requestAnimationFrame(applyOpacities);
       }
     }
-    applyOpacities(0);
-    return () => window.cancelAnimationFrame(animationFrame);
+    const restart = () => {
+      window.cancelAnimationFrame(animationFrame);
+      applyOpacities(performance.now());
+    };
+    restart();
+    document.addEventListener("visibilitychange", restart);
+    motionPreference.addEventListener("change", restart);
+    return () => {
+      window.cancelAnimationFrame(animationFrame);
+      document.removeEventListener("visibilitychange", restart);
+      motionPreference.removeEventListener("change", restart);
+    };
   }, [emphasizedGroupId, layerSettings, overlayViewStates, pulsingOverlayGroupsKey]);
 
   useEffect(() => {
@@ -1630,8 +1649,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }
     for (const overlay of project.overlays) {
       const layer = layersRef.current.get(overlayKey(overlay.overlay_id));
-      const source = layer instanceof TileLayer ? layer.getSource() : null;
-      if (!source) continue;
+      const source = layer?.getSource();
+      if (!(source instanceof ViewerTileSource)) continue;
       const state = overlayViewStates[overlay.overlay_id];
       const pulsingGroupIds = pulsingByOverlay.get(overlay.overlay_id) ?? new Set<string>();
       source.setTileUrlFunction(
@@ -1646,9 +1665,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           const key = pulsingOverlayKey(overlay.overlay_id, groupId, ringIndex);
           desiredPulseKeys.add(key);
           let pulseLayer = layersRef.current.get(key);
-          if (!(pulseLayer instanceof TileLayer)) {
-            pulseLayer = new TileLayer({
-              source: new TileImage({
+          if (!pulseLayer) {
+            pulseLayer = createViewerTileLayer({
+              source: new ViewerTileSource({
                 projection: mapProjection,
                 tileGrid: new TileGrid({
                   extent,
@@ -1659,6 +1678,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
                 transition: 0,
                 wrapX: false
               }),
+              opacity: window.matchMedia("(prefers-reduced-motion: reduce)").matches && ringIndex === 1
+                ? (layerSettings[overlayKey(overlay.overlay_id)]?.opacity ?? 1) * (emphasizedGroupId ? .16 : 1) * .65
+                : 0,
               zIndex: 30 + ringIndex
             });
             layersRef.current.set(key, pulseLayer);
@@ -1666,7 +1688,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           }
           const pulseSource = pulseLayer.getSource();
           const pulseState = { groups: [group] };
-          pulseSource?.setTileUrlFunction(
+          if (!(pulseSource instanceof ViewerTileSource)) continue;
+          pulseSource.setTileUrlFunction(
             (coordinate) => overlayTileUrl(overlay, pulseState, levelCount, coordinate, ringRadius),
             overlayTileStateKey(overlay, pulseState, levelCount, ringRadius)
           );
@@ -1681,6 +1704,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     for (const [key, layer] of layersRef.current) {
       if (!key.startsWith("overlay-pulse:") || desiredPulseKeys.has(key)) continue;
       map.removeLayer(layer);
+      layer.dispose();
       layersRef.current.delete(key);
     }
   }, [overlayViewStates, project, pulsingOverlayGroupsKey]);

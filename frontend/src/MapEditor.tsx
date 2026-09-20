@@ -61,6 +61,7 @@ interface MapEditorProps {
   project: ProjectDetail;
   groups: LoadedGroup[];
   layerSettings: LayerSettings;
+  comparisonStyles?: Record<string, Record<string, string>>;
   expressionViewStates: ExpressionViewStates;
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
@@ -267,7 +268,8 @@ function vectorStyle(
   emphasized: boolean,
   cellViewColorBy: CellViewColorBy,
   cellViewDensities: Record<string, number>,
-  cellViewDensityMaximum: number
+  cellViewDensityMaximum: number,
+  comparisonColors?: Record<string, string>
 ): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
   const incompleteStyle = new Style({
@@ -283,10 +285,12 @@ function vectorStyle(
     fill: new Fill({ color: "rgba(255,255,255,.1)" })
   });
   return (feature) => {
+    const comparisonColor = comparisonColors?.[featureIdentifier(feature as VectorFeature)];
+    if (comparisonColors && !comparisonColor) return [];
     const kind = feature.get("annotation_kind");
     const segmentationRegion = profile ? kind === "Cell"
       : ["Polygon", "MultiPolygon"].includes(feature.getGeometry()?.getType() ?? "");
-    const color = emphasized && segmentationRegion && cellViewColorBy === "gene_density"
+    const color = comparisonColor ?? (emphasized && segmentationRegion && cellViewColorBy === "gene_density"
       ? cellDensityColor(cellViewDensities[featureIdentifier(feature as VectorFeature)], cellViewDensityMaximum)
       : profile
       ? profileAnnotationColor(
@@ -297,7 +301,7 @@ function vectorStyle(
           emphasized && cellViewColorBy === "cell_type" ? "type" : displayMode,
           kind !== "Nucleus" || Boolean(feature.get("parent_cell_id"))
         )
-      : annotationColor(spec, kind, feature.get("cell_type"));
+      : annotationColor(spec, kind, feature.get("cell_type")));
     const styleKey = `${color}:${profile ? String(kind) : "generic"}`;
     let style = styles.get(styleKey);
     if (!style) {
@@ -307,9 +311,10 @@ function vectorStyle(
           color,
           width: strokeWidth,
           offset: profile && kind === "Cell" ? strokeWidth / 2 : undefined,
-          lineDash: profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
+          lineDash: comparisonColors ? (spec.comparison ? [7, 5] : undefined)
+            : profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
-        fill: new Fill({ color: `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
+        fill: new Fill({ color: `${color}${comparisonColors ? (spec.comparison ? "45" : "12") : emphasized && segmentationRegion ? "b8" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),
@@ -323,7 +328,7 @@ function vectorStyle(
     );
     const profileIncomplete = profile && kind === "Cell" &&
       !feature.get("cell_type") && !(feature.get("cell_type_candidates") as unknown[] | undefined)?.length;
-    const base = missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic")
+    const base = !comparisonColors && (missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic"))
       ? [incompleteStyle, style]
       : [style];
     return feature.get("_bruegel_hover") ? [...base, hoverStyle] : base;
@@ -375,6 +380,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     project,
     groups,
     layerSettings,
+    comparisonStyles,
     expressionViewStates,
     overlayViewStates,
     activeGroupId,
@@ -433,6 +439,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const profileDisplayModeRef = useRef(profileDisplayMode);
   const profileLineWeightRef = useRef(profileLineWeight);
   const emphasizedGroupIdRef = useRef(emphasizedGroupId);
+  const comparisonStylesRef = useRef(comparisonStyles);
+  comparisonStylesRef.current = comparisonStyles;
   const cellViewRef = useRef({
     colorBy: cellViewColorBy,
     densities: cellViewDensities,
@@ -484,7 +492,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       if (!spec) return halo;
       const emphasized = groupId === emphasizedGroupIdRef.current;
       const cellView = cellViewRef.current;
-      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}:${emphasized}:${cellView.colorBy}:${cellView.revision}`;
+      const colors = comparisonStylesRef.current?.[groupId];
+      const styleKey = `${groupId}:${profileDisplayModeRef.current}:${profileLineWeightRef.current}:${emphasized}:${cellView.colorBy}:${cellView.revision}:${JSON.stringify(colors)}`;
       let style = styles.get(styleKey);
       if (!style) {
         style = vectorStyle(
@@ -495,7 +504,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           emphasized,
           cellView.colorBy,
           cellView.densities,
-          cellView.maximum
+          cellView.maximum,
+          colors
         );
         styles.set(styleKey, style);
       }
@@ -1569,15 +1579,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           group.spec.group_id === emphasizedGroupId,
           cellViewColorBy,
           cellViewDensities,
-          cellViewDensityMaximum
+          cellViewDensityMaximum,
+          comparisonStyles?.[group.spec.group_id]
         ));
       }
     }
-  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight]);
+  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
 
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
-  }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight]);
+  }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
 
   useEffect(() => {
     const pulsingLayers = new Map(pulsingOverlayGroups.flatMap(({ overlayId, groupId }) =>

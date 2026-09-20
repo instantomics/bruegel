@@ -217,6 +217,36 @@ export interface VectorGroupSpec {
   draft_exists: boolean;
   import_initial_url: string | null;
   normalize_polygons_url: string | null;
+  comparison?: {
+    reference_group_id: string;
+    type_mapping: Record<string, string[]>;
+    provenance: Record<string, JsonPrimitive>;
+  } | null;
+  comparison_url?: string | null;
+}
+
+export type ComparisonStatus = "agreement" | "disagreement" | "untyped" | "unmatched_reference" | "unmatched_prediction";
+export interface TypingComparisonRow {
+  reference_id: string | null;
+  prediction_id: string | null;
+  reference_types: string[];
+  accepted_types: string[];
+  predicted_type: string | null;
+  iou: number | null;
+  probabilities: Record<string, number>;
+  accepted_probability: number | null;
+  status: ComparisonStatus;
+}
+export interface TypingComparisonResult {
+  reference_group_id: string;
+  prediction_group_id: string;
+  reference_revision: string;
+  prediction_revision: string;
+  reference_count: number;
+  prediction_count: number;
+  matched_count: number;
+  counts: Partial<Record<ComparisonStatus, number>>;
+  rows: TypingComparisonRow[];
 }
 
 export interface ProjectDetail {

@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import json
 import math
 import os
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal
 
@@ -145,6 +146,12 @@ class FieldConfig(StrictModel):
         )
 
 
+class ComparisonConfig(StrictModel):
+    reference_group_id: str = Field(pattern=_ID_PATTERN)
+    type_mapping: dict[str, list[str]] = Field(default_factory=dict)
+    provenance: dict[str, JsonScalar] = Field(default_factory=dict)
+
+
 class VectorGroupConfig(StrictModel):
     group_id: str = Field(pattern=_ID_PATTERN)
     geometry_types: list[Literal["polygon", "point", "path"]] = Field(min_length=1)
@@ -162,6 +169,7 @@ class VectorGroupConfig(StrictModel):
     visible: bool = True
     opacity: float | None = Field(default=None, ge=0.0, le=1.0)
     color: str | None = None
+    comparison: ComparisonConfig | None = None
 
     @model_validator(mode="after")
     def validate_group(self) -> VectorGroupConfig:
@@ -463,9 +471,30 @@ class ProjectCatalog:
 
     def get(self, project_id: str) -> AnnotationProject:
         try:
-            return self._projects[project_id]
+            project = self._projects[project_id]
         except KeyError as error:
             raise KeyError(project_id) from error
+        return with_imported_groups(project)
+
+
+def with_imported_groups(project: AnnotationProject) -> AnnotationProject:
+    """Read independently published, read-only layers without changing source manifests."""
+    groups = list(project.groups)
+    ids = {group.config.group_id for group in groups}
+    for path in sorted((project.output_path / "imports").glob("*/layer.json")):
+        _reject_symlink_path(project.output_path, path, "imported layer")
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if payload.get("schema_version") != 1 or payload.get("project_id") != project.project_id:
+            raise ManifestError(f"imported layer has an incompatible project identity: {path}")
+        config = VectorGroupConfig.model_validate(payload["group"])
+        if config.editable or config.group_id in ids:
+            raise ManifestError(f"imported layer must be read-only with a unique ID: {path}")
+        group = _resolve_group(path.parent, project.output_path, config)
+        if config.comparison and config.comparison.reference_group_id not in ids:
+            raise ManifestError(f"imported comparison names an unknown reference group: {path}")
+        groups.append(group)
+        ids.add(config.group_id)
+    return replace(project, groups=tuple(groups))
 
 
 def discover_annotation_projects(roots: list[str | Path]) -> ProjectCatalog:

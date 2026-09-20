@@ -129,6 +129,16 @@ Polygon or MultiPolygon geometries, including holes.
 
 ### Image annotation application
 
+Candidate comparisons are read-only inspection of model predictions against the
+current saved manual cells. Geometric matches are one-to-one at IoU at least
+0.5; typing agreement means the predicted top label belongs to the manual
+annotation's accepted label set. Full submitted probabilities remain available
+alongside hard-label agreement. Ambiguous manual labels use their union of
+accepted types, with any cross-taxonomy mapping supplied by the evidence owner.
+Unmatched predictions in a partially annotated field are not established false
+positives. This live comparison includes all manual cells and is not an immutable
+benchmark evaluation or a reconstruction of its eligibility rules.
+
 Convert a full-resolution tiled TIFF or BigTIFF to an OME-NGFF Zarr v2 pyramid
 without materializing the slide. The OME-NGFF 0.4 arrays use conformant `(c, y, x)`
 axis order. Level 0 is padded with white pixels on the bottom and right until both

@@ -12,6 +12,7 @@ import {
   getDirectView,
   getGroup,
   getProject,
+  getTypingComparison,
   importGeneratedInitial,
   normalizeGroupPolygons,
   putGroup,
@@ -25,6 +26,7 @@ import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
+import { TypingComparison, comparisonColors } from "./TypingComparison";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
   ANNOTATION_PALETTE,
@@ -82,7 +84,9 @@ import type {
   SelectedAnnotation,
   TranscriptEnrichmentReferenceMode,
   TranscriptEnrichmentResponse,
-  VectorGroupSpec
+  VectorGroupSpec,
+  ComparisonStatus,
+  TypingComparisonResult
 } from "./types";
 
 type SaveStatus = "clean" | "dirty" | "saving" | "error" | "conflict";
@@ -252,6 +256,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
+  const [comparisonGroupId, setComparisonGroupId] = useState<string | null>(null);
+  const [comparisonResult, setComparisonResult] = useState<TypingComparisonResult | null>(null);
+  const [comparisonPending, setComparisonPending] = useState(false);
+  const [comparisonError, setComparisonError] = useState<string | null>(null);
+  const [comparisonFilter, setComparisonFilter] = useState<ComparisonStatus | "all">("all");
+  const [comparisonColorBy, setComparisonColorBy] = useState<"agreement" | "type">("agreement");
+  const comparisonGroup = project?.groups.find((group) => group.group_id === comparisonGroupId);
+  const comparisonReferenceId = comparisonGroup?.comparison?.reference_group_id;
+  const comparisonReference = documents?.find((doc) => doc.spec.group_id === comparisonReferenceId);
+  const comparisonPrediction = documents?.find((doc) => doc.spec.group_id === comparisonGroupId);
   const [displayView, setDisplayView] = useState<DisplayView>("standard");
   const [segmentationGroupId, setSegmentationGroupId] = useState<string | null>(null);
   const [annotationOverlayStates, setAnnotationOverlayStates] = useState<OverlayViewStates>({});
@@ -267,7 +281,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [defaultCellType, setDefaultCellType] = useState<string | null>("Uncertain");
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
-  const emphasizedGroupId = displayView === "segmentation" ? segmentationGroupId : null;
+  const emphasizedGroupId = workingMode !== "comparison" && displayView === "segmentation" ? segmentationGroupId : null;
   const [cellViewColorBy, setCellViewColorBy] = useState<CellViewColorBy>("cell_type");
   const [cellViewGene, setCellViewGene] = useState<OverlayCategory | null>(null);
   const [cellDensityState, setCellDensityState] = useState<{
@@ -345,6 +359,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         const restoredOverlayStates = loadOverlayViewStates(detail);
         const restoredExplorationStates = loadOverlayViewStates(detail, "exploration");
         const viewerPreferences = loadViewerPreferences(detail);
+        const query = new URLSearchParams(window.location.search);
+        if (query.get("mode") === "comparison") viewerPreferences.mode = "comparison";
+        setComparisonGroupId(detail.groups.find((group) => group.comparison_url && group.group_id === query.get("candidate"))?.group_id ?? detail.groups.find((group) => group.comparison_url)?.group_id ?? null);
         const scalingRefreshes = detail.overlays.flatMap((overlay) => {
           const names = [...new Set([
             ...restoredGeneNames(restoredOverlayStates[overlay.overlay_id]),
@@ -493,10 +510,73 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (
         !groupLoads[spec.group_id] &&
         (layerSettings[`group:${spec.group_id}`]?.visible ||
+          (workingMode === "comparison" && (spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId)) ||
           (tableOpen && activeGroupId === spec.group_id) || enrichmentOpen)
       ) void loadReferenceGroup(spec);
     }
-  }, [project, documents, layerSettings, tableOpen, activeGroupId, groupLoads, enrichmentOpen]);
+  }, [project, documents, layerSettings, tableOpen, activeGroupId, groupLoads, enrichmentOpen, workingMode, comparisonGroupId, comparisonReferenceId]);
+
+  useEffect(() => {
+    setComparisonResult(null);
+    setComparisonError(null);
+    setComparisonPending(false);
+    if (workingMode !== "comparison" || !comparisonGroup?.comparison_url || !comparisonReference || !comparisonPrediction) return;
+    if (comparisonReference.status !== "clean") {
+      setComparisonError("Save or resolve manual edits before comparing the saved annotations.");
+      return;
+    }
+    const controller = new AbortController();
+    setComparisonPending(true);
+    getTypingComparison(comparisonGroup.comparison_url, controller.signal).then((result) => {
+      if (result.reference_revision !== comparisonReference.payload.revision || result.prediction_revision !== comparisonPrediction.payload.revision) {
+        throw new Error("A layer changed on the server. Reload the page to compare its current revision.");
+      }
+      if (!controller.signal.aborted) setComparisonResult(result);
+    }).catch((error) => {
+      if (!controller.signal.aborted) setComparisonError(messageFrom(error));
+    }).finally(() => {
+      if (!controller.signal.aborted) setComparisonPending(false);
+    });
+    return () => controller.abort();
+  }, [workingMode, comparisonGroup?.comparison_url, comparisonReference?.status, comparisonReference?.payload.revision, comparisonPrediction?.payload.revision]);
+
+  const comparisonStyles = useMemo(() => {
+    if (workingMode !== "comparison" || !comparisonResult || !comparisonGroup || !comparisonReference) return undefined;
+    const styles: Record<string, Record<string, string>> = {
+      [comparisonResult.reference_group_id]: {}, [comparisonResult.prediction_group_id]: {}
+    };
+    for (const row of comparisonResult.rows) {
+      if (comparisonFilter !== "all" && comparisonFilter !== row.status) continue;
+      const color = comparisonColors[row.status];
+      if (row.reference_id) styles[comparisonResult.reference_group_id][row.reference_id] = comparisonColorBy === "agreement" ? color : cellTypeColor(comparisonReference.spec, row.reference_types[0]);
+      if (row.prediction_id) {
+        const alias = Object.entries(comparisonGroup.comparison!.type_mapping).find(([, labels]) => labels.length === 1 && labels[0] === row.predicted_type)?.[0] ?? row.predicted_type;
+        styles[comparisonResult.prediction_group_id][row.prediction_id] = comparisonColorBy === "agreement" ? color : cellTypeColor(comparisonReference.spec, alias);
+      }
+    }
+    return styles;
+  }, [workingMode, comparisonResult, comparisonGroup, comparisonReference, comparisonFilter, comparisonColorBy]);
+
+  const effectiveLayerSettings = useMemo(() => {
+    if (workingMode !== "comparison" || !project) return layerSettings;
+    const next = { ...layerSettings };
+    for (const group of project.groups) {
+      const key = `group:${group.group_id}`;
+      next[key] = { ...next[key], visible: Boolean(next[key]?.visible) && (group.group_id === comparisonGroupId || group.group_id === comparisonReferenceId) };
+    }
+    return next;
+  }, [workingMode, project, layerSettings, comparisonGroupId, comparisonReferenceId]);
+
+  useEffect(() => {
+    if (workingMode !== "comparison" || !comparisonGroupId || !comparisonReferenceId) return;
+    setLayerSettings((current) => {
+      const next = { ...current };
+      for (const id of [comparisonGroupId, comparisonReferenceId]) {
+        next[`group:${id}`] = { ...next[`group:${id}`], visible: true };
+      }
+      return next;
+    });
+  }, [workingMode, comparisonGroupId, comparisonReferenceId]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -909,7 +989,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         return;
       }
       if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
-      if (workingMode === "exploration") {
+      if (workingMode !== "annotation") {
         if (key === "l" && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault();
           mapEditorRef.current?.zoomToSelected();
@@ -1736,6 +1816,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           <code>{project.project_id}</code>
         </div>
         <div className="header-actions">
+          {workingMode !== "comparison" && comparisonGroupId && (
+            <Button onClick={() => changeWorkingMode("comparison")}>Compare candidate</Button>
+          )}
           {workingMode === "annotation" && profileDocument && (
             <Button onClick={() => setAssistanceOpen(true)}>Review cells</Button>
           )}
@@ -1758,15 +1841,32 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             <select aria-label="Working mode" value={workingMode} onChange={(event) => changeWorkingMode(event.target.value as WorkingMode)}>
               <option value="annotation">Annotation</option>
               <option value="exploration">Exploration</option>
+              <option value="comparison">Comparison</option>
             </select>
           </label>
-          <label>View
+          {workingMode !== "comparison" && <label>View
             <select aria-label="Display view" value={displayView} onChange={(event) => changeDisplayView(event.target.value as DisplayView)}>
               <option value="standard">Standard</option>
               <option value="segmentation" disabled={!segmentationGroupId}>Segmentation</option>
             </select>
-          </label>
-          {displayView === "segmentation" && (
+          </label>}
+          {workingMode === "comparison" && <>
+            <label>Candidate
+              <select aria-label="Comparison candidate" value={comparisonGroupId ?? ""} onChange={(event) => {
+                setComparisonGroupId(event.target.value); setComparisonFilter("all"); mapEditorRef.current?.clearSelection();
+              }}>
+                {!comparisonGroupId && <option value="">No imported candidates</option>}
+                {project.groups.filter((group) => group.comparison_url).map((group) => <option key={group.group_id} value={group.group_id}>{group.label}</option>)}
+              </select>
+            </label>
+            <label>Color
+              <select aria-label="Comparison coloring" value={comparisonColorBy} onChange={(event) => setComparisonColorBy(event.target.value as "agreement" | "type")}>
+                <option value="agreement">Typing agreement</option><option value="type">Cell type</option>
+              </select>
+            </label>
+            <span className="mode-description">Read-only · compare candidate and manual cells</span>
+          </>}
+          {workingMode !== "comparison" && displayView === "segmentation" && (
             <>
               <label>Layer
                 <select aria-label="Segmentation layer" value={segmentationGroupId ?? ""} onChange={(event) => changeDisplayView("segmentation", event.target.value)}>
@@ -1911,7 +2011,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Point overlays">
-            {project.overlays.map((layer) => workingMode === "exploration" ? (
+            {project.overlays.map((layer) => workingMode !== "annotation" ? (
               <ExploreTranscriptControl
                 key={layer.overlay_id}
                 overlay={layer}
@@ -1964,7 +2064,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Vector groups">
-            {project.groups.map((spec) => {
+            {project.groups.filter((spec) => workingMode !== "comparison" || spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId).map((spec) => {
               const document = documents.find((item) => item.spec.group_id === spec.group_id);
               const loadState = groupLoads[spec.group_id];
               const choices = cellTypeChoices(spec);
@@ -1975,7 +2075,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   <LayerControl
                     label={spec.label}
                     detail={document
-                      ? `${document.payload.geojson.features.length} features · ${spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
+                      ? `${document.payload.geojson.features.length} features · ${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
                       : loadState?.status === "loading" ? "Loading reference…"
                         : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
                     color={spec.color}
@@ -2033,7 +2133,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
         <section className="map-column">
           <div className="map-toolbar" aria-label={workingMode === "annotation" ? "Drawing tools" : "Exploration tools"}>
-            {workingMode === "exploration" ? (
+            {workingMode !== "annotation" ? (
               <div className="tool-group">
                 <span className="mode-description">Inspect and navigate</span>
                 <Button active={!bulkSelectMode} onClick={() => setBulkSelectMode(false)}>Single</Button>
@@ -2410,7 +2510,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               ref={mapEditorRef}
               project={project}
               groups={documents}
-              layerSettings={layerSettings}
+              layerSettings={effectiveLayerSettings}
+              comparisonStyles={comparisonStyles}
               expressionViewStates={expressionViewStates}
               overlayViewStates={renderableOverlayViewStates}
               activeGroupId={activeGroupId}
@@ -2435,7 +2536,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               lockedGroupIds={documents
                 .filter((document) =>
                   document.status === "conflict" ||
-                  workingMode === "exploration" ||
+                  workingMode !== "annotation" ||
                   (nucleusProposalState.pending && document.spec.group_id === profileDocument?.spec.group_id)
                 )
                 .map((document) => document.spec.group_id)}
@@ -2488,7 +2589,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   : undefined
             }
           />
-          {workingMode === "exploration" ? (
+          {workingMode === "comparison" ? <TypingComparison
+            result={comparisonResult} group={comparisonGroup} selection={selection}
+            filter={comparisonFilter} onFilter={(value) => { setComparisonFilter(value); mapEditorRef.current?.clearSelection(); }}
+            pending={comparisonPending} error={comparisonError}
+            onSelect={(row) => {
+              if (!comparisonResult) return;
+              mapEditorRef.current?.clearSelection();
+              if (row.reference_id) mapEditorRef.current?.selectFeatures(comparisonResult.reference_group_id, [row.reference_id], "add");
+              if (row.prediction_id) mapEditorRef.current?.selectFeatures(comparisonResult.prediction_group_id, [row.prediction_id], "add");
+              mapEditorRef.current?.zoomToSelected();
+            }}
+          /> : workingMode === "exploration" ? (
             <>
               {selection && selectedDocument ? (
                 <section className="exploration-inspector">

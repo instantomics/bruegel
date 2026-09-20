@@ -22,7 +22,7 @@ export interface ProfileViewPreferences {
   cellViewGene: string | null;
 }
 
-export type WorkingMode = "annotation" | "exploration";
+export type WorkingMode = "annotation" | "exploration" | "comparison";
 export type DisplayView = "standard" | "segmentation";
 export interface ViewerPreferences {
   mode: WorkingMode;
@@ -304,7 +304,7 @@ export function loadViewerPreferences(project: ProjectDetail): ViewerPreferences
     }
     const parsed = JSON.parse(stored);
     return {
-      mode: parsed.mode === "annotation" || parsed.mode === "exploration" ? parsed.mode : fallback.mode,
+      mode: parsed.mode === "annotation" || parsed.mode === "exploration" || parsed.mode === "comparison" ? parsed.mode : fallback.mode,
       view: parsed.view === "segmentation" && polygonGroups.length > 0 ? "segmentation" : "standard",
       segmentationGroupId: polygonGroups.some((group) => group.group_id === parsed.segmentationGroupId)
         ? parsed.segmentationGroupId : fallback.segmentationGroupId

@@ -41,6 +41,7 @@ from .annotation_profiles import (
 )
 from .annotation_projects import (
     AnnotationProject,
+    ComparisonConfig,
     ProjectCatalog,
     ResolvedExpression,
     ResolvedOverlay,
@@ -56,6 +57,7 @@ from .annotations import (
 )
 from .direct_view import DirectViewError, resolve_direct_view
 from .project_management import register_project_management_routes
+from .typing_comparison import compare_typings
 
 EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
@@ -246,6 +248,8 @@ class GroupDescriptor(ApiModel):
     initial_available: bool
     initial_revision: str | None
     draft_exists: bool
+    comparison: ComparisonConfig | None = None
+    comparison_url: str | None = None
 
 
 class ExpressionNormalization(ApiModel):
@@ -1379,6 +1383,32 @@ def create_annotation_app(
             headers={"ETag": f'"{current.revision}"', "Cache-Control": "no-store"},
         )
 
+    @app.get("/api/v1/annotations/{project_id}/groups/{group_id}/typing-comparison")
+    def typing_comparison(project_id: str, group_id: str) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        config = group.config.comparison
+        if config is None:
+            raise BackendError(
+                "comparison_unavailable", "This layer has no comparison reference.", status_code=404
+            )
+        reference = store.current(project, _group(project, config.reference_group_id))
+        prediction = store.current(project, group)
+        try:
+            result = compare_typings(reference.payload, prediction.payload, config.type_mapping)
+        except ValueError as error:
+            raise BackendError("comparison_invalid", str(error), status_code=422) from error
+        return JSONResponse(
+            {
+                **result,
+                "reference_group_id": config.reference_group_id,
+                "prediction_group_id": group_id,
+                "reference_revision": reference.revision,
+                "prediction_revision": prediction.revision,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.put(
         "/api/v1/annotations/{project_id}/groups/{group_id}",
         response_model=GroupWriteResponse,
@@ -2369,6 +2399,10 @@ def _describe_project(
                 initial_available=initial_revision is not None,
                 initial_revision=initial_revision,
                 draft_exists=bool(group.draft_path and group.draft_path.is_file()),
+                comparison=config.comparison,
+                comparison_url=f"{api_root}/groups/{config.group_id}/typing-comparison"
+                if config.comparison and not query_suffix
+                else None,
             )
         )
     config = project.config

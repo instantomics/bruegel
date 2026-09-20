@@ -309,6 +309,23 @@ code,
 }
 
 .mode-description { color: var(--pt-text-muted, #68717d); font-size: 11px; }
+
+.typing-comparison { padding: 14px; font-size: 12px; }
+.typing-comparison h3, .typing-comparison h4 { margin: 0 0 10px; }
+.typing-comparison p { color: var(--pt-text-muted, #68717d); line-height: 1.5; }
+.typing-comparison dt { color: var(--pt-text-muted, #68717d); margin-top: 8px; }
+.typing-comparison dd { margin: 2px 0 0; overflow-wrap: anywhere; }
+.typing-comparison input { width: 100%; padding: 8px; margin: 12px 0; }
+.comparison-legend { display: grid; gap: 5px; margin: 12px 0; }
+.comparison-legend button { display: flex; align-items: center; gap: 7px; padding: 7px; text-align: left; border: 1px solid #d7dce3; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
+.comparison-legend button[aria-pressed="true"] { border-color: #71859d; background: #71859d20; }
+.comparison-legend button span { width: 9px; height: 9px; border-radius: 50%; }
+.comparison-detail { border-block: 1px solid #71859d40; padding: 12px 0; margin-bottom: 12px; }
+.probability-row { display: grid; grid-template-columns: 1fr 70px 42px; align-items: center; gap: 6px; margin: 5px 0; }
+.probability-row meter { width: 70px; }
+.comparison-cells { max-height: 300px; overflow-y: auto; display: grid; gap: 5px; margin-bottom: 14px; }
+.comparison-cells button { display: grid; gap: 4px; padding: 8px; text-align: left; border: 1px solid #71859d40; background: transparent; color: inherit; border-radius: 5px; cursor: pointer; overflow-wrap: anywhere; }
+.comparison-cells button.selected { background: #71859d20; }
 .exploration-inspector { display: grid; gap: 10px; padding: 14px; }
 .exploration-inspector > code { font-size: 10px; overflow-wrap: anywhere; }
 .exploration-inspector small { color: var(--pt-text-muted, #68717d); }

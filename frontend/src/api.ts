@@ -12,7 +12,8 @@ import type {
   ProjectIndex,
   SavedColorProfileGroup,
   TranscriptEnrichmentReferenceMode,
-  TranscriptEnrichmentResponse
+  TranscriptEnrichmentResponse,
+  TypingComparisonResult
 } from "./types";
 
 export const basePath =
@@ -80,6 +81,10 @@ export function getProject(projectId: string): Promise<ProjectDetail> {
   })
     .then(readResponse<ProjectDetail>)
     .then(normalizeProject);
+}
+
+export function getTypingComparison(url: string, signal: AbortSignal): Promise<TypingComparisonResult> {
+  return fetch(url, { signal, headers: { Accept: "application/json" } }).then(readResponse<TypingComparisonResult>);
 }
 
 export function getDirectView(descriptor: string): Promise<ProjectDetail> {

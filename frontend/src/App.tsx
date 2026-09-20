@@ -1753,7 +1753,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             : bulkSelectMode
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
-                ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "type region" : annotationMode}; double-click the final point to finish.`
+                ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish.`
                 : null;
 
   function cancelActiveTool(): void {
@@ -3423,7 +3423,7 @@ function ProfileInspector({
       ? `${selectedProposalCount} Cellpose ${selectedProposalCount === 1 ? "proposal" : "proposals"}`
       : "Next annotation"
     : typeRegions.length > 0
-      ? `${cells.length ? `${cells.length} cells · ` : ""}${typeRegions.length} type ${typeRegions.length === 1 ? "region" : "regions"}`
+      ? `${cells.length ? `${cells.length} cells · ` : ""}${typeRegions.length} ${typeRegions.length === 1 ? "region" : "regions"}`
     : classifiableUnits.length > 0
       ? `${classifiableUnits.length} biological ${classifiableUnits.length === 1 ? "unit" : "units"}${standaloneNuclei.length ? ` · ${standaloneNuclei.length} nucleus-only` : ""}`
       : emptyRegions.length > 0
@@ -3484,7 +3484,7 @@ function ProfileInspector({
         <div className="profile-section-heading"><h3>Draw</h3></div>
         <div className="profile-kind-buttons">
           <Button active={drawingMode === "cell"} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onDraw("cell")}>Cell</Button>
-          <Button active={drawingMode === "type_region"} disabled={!document.spec.editable || document.status === "conflict"} title="Known type, unknown cell count or boundaries" onClick={() => onDraw("type_region")}>Type region</Button>
+          <Button active={drawingMode === "type_region"} disabled={!document.spec.editable || document.status === "conflict"} title="Known type, unknown cell count or boundaries" onClick={() => onDraw("type_region")}>Region</Button>
         </div>
         {(drawingMode === "type_region" || typeRegions.length > 0) && <small>Known type · no cell count or nucleus link</small>}
       </section>}
@@ -3495,7 +3495,7 @@ function ProfileInspector({
             <span>Annotation kind</span>
             <div className="profile-kind-buttons" role="group" aria-label="Annotation kind">
               {(["Cell", "Nucleus", ...(emptyRegionTypes.length > 0 ? ["Empty"] : []), ...(supportsTypeRegions ? ["Type region"] : [])] as ProfileAnnotationKind[]).map((kind) =>
-                <Button key={kind} active={focused.properties.annotation_kind === kind} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onKind(kind)}>{kind}</Button>
+                <Button key={kind} active={focused.properties.annotation_kind === kind} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onKind(kind)}>{kind === "Type region" ? "Region" : kind}</Button>
               )}
             </div>
           </div>
@@ -3599,7 +3599,7 @@ function ProfileInspector({
         <h3>Context</h3>
         {selectedProposalCount === 0 && (nucleusProposalsAvailable || nucleusProposalPending || nucleusProposalMessage) && proposalActions}
         <dl>
-          <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty{contextRegions.length > 0 ? ` · ${contextRegions.length} type regions` : ""}</dd></div>
+          <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty{contextRegions.length > 0 ? ` · ${contextRegions.length} regions` : ""}</dd></div>
           <div>
             <dt>Completeness</dt>
             <dd className={incompleteCells.length ? "warning-text" : ""}>

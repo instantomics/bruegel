@@ -319,7 +319,13 @@ code,
 .comparison-legend { display: grid; gap: 5px; margin: 12px 0; }
 .comparison-legend button { display: flex; align-items: center; gap: 7px; padding: 7px; text-align: left; border: 1px solid #d7dce3; border-radius: 5px; background: transparent; color: inherit; cursor: pointer; }
 .comparison-legend button[aria-pressed="true"] { border-color: #71859d; background: #71859d20; }
-.comparison-legend button span { width: 9px; height: 9px; border-radius: 50%; }
+.comparison-legend button canvas { flex-shrink: 0; border: 1px solid #71859d70; border-radius: 3px; }
+.comparison-legend button span { display: grid; gap: 3px; }
+.comparison-legend button small { color: var(--pt-text-muted, #68717d); }
+.comparison-type-legend { margin: 12px 0; }
+.comparison-type-legend > div { display: flex; flex-wrap: wrap; gap: 7px 12px; margin-top: 9px; }
+.comparison-type-legend span { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+.comparison-type-legend i { width: 10px; height: 10px; border-radius: 2px; flex-shrink: 0; }
 .comparison-detail { border-block: 1px solid #71859d40; padding: 12px 0; margin-bottom: 12px; }
 .probability-row { display: grid; grid-template-columns: 1fr 70px 42px; align-items: center; gap: 6px; margin: 5px 0; }
 .probability-row meter { width: 70px; }

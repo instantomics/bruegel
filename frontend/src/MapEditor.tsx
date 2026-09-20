@@ -31,9 +31,11 @@ import {
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
 import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics";
 import { cellDensityColor } from "./cellViewSemantics";
+import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer, ViewerTileSource, type ViewerTileLayer } from "./tileRendering";
 import type {
   AnnotationValue,
+  ComparisonFeatureStyle,
   CellViewColorBy,
   ExpressionLayerSpec,
   ExpressionViewState,
@@ -61,7 +63,7 @@ interface MapEditorProps {
   project: ProjectDetail;
   groups: LoadedGroup[];
   layerSettings: LayerSettings;
-  comparisonStyles?: Record<string, Record<string, string>>;
+  comparisonStyles?: Record<string, Record<string, ComparisonFeatureStyle>>;
   expressionViewStates: ExpressionViewStates;
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
@@ -269,7 +271,7 @@ function vectorStyle(
   cellViewColorBy: CellViewColorBy,
   cellViewDensities: Record<string, number>,
   cellViewDensityMaximum: number,
-  comparisonColors?: Record<string, string>
+  comparisonColors?: Record<string, ComparisonFeatureStyle>
 ): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
   const incompleteStyle = new Style({
@@ -285,12 +287,12 @@ function vectorStyle(
     fill: new Fill({ color: "rgba(255,255,255,.1)" })
   });
   return (feature) => {
-    const comparisonColor = comparisonColors?.[featureIdentifier(feature as VectorFeature)];
-    if (comparisonColors && !comparisonColor) return [];
+    const comparison = comparisonColors?.[featureIdentifier(feature as VectorFeature)];
+    if (comparisonColors && !comparison) return [];
     const kind = feature.get("annotation_kind");
     const segmentationRegion = profile ? kind === "Cell"
       : ["Polygon", "MultiPolygon"].includes(feature.getGeometry()?.getType() ?? "");
-    const color = comparisonColor ?? (emphasized && segmentationRegion && cellViewColorBy === "gene_density"
+    const color = comparison?.color ?? (emphasized && segmentationRegion && cellViewColorBy === "gene_density"
       ? cellDensityColor(cellViewDensities[featureIdentifier(feature as VectorFeature)], cellViewDensityMaximum)
       : profile
       ? profileAnnotationColor(
@@ -302,7 +304,7 @@ function vectorStyle(
           kind !== "Nucleus" || Boolean(feature.get("parent_cell_id"))
         )
       : annotationColor(spec, kind, feature.get("cell_type")));
-    const styleKey = `${color}:${profile ? String(kind) : "generic"}`;
+    const styleKey = `${color}:${profile ? String(kind) : "generic"}:${comparison?.status ?? ""}`;
     let style = styles.get(styleKey);
     if (!style) {
       const strokeWidth = profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7;
@@ -314,7 +316,7 @@ function vectorStyle(
           lineDash: comparisonColors ? (spec.comparison ? [7, 5] : undefined)
             : profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
-        fill: new Fill({ color: `${color}${comparisonColors ? (spec.comparison ? "45" : "12") : emphasized && segmentationRegion ? "b8" : "24"}` }),
+        fill: new Fill({ color: comparison ? comparisonFill(comparison.status, color) : `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),

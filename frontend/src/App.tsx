@@ -26,7 +26,7 @@ import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
-import { TypingComparison, comparisonColors } from "./TypingComparison";
+import { TypingComparison } from "./TypingComparison";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
   ANNOTATION_PALETTE,
@@ -86,6 +86,7 @@ import type {
   TranscriptEnrichmentResponse,
   VectorGroupSpec,
   ComparisonStatus,
+  ComparisonFeatureStyle,
   TypingComparisonResult
 } from "./types";
 
@@ -261,7 +262,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [comparisonPending, setComparisonPending] = useState(false);
   const [comparisonError, setComparisonError] = useState<string | null>(null);
   const [comparisonFilter, setComparisonFilter] = useState<ComparisonStatus | "all">("all");
-  const [comparisonColorBy, setComparisonColorBy] = useState<"agreement" | "type">("agreement");
   const comparisonGroup = project?.groups.find((group) => group.group_id === comparisonGroupId);
   const comparisonReferenceId = comparisonGroup?.comparison?.reference_group_id;
   const comparisonReference = documents?.find((doc) => doc.spec.group_id === comparisonReferenceId);
@@ -542,20 +542,30 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   const comparisonStyles = useMemo(() => {
     if (workingMode !== "comparison" || !comparisonResult || !comparisonGroup || !comparisonReference) return undefined;
-    const styles: Record<string, Record<string, string>> = {
+    const styles: Record<string, Record<string, ComparisonFeatureStyle>> = {
       [comparisonResult.reference_group_id]: {}, [comparisonResult.prediction_group_id]: {}
     };
+    const manualTypes = cellTypeChoices(comparisonReference.spec);
+    const usedColors = new Set(manualTypes.map((type) => cellTypeColor(comparisonReference.spec, type)));
+    const additionalTypes = cellTypeChoices(comparisonGroup).filter((type) => !manualTypes.includes(type)).sort();
+    const additionalColors = ["#8f6bb3", ...ANNOTATION_PALETTE].filter((color) => !usedColors.has(color));
     for (const row of comparisonResult.rows) {
       if (comparisonFilter !== "all" && comparisonFilter !== row.status) continue;
-      const color = comparisonColors[row.status];
-      if (row.reference_id) styles[comparisonResult.reference_group_id][row.reference_id] = comparisonColorBy === "agreement" ? color : cellTypeColor(comparisonReference.spec, row.reference_types[0]);
+      if (row.reference_id) styles[comparisonResult.reference_group_id][row.reference_id] = {
+        color: row.reference_types.length === 1 ? cellTypeColor(comparisonReference.spec, row.reference_types[0]) : "#858b92",
+        status: row.status
+      };
       if (row.prediction_id) {
         const alias = Object.entries(comparisonGroup.comparison!.type_mapping).find(([, labels]) => labels.length === 1 && labels[0] === row.predicted_type)?.[0] ?? row.predicted_type;
-        styles[comparisonResult.prediction_group_id][row.prediction_id] = comparisonColorBy === "agreement" ? color : cellTypeColor(comparisonReference.spec, alias);
+        styles[comparisonResult.prediction_group_id][row.prediction_id] = {
+          color: manualTypes.includes(alias ?? "") ? cellTypeColor(comparisonReference.spec, alias)
+            : additionalColors[Math.max(0, additionalTypes.indexOf(alias ?? "")) % additionalColors.length] ?? comparisonGroup.color,
+          status: row.status
+        };
       }
     }
     return styles;
-  }, [workingMode, comparisonResult, comparisonGroup, comparisonReference, comparisonFilter, comparisonColorBy]);
+  }, [workingMode, comparisonResult, comparisonGroup, comparisonReference, comparisonFilter]);
 
   const effectiveLayerSettings = useMemo(() => {
     if (workingMode !== "comparison" || !project) return layerSettings;
@@ -1859,12 +1869,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 {project.groups.filter((group) => group.comparison_url).map((group) => <option key={group.group_id} value={group.group_id}>{group.label}</option>)}
               </select>
             </label>
-            <label>Color
-              <select aria-label="Comparison coloring" value={comparisonColorBy} onChange={(event) => setComparisonColorBy(event.target.value as "agreement" | "type")}>
-                <option value="agreement">Typing agreement</option><option value="type">Cell type</option>
-              </select>
-            </label>
-            <span className="mode-description">Read-only · compare candidate and manual cells</span>
+            <span className="mode-description">Read-only · color = cell type · fill pattern = match status</span>
           </>}
           {workingMode !== "comparison" && displayView === "segmentation" && (
             <>
@@ -2590,7 +2595,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             }
           />
           {workingMode === "comparison" ? <TypingComparison
-            result={comparisonResult} group={comparisonGroup} selection={selection}
+            result={comparisonResult} group={comparisonGroup} referenceGroup={comparisonReference?.spec} styles={comparisonStyles} selection={selection}
             filter={comparisonFilter} onFilter={(value) => { setComparisonFilter(value); mapEditorRef.current?.clearSelection(); }}
             pending={comparisonPending} error={comparisonError}
             onSelect={(row) => {

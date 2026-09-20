@@ -226,6 +226,7 @@ export interface VectorGroupSpec {
 }
 
 export type ComparisonStatus = "agreement" | "disagreement" | "untyped" | "unmatched_reference" | "unmatched_prediction";
+export interface ComparisonFeatureStyle { color: string; status: ComparisonStatus }
 export interface TypingComparisonRow {
   reference_id: string | null;
   prediction_id: string | null;

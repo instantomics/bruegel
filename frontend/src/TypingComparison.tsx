@@ -1,18 +1,29 @@
-import { useState } from "react";
-import type { ComparisonStatus, SelectedAnnotation, TypingComparisonResult, TypingComparisonRow, VectorGroupSpec } from "./types";
+import { useEffect, useRef, useState } from "react";
+import { comparisonFill, comparisonPatterns } from "./comparisonAppearance";
+import type { ComparisonFeatureStyle, ComparisonStatus, SelectedAnnotation, TypingComparisonResult, TypingComparisonRow, VectorGroupSpec } from "./types";
 
-export const comparisonColors: Record<ComparisonStatus, string> = {
-  agreement: "#39b88a", disagreement: "#ef715e", untyped: "#c5a0e6",
-  unmatched_reference: "#f6c85f", unmatched_prediction: "#73a9e8"
-};
 export const comparisonLabels: Record<ComparisonStatus, string> = {
   agreement: "Type agrees", disagreement: "Type differs", untyped: "No comparable type",
   unmatched_reference: "Manual cell unmatched", unmatched_prediction: "Prediction unmatched"
 };
 
-export function TypingComparison({ result, group, selection, filter, onFilter, onSelect, pending, error }: {
+function PatternSwatch({ status }: { status: ComparisonStatus }) {
+  const ref = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const context = ref.current?.getContext("2d");
+    if (!context) return;
+    context.clearRect(0, 0, 32, 22);
+    context.fillStyle = comparisonFill(status, "#64748b");
+    context.fillRect(0, 0, 32, 22);
+  }, [status]);
+  return <canvas ref={ref} width={32} height={22} aria-label={comparisonPatterns[status].label} style={{borderStyle:status === "unmatched_prediction" ? "dashed" : "solid"}} />;
+}
+
+export function TypingComparison({ result, group, referenceGroup, styles, selection, filter, onFilter, onSelect, pending, error }: {
   result: TypingComparisonResult | null;
   group: VectorGroupSpec | undefined;
+  referenceGroup: VectorGroupSpec | undefined;
+  styles: Record<string, Record<string, ComparisonFeatureStyle>> | undefined;
   selection: SelectedAnnotation | null;
   filter: ComparisonStatus | "all";
   onFilter: (value: ComparisonStatus | "all") => void;
@@ -27,9 +38,18 @@ export function TypingComparison({ result, group, selection, filter, onFilter, o
   ));
   const rows = result?.rows.filter((row) => (filter === "all" || row.status === filter) &&
     [row.reference_id, row.prediction_id, row.predicted_type, ...row.reference_types].join(" ").toLowerCase().includes(search.toLowerCase())) ?? [];
+  const types = new Map<string, string>();
+  for (const row of result?.rows ?? []) {
+    const manualColor = styles?.[result!.reference_group_id]?.[row.reference_id ?? ""]?.color;
+    const predictedColor = styles?.[result!.prediction_group_id]?.[row.prediction_id ?? ""]?.color;
+    if (manualColor) types.set(row.reference_types.length === 1 ? row.reference_types[0] : "Ambiguous / unspecified manual type", manualColor);
+    const alias = Object.entries(group?.comparison?.type_mapping ?? {}).find(([, labels]) => labels.length === 1 && labels[0] === row.predicted_type)?.[0] ?? row.predicted_type;
+    if (predictedColor && alias) types.set(alias, predictedColor);
+  }
   return <section className="typing-comparison" aria-label="Typing comparison">
     <h3>Candidate vs manual</h3>
-    <p>One-to-one maximum-IoU matching, retained at IoU ≥ 0.5. Manual outlines are solid; predictions are dashed.</p>
+    <p><strong>Color means cell type; fill pattern means match status.</strong> Manual outlines are solid; predictions are dashed. Each layer keeps its own typing color.</p>
+    <p>Matched = one-to-one geometric IoU ≥ 0.5. Solid fill means the top type agrees, not perfect boundaries or 100% confidence.</p>
     <details className="comparison-meaning"><summary>What is compared?</summary><p>All current saved manual cells, including ambiguous types, rather than only the benchmark-eligible subset. This is a visual comparison, not the benchmark score. Unmatched predictions are not false positives in partially annotated fields.</p></details>
     {!group && <p>No imported typed candidate layers yet.</p>}
     {pending && <p role="status">Computing cell matches…</p>}
@@ -38,10 +58,13 @@ export function TypingComparison({ result, group, selection, filter, onFilter, o
       <strong>{result.matched_count} matched · {result.reference_count} manual · {result.prediction_count} predicted</strong>
       <div className="comparison-legend">
         <button aria-pressed={filter === "all"} onClick={() => onFilter("all")}>All cells</button>
-        {Object.entries(comparisonLabels).map(([key, label]) => <button key={key} aria-pressed={filter === key} onClick={() => onFilter(key as ComparisonStatus)}>
-          <span style={{ background: comparisonColors[key as ComparisonStatus] }} />{label} · {result.counts[key as ComparisonStatus] ?? 0}
+        {Object.entries(comparisonLabels).map(([key, label]) => <button key={key} title={comparisonPatterns[key as ComparisonStatus].meaning} aria-pressed={filter === key} onClick={() => onFilter(key as ComparisonStatus)}>
+          <PatternSwatch status={key as ComparisonStatus} /><span><strong>{label} · {result.counts[key as ComparisonStatus] ?? 0}</strong><small>{comparisonPatterns[key as ComparisonStatus].label}</small></span>
         </button>)}
       </div>
+      {referenceGroup && <details className="comparison-type-legend" open><summary>Cell-type colors</summary><div>
+        {[...types].sort(([a], [b]) => a.localeCompare(b)).map(([label, color]) => <span key={label}><i style={{backgroundColor:color}} />{label}</span>)}
+      </div></details>}
       {selected ? <div className="comparison-detail">
         <h4>{comparisonLabels[selected.status]}</h4>
         <dl>
@@ -61,7 +84,7 @@ export function TypingComparison({ result, group, selection, filter, onFilter, o
       <input aria-label="Search comparison cells" placeholder="Search cell or type…" value={search} onChange={(event) => setSearch(event.target.value)} />
       <div className="comparison-cells">
         {rows.map((row) => <button key={`${row.reference_id}:${row.prediction_id}`} onClick={() => onSelect(row)} className={row === selected ? "selected" : ""}>
-          <span style={{ color: comparisonColors[row.status] }}>{comparisonLabels[row.status]}</span>
+          <span>{comparisonLabels[row.status]} · {comparisonPatterns[row.status].label}</span>
           <strong>{row.reference_types.join(" / ") || "—"} → {row.predicted_type ?? "—"}</strong>
           <small>{row.prediction_id ?? row.reference_id}{row.iou === null ? "" : ` · IoU ${row.iou.toFixed(3)}`}</small>
         </button>)}

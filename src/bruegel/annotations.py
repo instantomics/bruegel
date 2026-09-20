@@ -161,7 +161,8 @@ def normalize_polygon_annotations(
         features.append({**feature, "geometry": mapping(normalized)})
         properties = feature.get("properties")
         group = properties.get("annotation_kind") if isinstance(properties, Mapping) else None
-        polygon_groups.setdefault(group, []).append(index)
+        if group != "Type region":
+            polygon_groups.setdefault(group, []).append(index)
 
     for indices in polygon_groups.values():
         occupied: list[Polygon] = []

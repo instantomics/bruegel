@@ -66,7 +66,7 @@ def reconcile_cell_nucleus_annotations(
     for annotation in items:
         properties = dict(annotation.properties)
         kind = properties.get("annotation_kind")
-        if kind == "Cell":
+        if kind in {"Cell", "Type region"}:
             properties["parent_cell_id"] = None
             properties["empty_region_type"] = None
         elif kind == "Nucleus":
@@ -134,9 +134,9 @@ def validate_cell_nucleus_annotations(
         kind = properties.get("annotation_kind")
         if kind is None and not final:
             continue
-        if kind not in {"Cell", "Nucleus", "Empty"}:
+        if kind not in {"Cell", "Nucleus", "Empty", "Type region"}:
             raise ValueError(
-                f"Annotation {annotation.instance_id!r} must have annotation_kind Cell, Nucleus, or Empty"
+                f"Annotation {annotation.instance_id!r} must have annotation_kind Cell, Nucleus, Empty, or Type region"
             )
         empty_region_type = properties.get("empty_region_type")
         if kind == "Empty":
@@ -176,12 +176,12 @@ def validate_cell_nucleus_annotations(
             )
 
         parent_id = properties.get("parent_cell_id")
-        if kind == "Cell":
+        if kind in {"Cell", "Type region"}:
             if parent_id is not None:
-                raise ValueError(f"Cell {annotation.instance_id!r} cannot have parent_cell_id")
+                raise ValueError(f"{kind} {annotation.instance_id!r} cannot have parent_cell_id")
             if final and primary is None and not candidate_values:
                 raise ValueError(
-                    f"Cell {annotation.instance_id!r} requires a primary cell_type or candidate"
+                    f"{kind} {annotation.instance_id!r} requires a primary cell_type or candidate"
                 )
             continue
 

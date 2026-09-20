@@ -48,6 +48,7 @@ import type {
   OverlayViewStates,
   PolygonOperation,
   ProfileDisplayMode,
+  ProfileAnnotationKind,
   ProfileLineWeight,
   ProjectDetail,
   SelectedAnnotation,
@@ -116,7 +117,7 @@ export interface MapEditorHandle {
   toggleSelectedCandidate: (value: string) => void;
   clearSelectedCandidates: () => void;
   setFocusedProfileKind: (
-    kind: "Cell" | "Nucleus" | "Empty",
+    kind: ProfileAnnotationKind,
     emptyRegionType: string | null
   ) => void;
   replaceGroup: (groupId: string, geojson: FeatureCollection) => void;
@@ -314,6 +315,7 @@ function vectorStyle(
           width: strokeWidth,
           offset: profile && kind === "Cell" ? strokeWidth / 2 : undefined,
           lineDash: comparisonColors ? (spec.comparison ? [7, 5] : undefined)
+            : profile && kind === "Type region" ? [2, 4]
             : profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
         fill: new Fill({ color: comparison ? comparisonFill(comparison.status, color) : `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
@@ -328,7 +330,7 @@ function vectorStyle(
     const properties = Object.fromEntries(
       Object.entries(feature.getProperties()).filter(([name]) => !name.startsWith("_bruegel_"))
     );
-    const profileIncomplete = profile && kind === "Cell" &&
+    const profileIncomplete = profile && (kind === "Cell" || kind === "Type region") &&
       !feature.get("cell_type") && !(feature.get("cell_type_candidates") as unknown[] | undefined)?.length;
     const base = !comparisonColors && (missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic"))
       ? [incompleteStyle, style]
@@ -575,8 +577,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const diagnosticIds = new Set<string>();
     for (const feature of features) {
       const kind = feature.get("annotation_kind");
-      if (kind === "Cell") {
+      if (kind === "Cell" || kind === "Type region") {
         feature.set("parent_cell_id", null, true);
+        feature.set("empty_region_type", null, true);
         const candidates = Array.isArray(feature.get("cell_type_candidates"))
           ? [...new Set(feature.get("cell_type_candidates") as string[])]
           : [];
@@ -760,6 +763,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const targets = selected.filter(
       (feature) => feature.get("_bruegel_group") === profileGroupId && (
         feature.get("annotation_kind") === "Cell" ||
+        feature.get("annotation_kind") === "Type region" ||
         (feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id"))
       )
     );
@@ -1092,6 +1096,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           const values = Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
           const selectedTargets = profileUnitFeatures(selectedFeatures()).filter((feature) =>
             feature.get("annotation_kind") === "Cell" ||
+            feature.get("annotation_kind") === "Type region" ||
             (feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id"))
           );
           for (const target of selectedTargets) target.set("cell_type_candidates", values.filter((item) => item !== target.get("cell_type")));
@@ -1161,6 +1166,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         empty_region_type: kind === "Empty" ? emptyRegionType : null
       });
       emitGroup(profileGroupId, true);
+      if (kind === "Type region") setSelectedFeatures([focused], focused);
     },
     replaceGroup(groupId, geojson) {
       const source = sourcesRef.current.get(groupId);

@@ -198,6 +198,7 @@ export interface AnnotationField {
 }
 
 export type GeometryKind = "polygon" | "point" | "path";
+export type ProfileAnnotationKind = "Cell" | "Nucleus" | "Empty" | "Type region";
 export type PolygonOperation = "union" | "intersection" | "difference";
 
 export interface VectorGroupSpec {

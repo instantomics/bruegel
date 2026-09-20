@@ -78,6 +78,7 @@ import type {
   OverlayViewStates,
   PolygonOperation,
   ProfileDisplayMode,
+  ProfileAnnotationKind,
   ProfileLineWeight,
   ProjectDetail,
   SavedColorProfile,
@@ -91,7 +92,7 @@ import type {
 } from "./types";
 
 type SaveStatus = "clean" | "dirty" | "saving" | "error" | "conflict";
-type AnnotationMode = "cell" | "nucleus" | "body" | "empty";
+type AnnotationMode = "cell" | "nucleus" | "body" | "empty" | "type_region";
 
 interface GroupDocument {
   spec: VectorGroupSpec;
@@ -923,6 +924,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (isProfile && mode === "body") return;
     if (mode === "empty" && (!isProfile || !emptyRegionType)) return;
     if (mode === "empty" && reclassify) return;
+    if (mode === "type_region" && !annotationDocument.spec.fields.some((field) => field.name === "annotation_kind" && field.choices?.includes("Type region"))) return;
     const properties: Record<string, AnnotationValue> =
       mode === "nucleus"
         ? isProfile
@@ -938,7 +940,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             }
         : {
             annotation_kind:
-              isProfile ? "Cell" : mode === "body" ? "Cell without visible nucleus" : "Cell with visible nucleus",
+              isProfile ? (mode === "type_region" ? "Type region" : "Cell") : mode === "body" ? "Cell without visible nucleus" : "Cell with visible nucleus",
             cell_type: defaultCellType
           };
     if (reclassify) {
@@ -1033,6 +1035,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         (selections.length === 0 || selections.some((item) =>
           item.groupId === profileDocument?.spec.group_id && (
               item.properties.annotation_kind === "Cell" ||
+              item.properties.annotation_kind === "Type region" ||
               (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id)
             )
         ))
@@ -1352,7 +1355,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     const ids = document.payload.geojson.features.flatMap((feature) => {
       const properties = feature.properties ?? {};
       if (
-        properties.annotation_kind !== "Cell" ||
+        !["Cell", "Type region"].includes(String(properties.annotation_kind)) ||
         properties.cell_type ||
         (Array.isArray(properties.cell_type_candidates) && properties.cell_type_candidates.length > 0)
       ) return [];
@@ -1705,7 +1708,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           item.properties.annotation_kind === "Cell" ||
           (item.properties.annotation_kind === "Nucleus" && !item.properties.parent_cell_id) ||
           item.properties.annotation_kind === "Empty" ||
-          !["Cell", "Nucleus", "Empty"].includes(String(item.properties.annotation_kind ?? ""))
+          item.properties.annotation_kind === "Type region" ||
+          !["Cell", "Nucleus", "Empty", "Type region"].includes(String(item.properties.annotation_kind ?? ""))
         )
       ).length
     : 0;
@@ -1726,7 +1730,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         : {
             annotation_kind:
               isProfile
-                ? "Cell"
+                ? (annotationMode === "type_region" ? "Type region" : "Cell")
                 : annotationMode === "body"
                 ? "Cell without visible nucleus"
                 : "Cell with visible nucleus",
@@ -1749,7 +1753,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             : bulkSelectMode
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
-                ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode}; double-click the final point to finish.`
+                ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "type region" : annotationMode}; double-click the final point to finish.`
                 : null;
 
   function cancelActiveTool(): void {
@@ -2636,6 +2640,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               selections={selections}
               focused={selection?.groupId === profileDocument.spec.group_id ? selection : null}
               nextPrimary={defaultCellType}
+              drawingMode={annotationMode}
+              onDraw={(mode) => {
+                mapEditorRef.current?.clearSelection();
+                activateAnnotationMode(mode, false);
+              }}
               displayMode={profileDisplayMode}
               lineWeight={profileLineWeight}
               searchRef={cellTypeSearchRef}
@@ -2655,6 +2664,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onPrimary={(value) => {
                 if (selections.length > 0) mapEditorRef.current?.classifySelected(value);
                 else setDefaultCellType(value);
+                if (annotationMode === "type_region") setDefaultCellType(value);
               }}
               onToggleCandidate={(value) => mapEditorRef.current?.toggleSelectedCandidate(value)}
               onClearCandidates={() => mapEditorRef.current?.clearSelectedCandidates()}
@@ -3302,6 +3312,8 @@ function ProfileInspector({
   selections,
   focused,
   nextPrimary,
+  drawingMode,
+  onDraw,
   displayMode,
   lineWeight,
   searchRef,
@@ -3331,6 +3343,8 @@ function ProfileInspector({
   selections: SelectedAnnotation[];
   focused: SelectedAnnotation | null;
   nextPrimary: string | null;
+  drawingMode: AnnotationMode | null;
+  onDraw: (mode: "cell" | "type_region") => void;
   displayMode: ProfileDisplayMode;
   lineWeight: ProfileLineWeight;
   searchRef: React.RefObject<HTMLInputElement | null>;
@@ -3345,7 +3359,7 @@ function ProfileInspector({
   onPrimary: (value: string | null) => void;
   onToggleCandidate: (value: string) => void;
   onClearCandidates: () => void;
-  onKind: (kind: "Cell" | "Nucleus" | "Empty") => void;
+  onKind: (kind: ProfileAnnotationKind) => void;
   onEmptyRegionType: (value: string) => void;
   onDisplayMode: (mode: ProfileDisplayMode) => void;
   onLineWeight: (weight: ProfileLineWeight) => void;
@@ -3365,10 +3379,12 @@ function ProfileInspector({
   const cells = profileSelections.filter((item) => item.properties.annotation_kind === "Cell");
   const nuclei = profileSelections.filter((item) => item.properties.annotation_kind === "Nucleus");
   const emptyRegions = profileSelections.filter((item) => item.properties.annotation_kind === "Empty");
+  const typeRegions = profileSelections.filter((item) => item.properties.annotation_kind === "Type region");
+  const supportsTypeRegions = document.spec.fields.some((field) => field.name === "annotation_kind" && field.choices?.includes("Type region"));
   const standaloneNuclei = nuclei.filter((item) => !item.properties.parent_cell_id);
-  const classifiableUnits = [...cells, ...standaloneNuclei];
+  const classifiableUnits = [...cells, ...standaloneNuclei, ...typeRegions];
   const unclassified = profileSelections.filter((item) =>
-    !["Cell", "Nucleus", "Empty"].includes(String(item.properties.annotation_kind ?? ""))
+    !["Cell", "Nucleus", "Empty", "Type region"].includes(String(item.properties.annotation_kind ?? ""))
   );
   const contextProperties = profileSelections.length > 0
     ? profileSelections.map((item) => item.properties)
@@ -3376,6 +3392,7 @@ function ProfileInspector({
   const contextCells = contextProperties.filter((item) => item.annotation_kind === "Cell");
   const contextNuclei = contextProperties.filter((item) => item.annotation_kind === "Nucleus");
   const contextEmpty = contextProperties.filter((item) => item.annotation_kind === "Empty");
+  const contextRegions = contextProperties.filter((item) => item.annotation_kind === "Type region");
   const contextStandalone = contextNuclei.filter((item) => !item.parent_cell_id);
   const classifiable = profileSelections.length === 0
     ? selectedProposalCount === 0
@@ -3393,7 +3410,7 @@ function ProfileInspector({
   ));
   const incompleteCells = document.payload.geojson.features.filter((feature) => {
     const item = feature.properties ?? {};
-    return item.annotation_kind === "Cell" &&
+    return ["Cell", "Type region"].includes(String(item.annotation_kind)) &&
       !item.cell_type &&
       (!Array.isArray(item.cell_type_candidates) || item.cell_type_candidates.length === 0);
   });
@@ -3405,6 +3422,8 @@ function ProfileInspector({
     ? selectedProposalCount > 0
       ? `${selectedProposalCount} Cellpose ${selectedProposalCount === 1 ? "proposal" : "proposals"}`
       : "Next annotation"
+    : typeRegions.length > 0
+      ? `${cells.length ? `${cells.length} cells · ` : ""}${typeRegions.length} type ${typeRegions.length === 1 ? "region" : "regions"}`
     : classifiableUnits.length > 0
       ? `${classifiableUnits.length} biological ${classifiableUnits.length === 1 ? "unit" : "units"}${standaloneNuclei.length ? ` · ${standaloneNuclei.length} nucleus-only` : ""}`
       : emptyRegions.length > 0
@@ -3461,24 +3480,25 @@ function ProfileInspector({
 
   return (
     <div className="profile-inspector">
+      {supportsTypeRegions && <section className="profile-draw-regions" aria-label="New annotation">
+        <div className="profile-section-heading"><h3>Draw</h3></div>
+        <div className="profile-kind-buttons">
+          <Button active={drawingMode === "cell"} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onDraw("cell")}>Cell</Button>
+          <Button active={drawingMode === "type_region"} disabled={!document.spec.editable || document.status === "conflict"} title="Known type, unknown cell count or boundaries" onClick={() => onDraw("type_region")}>Type region</Button>
+        </div>
+        {(drawingMode === "type_region" || typeRegions.length > 0) && <small>Known type · no cell count or nucleus link</small>}
+      </section>}
       <section className="profile-target" aria-label="Classification target">
         <span>Target</span><strong>{target}</strong>
         {focused && (
-          <label className="profile-kind-choice">
+          <div className="profile-kind-choice">
             <span>Annotation kind</span>
-            <select
-              className="pt-input"
-              aria-label="Annotation kind"
-              value={String(focused.properties.annotation_kind ?? "")}
-              disabled={!document.spec.editable || document.status === "conflict"}
-              onChange={(event) => onKind(event.target.value as "Cell" | "Nucleus" | "Empty")}
-            >
-              <option value="" disabled>Choose kind</option>
-              <option value="Cell">Cell</option>
-              <option value="Nucleus">Nucleus</option>
-              {emptyRegionTypes.length > 0 && <option value="Empty">Empty</option>}
-            </select>
-          </label>
+            <div className="profile-kind-buttons" role="group" aria-label="Annotation kind">
+              {(["Cell", "Nucleus", ...(emptyRegionTypes.length > 0 ? ["Empty"] : []), ...(supportsTypeRegions ? ["Type region"] : [])] as ProfileAnnotationKind[]).map((kind) =>
+                <Button key={kind} active={focused.properties.annotation_kind === kind} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onKind(kind)}>{kind}</Button>
+              )}
+            </div>
+          </div>
         )}
       </section>
 
@@ -3492,7 +3512,7 @@ function ProfileInspector({
         </section>
       )}
 
-      {selectedProposalCount === 0 && emptyRegionTypes.length > 0 && (emptyRegions.length > 0 || profileSelections.length === 0) && (
+      {selectedProposalCount === 0 && emptyRegionTypes.length > 0 && (emptyRegions.length > 0 || (profileSelections.length === 0 && drawingMode !== "type_region")) && (
         <section className="profile-empty-regions">
           <div className="profile-section-heading">
             <h3>Empty regions</h3>
@@ -3579,11 +3599,11 @@ function ProfileInspector({
         <h3>Context</h3>
         {selectedProposalCount === 0 && (nucleusProposalsAvailable || nucleusProposalPending || nucleusProposalMessage) && proposalActions}
         <dl>
-          <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty</dd></div>
+          <div><dt>Pairing</dt><dd>{contextCells.length} cells · {contextNuclei.length - contextStandalone.length} paired nuclei · {contextStandalone.length} standalone · {contextEmpty.length} empty{contextRegions.length > 0 ? ` · ${contextRegions.length} type regions` : ""}</dd></div>
           <div>
             <dt>Completeness</dt>
             <dd className={incompleteCells.length ? "warning-text" : ""}>
-              {incompleteCells.length ? `${incompleteCells.length} cells need a type` : "All cells complete"}
+              {incompleteCells.length ? `${incompleteCells.length} annotations need a type` : "All typed annotations complete"}
               {incompleteCells.length > 0 && <button type="button" className="next-incomplete" onClick={onNextUntyped}>Next untyped</button>}
             </dd>
           </div>

@@ -18,7 +18,7 @@ function polygon(x0: number, y0: number, x1: number, y1: number): Polygon {
 
 function annotation(
   id: string,
-  kind: "Cell" | "Nucleus",
+  kind: "Cell" | "Nucleus" | "Type region",
   geometry: Polygon,
   cellType: string | null = null,
   candidates: string[] = []
@@ -107,6 +107,23 @@ describe("cell/nucleus geometry semantics", () => {
 });
 
 describe("cell/nucleus classification semantics", () => {
+  it("preserves region typing without propagating to contained nuclei or grouping them", () => {
+    const data = collection(
+      annotation("area", "Type region", polygon(0, 0, 10, 10), "Hepatocytes"),
+      annotation("nucleus", "Nucleus", polygon(1, 1, 2, 2), "Unknown")
+    );
+    const typed = applyProfileClassification(data, ["area"], {type: "primary", value: "New"}).geojson;
+    expect(typed.features[0].properties?.cell_type).toBe("New");
+    expect(typed.features[1].properties).toMatchObject({parent_cell_id: null, cell_type: "Unknown"});
+    expect(expandProfileUnitIds(typed, ["area"])).toEqual(["area"]);
+    typed.features[0].properties!.annotation_kind = "Cell";
+    const linked = reconcileCellNucleusGeoJson(typed).geojson;
+    expect(linked.features[1].properties?.parent_cell_id).toBe("area");
+    linked.features[0].properties!.annotation_kind = "Type region";
+    const detached = reconcileCellNucleusGeoJson(linked).geojson;
+    expect(detached.features[1].properties?.parent_cell_id).toBeNull();
+    expect(detached.features[0].properties?.cell_type).toBe("New");
+  });
   it("syncs a cell and all nuclei while preserving primary/candidate exclusivity", () => {
     const data = reconcileCellNucleusGeoJson(collection(
       annotation("cell", "Cell", polygon(0, 0, 10, 10), "Old", ["New", "Other"]),

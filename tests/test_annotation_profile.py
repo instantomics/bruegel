@@ -16,7 +16,7 @@ from bruegel.annotation_profiles import (
 )
 from bruegel.annotation_projects import ManifestError, discover_annotation_projects
 from bruegel.annotation_server import create_annotation_app
-from bruegel.annotations import VectorAnnotation
+from bruegel.annotations import VectorAnnotation, normalize_polygon_annotations
 
 
 def _polygon(xmin: float, ymin: float, xmax: float, ymax: float) -> Polygon:
@@ -93,7 +93,7 @@ reviewed_value = "reviewed"
 [[projects.groups.fields]]
 name = "annotation_kind"
 value_type = "str"
-choices = ["Cell", "Nucleus", "Empty"]
+choices = ["Cell", "Nucleus", "Empty", "Type region"]
 required = true
 
 [[projects.groups.fields]]
@@ -450,6 +450,77 @@ def test_profile_server_allows_drafts_enforces_final_cells_and_preserves_failed_
     final_by_id = {item["id"]: item for item in final["features"]}
     assert final_by_id["nucleus"]["properties"]["cell_type_candidates"] == ["Beta"]
     assert final_by_id["standalone"]["properties"]["parent_cell_id"] is None
+
+
+def test_type_region_roundtrip_export_and_conversion_never_claim_nuclei(tmp_path: Path):
+    _write_profile_project(tmp_path)
+    client = TestClient(create_annotation_app([tmp_path]))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+    revision = client.get(url).json()["revision"]
+    annotations = [
+        _annotation("region", "Type region", _polygon(0, 0, 12, 12), cell_type="Alpha"),
+        _annotation("region-overlap", "Type region", _polygon(1, 1, 11, 11), cell_type="Alpha"),
+        _annotation("nucleus", "Nucleus", _polygon(3, 3, 4, 4), cell_type="Beta"),
+    ]
+    payload = {"type": "FeatureCollection", "features": [_feature(item) for item in annotations]}
+    normalized = normalize_polygon_annotations(payload, [0, 0, 16, 16])
+    assert not normalized.changed_feature_ids
+    saved = client.put(
+        url, json={"geojson": payload}, headers={"If-Match": revision, "X-Bruegel-CSRF": csrf}
+    )
+    assert saved.status_code == 200
+    properties = {item["id"]: item["properties"] for item in saved.json()["geojson"]["features"]}
+    assert properties["region"]["cell_type"] == "Alpha"
+    assert properties["nucleus"]["parent_cell_id"] is None
+    assert properties["nucleus"]["cell_type"] == "Beta"
+    exported = client.post(
+        url + "/export", headers={"If-Match": saved.json()["revision"], "X-Bruegel-CSRF": csrf}
+    )
+    assert exported.status_code == 200
+    exported_features = json.loads((tmp_path / "export.geojson").read_text())["features"]
+    assert (
+        next(item for item in exported_features if item["id"] == "region")["properties"][
+            "annotation_kind"
+        ]
+        == "Type region"
+    )
+    # Explicit reclassification into a cell establishes a link; changing back releases it.
+    payload = saved.json()["geojson"]
+    next(item for item in payload["features"] if item["id"] == "region")["properties"][
+        "annotation_kind"
+    ] = "Cell"
+    linked = client.put(
+        url,
+        json={"geojson": payload},
+        headers={"If-Match": saved.json()["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert linked.status_code == 200
+    assert (
+        next(item for item in linked.json()["geojson"]["features"] if item["id"] == "nucleus")[
+            "properties"
+        ]["parent_cell_id"]
+        == "region"
+    )
+    payload = linked.json()["geojson"]
+    next(item for item in payload["features"] if item["id"] == "region")["properties"][
+        "annotation_kind"
+    ] = "Type region"
+    detached = client.put(
+        url,
+        json={"geojson": payload},
+        headers={"If-Match": linked.json()["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert detached.status_code == 200
+    reloaded = client.get(url).json()["geojson"]["features"]
+    assert (
+        next(item for item in reloaded if item["id"] == "region")["properties"]["cell_type"]
+        == "Alpha"
+    )
+    assert (
+        next(item for item in reloaded if item["id"] == "nucleus")["properties"]["parent_cell_id"]
+        is None
+    )
 
 
 def test_profile_accepts_viewport_proposals_without_filling_occupied_cells(tmp_path: Path):

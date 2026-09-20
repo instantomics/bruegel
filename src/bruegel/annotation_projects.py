@@ -280,11 +280,11 @@ def _validate_annotation_profile(
         annotation_kind.value_type != "str"
         or annotation_kind.multiple
         or not annotation_kind.required
-        or annotation_kind.choices not in (["Cell", "Nucleus"], ["Cell", "Nucleus", "Empty"])
+        or annotation_kind.choices[:2] != ["Cell", "Nucleus"]
+        or not set(annotation_kind.choices) <= {"Cell", "Nucleus", "Empty", "Type region"}
     ):
         raise ValueError(
-            "annotation_kind must be a required scalar string with choices ['Cell', 'Nucleus'] "
-            "or ['Cell', 'Nucleus', 'Empty']"
+            "annotation_kind must start with Cell and Nucleus, optionally followed by Empty and Type region"
         )
     cell_type = fields["cell_type"]
     if (

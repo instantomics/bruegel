@@ -25,6 +25,7 @@ def test_split_cannot_reuse_manual_cell_and_typing_preserves_ambiguity():
         cell("a", (0, 0, 2, 1), cell_type="Hepatocytes", cell_type_candidates=["Endothelium"]),
         cell("b", (5, 0, 6, 1), cell_type="Hepatocytes"),
         cell("n", (0, 0, 0.2, 0.2), annotation_kind="Nucleus"),
+        cell("type-area", (10, 0, 11, 1), annotation_kind="Type region", cell_type="Hepatocytes"),
     )
     predicted = collection(
         cell("p1", (0, 0, 1, 1), type_probabilities={"EC": 0.6, "Hep": 0.3, "Other": 0.1}),

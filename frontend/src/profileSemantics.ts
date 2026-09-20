@@ -109,7 +109,7 @@ export function reconcileCellNucleusGeoJson(
 
   for (const feature of features) {
     const properties = feature.properties;
-    if (properties.annotation_kind === "Cell") {
+    if (properties.annotation_kind === "Cell" || properties.annotation_kind === "Type region") {
       properties.parent_cell_id = null;
       properties.empty_region_type = null;
       properties.cell_type_candidates = stringArray(properties.cell_type_candidates);
@@ -214,6 +214,7 @@ export function applyProfileClassification(
   const targets = reconciled.geojson.features.filter((feature) =>
     unitIds.has(featureId(feature)) && (
       feature.properties?.annotation_kind === "Cell" ||
+      feature.properties?.annotation_kind === "Type region" ||
       (feature.properties?.annotation_kind === "Nucleus" && !feature.properties.parent_cell_id)
     )
   );

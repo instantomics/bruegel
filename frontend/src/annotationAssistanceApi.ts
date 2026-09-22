@@ -104,7 +104,7 @@ export interface AnnotationAssistanceResponse {
     panel_id: string | null;
     panel_name: string | null;
     panel_revision: string;
-    panel_source: "request" | "project_assignment" | "none";
+    panel_source: "request" | "project_assignment" | "none" | "current_view";
     overlay_id: string | null;
     score_definition: string;
   };
@@ -182,6 +182,7 @@ export async function analyzeAnnotations(
     geojson: FeatureCollection<Geometry, GeoJsonProperties>;
     document_version: number;
     panel_id?: string | null;
+    current_view_panel?: MarkerPanel;
     overlay_id?: string;
   },
   csrfToken: string,

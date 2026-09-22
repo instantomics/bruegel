@@ -14,7 +14,7 @@ import {
 } from "./projectManagement";
 import type { ProjectIndex, ProjectSummary } from "./types";
 import { Badge, Button, Notice } from "./ui";
-import { reconcileProjectAssignments } from "./projectMetadataSemantics";
+import { organizeProjects, reconcileProjectAssignments, type OrganizationChange } from "./projectMetadataSemantics";
 import "./projectManagement.css";
 
 type ManagedProject = ProjectSummary;
@@ -60,7 +60,13 @@ export function ProjectDashboard() {
   const [loadState, setLoadState] = useState<LoadState>({ status: "loading" });
   const [reloadKey, setReloadKey] = useState(0);
   const [search, setSearch] = useState("");
-  const [collectionFilter, setCollectionFilter] = useState("");
+  const [collectionFilter, setCollectionFilter] = useState(() => new URLSearchParams(window.location.search).get("collection") ?? "");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [organizing, setOrganizing] = useState(false);
+  const [creatingCollection, setCreatingCollection] = useState(false);
+  const [newCollectionName, setNewCollectionName] = useState("");
+  const [groupByLabel, setGroupByLabel] = useState("");
+  const [sortBy, setSortBy] = useState("title");
   const [labelFilterId, setLabelFilterId] = useState("");
   const [labelFilterValue, setLabelFilterValue] = useState("");
   const [editingProject, setEditingProject] = useState<ManagedProject | null>(null);
@@ -89,6 +95,23 @@ export function ProjectDashboard() {
   const library = ready?.library;
   const selectedLabel = library?.label_definitions.find((item) => item.id === labelFilterId);
   const projects = (ready?.index.projects ?? []) as ManagedProject[];
+  const activeCollection = library?.collections.find((item) => item.id === collectionFilter);
+
+  function openCollection(id: string): void {
+    setCollectionFilter(id);
+    const url = new URL(window.location.href);
+    if (id) url.searchParams.set("collection", id);
+    else url.searchParams.delete("collection");
+    window.history.pushState(null, "", url);
+  }
+
+  useEffect(() => {
+    const restore = () => setCollectionFilter(new URLSearchParams(window.location.search).get("collection") ?? "");
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, []);
+
+  useEffect(() => { setSelectedIds(new Set()); }, [collectionFilter, search, labelFilterId, labelFilterValue]);
 
   const visibleProjects = useMemo(() => {
     if (!library) return [];
@@ -137,8 +160,33 @@ export function ProjectDashboard() {
         project.dataset_id ?? "",
         ...metadataText
       ].some((value) => value.toLocaleLowerCase().includes(query));
-    });
-  }, [collectionFilter, labelFilterId, labelFilterValue, library, projects, search, selectedLabel]);
+    }).sort((a, b) => (sortBy === "id" ? a.project_id.localeCompare(b.project_id) : a.title.localeCompare(b.title)));
+  }, [collectionFilter, labelFilterId, labelFilterValue, library, projects, search, selectedLabel, sortBy]);
+
+  useEffect(() => {
+    const visible = new Set(visibleProjects.map((project) => project.project_id));
+    setSelectedIds((current) => [...current].every((id) => visible.has(id))
+      ? current : new Set([...current].filter((id) => visible.has(id))));
+  }, [visibleProjects]);
+
+  const projectGroups = useMemo(() => {
+    if (!groupByLabel || !library) return [["", visibleProjects]] as [string, ManagedProject[]][];
+    const groups = new Map<string, ManagedProject[]>();
+    for (const project of visibleProjects) {
+      const value = library.assignments[project.project_id]?.labels[groupByLabel];
+      const heading = value === undefined ? "Not labeled" : labelValueText(value);
+      groups.set(heading, [...(groups.get(heading) ?? []), project]);
+    }
+    return [...groups].sort(([a], [b]) => a.localeCompare(b));
+  }, [visibleProjects, groupByLabel, library]);
+
+  async function organize(change: OrganizationChange): Promise<void> {
+    if (!library) return;
+    if (await commit({ ...updatePayload(library), assignments: organizeProjects(library.assignments, [...selectedIds], change) })) {
+      setOrganizing(false);
+      setSelectedIds(new Set());
+    }
+  }
 
   async function commit(update: ProjectManagementUpdate): Promise<boolean> {
     if (!library) return false;
@@ -161,6 +209,9 @@ export function ProjectDashboard() {
   }
 
   function reload(): void {
+    setOrganizing(false);
+    setCreatingCollection(false);
+    setSelectedIds(new Set());
     setEditingProject(null);
     setManagingDefinitions(false);
     setConflict(false);
@@ -198,7 +249,7 @@ export function ProjectDashboard() {
         <header className="pm-title-row">
           <div>
             <div className="pm-heading-line">
-              <h1 id="projects-heading">Projects</h1>
+              <h1 id="projects-heading">Fields</h1>
               {ready && <Badge>{visibleProjects.length} of {projects.length}</Badge>}
             </div>
             <p>Organize projects in shared collections and apply consistent typed labels.</p>
@@ -208,7 +259,7 @@ export function ProjectDashboard() {
           )}
         </header>
 
-        {saveError && !editingProject && !managingDefinitions && (
+        {saveError && !editingProject && !managingDefinitions && !organizing && !creatingCollection && (
           <Notice tone="danger" className="pm-notice">
             {saveError}
           </Notice>
@@ -231,7 +282,25 @@ export function ProjectDashboard() {
         )}
 
         {ready && library && (
-          <>
+          <div className="pm-browser">
+            <nav className="pm-folders" aria-label="Collections">
+              <h2>Collections</h2>
+              <Button active={!collectionFilter} onClick={() => openCollection("")}>All fields <span>{projects.length}</span></Button>
+              <Button active={collectionFilter === "__unassigned__"} onClick={() => openCollection("__unassigned__")}>Unfiled <span>{projects.filter((p) => !(library.assignments[p.project_id]?.collection_ids.length)).length}</span></Button>
+              {library.collections.map((collection) => <Button key={collection.id} active={collectionFilter === collection.id} onClick={() => openCollection(collection.id)}>
+                <span className="pm-folder-name"><FolderIcon color={collection.color} />{collection.name}</span>
+                <span>{projects.filter((p) => library.assignments[p.project_id]?.collection_ids.includes(collection.id)).length}</span>
+              </Button>)}
+              <Button onClick={() => { setNewCollectionName(""); setCreatingCollection(true); }}>+ New collection</Button>
+            </nav>
+            <div className="pm-folder-content">
+            <div className="pm-breadcrumb"><button onClick={() => openCollection("")}>All fields</button>{collectionFilter && <><span>/</span><strong>{activeCollection?.name ?? (collectionFilter === "__unassigned__" ? "Unfiled" : "Unknown collection")}</strong></>}</div>
+            {!collectionFilter && !search && !labelFilterId && library.collections.length > 0 && <div className="pm-folder-grid">
+              {library.collections.map((collection) => <button key={collection.id} onClick={() => openCollection(collection.id)}>
+                <FolderIcon color={collection.color} /><strong>{collection.name}</strong>
+                <span>{projects.filter((p) => library.assignments[p.project_id]?.collection_ids.includes(collection.id)).length} fields</span>
+              </button>)}
+            </div>}
             <div className="pm-filters" aria-label="Project filters">
               <label className="pm-search-field">
                 <span>Search</span>
@@ -241,16 +310,6 @@ export function ProjectDashboard() {
                   onChange={(event) => setSearch(event.target.value)}
                   placeholder="Title, dataset, collection, or label"
                 />
-              </label>
-              <label>
-                <span>Collection</span>
-                <select value={collectionFilter} onChange={(event) => setCollectionFilter(event.target.value)}>
-                  <option value="">All collections</option>
-                  <option value="__unassigned__">No collection</option>
-                  {library.collections.map((collection) => (
-                    <option value={collection.id} key={collection.id}>{collection.name}</option>
-                  ))}
-                </select>
               </label>
               <label>
                 <span>Label</span>
@@ -277,6 +336,17 @@ export function ProjectDashboard() {
                   onChange={setLabelFilterValue}
                 />
               )}
+              <label><span>Group by</span><select value={groupByLabel} onChange={(event) => setGroupByLabel(event.target.value)}>
+                <option value="">No grouping</option>
+                {library.label_definitions.map((label) => <option key={label.id} value={label.id}>{label.name}</option>)}
+              </select></label>
+              <label><span>Sort by</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value)}><option value="title">Title</option><option value="id">Field ID</option></select></label>
+            </div>
+            <div className="pm-selection-bar">
+              <label><input type="checkbox" aria-label="Select all visible fields" checked={visibleProjects.length > 0 && visibleProjects.every((p) => selectedIds.has(p.project_id))} onChange={(event) => setSelectedIds(new Set(event.target.checked ? visibleProjects.map((p) => p.project_id) : []))} /> Select all</label>
+              <span>{selectedIds.size ? `${selectedIds.size} selected` : `${visibleProjects.length} fields`}</span>
+              {selectedIds.size > 0 && <><Button onClick={() => { setSaveError(null); setOrganizing(true); }}>Organize selected…</Button><Button onClick={() => setSelectedIds(new Set())}>Clear selection</Button></>}
+              {(search || labelFilterId) && <Button onClick={() => { setSearch(""); setLabelFilterId(""); setLabelFilterValue(""); }}>Clear filters</Button>}
             </div>
 
             {projects.length === 0 && (
@@ -292,23 +362,52 @@ export function ProjectDashboard() {
               </div>
             )}
             <div className="pm-project-list">
-              {visibleProjects.map((project) => (
+              {projectGroups.map(([heading, items]) => <section key={heading}>
+                {groupByLabel && <h3 className="pm-group-heading">{heading} <Badge>{items.length}</Badge></h3>}
+                {items.map((project) => (
                 <ProjectRow
                   key={project.project_id}
                   project={project}
                   assignment={library.assignments[project.project_id] ?? EMPTY_ASSIGNMENT}
                   collections={library.collections}
                   labels={library.label_definitions}
+                  selected={selectedIds.has(project.project_id)}
+                  onSelect={(checked) => setSelectedIds((current) => {
+                    const next = new Set(current);
+                    if (checked) next.add(project.project_id); else next.delete(project.project_id);
+                    return next;
+                  })}
+                  onCollection={openCollection}
+                  onLabel={(id, value) => { setLabelFilterId(id); setLabelFilterValue(Array.isArray(value) ? value[0] ?? "__assigned__" : String(value)); }}
                   onEdit={() => {
                     setSaveError(null);
                     setEditingProject(project);
                   }}
                 />
-              ))}
+              ))}</section>)}
             </div>
-          </>
+            </div>
+          </div>
         )}
       </section>
+
+      {organizing && library && <OrganizeDialog count={selectedIds.size} library={library} fromCollection={activeCollection} saving={saving} error={saveError} conflict={conflict} onReload={reload} onClose={() => { setOrganizing(false); setSaveError(null); }} onSave={organize} onCreateCollection={() => { setOrganizing(false); setNewCollectionName(""); setCreatingCollection(true); }} />}
+      {creatingCollection && library && <DialogFrame title="New collection" onClose={() => setCreatingCollection(false)}>
+        <form onSubmit={(event) => {
+          event.preventDefault();
+          const name = newCollectionName.trim();
+          if (!name || saving || conflict) return;
+          const id = `collection-${crypto.randomUUID()}`;
+          void commit({ ...updatePayload(library), collections: [...library.collections, { id, name, color: null }], assignments: organizeProjects(library.assignments, [...selectedIds], { kind: "add", collectionId: id }) }).then((saved) => {
+            if (saved) { setCreatingCollection(false); openCollection(id); setSelectedIds(new Set()); }
+          });
+        }}>
+          <div className="pm-dialog-body"><label className="pm-field"><span>Collection name</span><input autoFocus required maxLength={120} value={newCollectionName} onChange={(event) => setNewCollectionName(event.target.value)} /></label>
+          {selectedIds.size > 0 && <p>The {selectedIds.size} selected fields will be added to this collection.</p>}
+          {saveError && <Notice tone="danger">{saveError}{conflict && <Button onClick={reload}>Reload shared metadata</Button>}</Notice>}</div>
+          <footer className="pm-dialog-actions"><Button disabled={saving || conflict || !newCollectionName.trim()} type="submit">{saving ? "Creating…" : "Create collection"}</Button></footer>
+        </form>
+      </DialogFrame>}
 
       {editingProject && library && (
         <ProjectMetadataDialog
@@ -351,6 +450,60 @@ export function ProjectDashboard() {
       )}
     </main>
   );
+}
+
+function FolderIcon({ color }: { color?: string | null }) {
+  return <svg className="pm-folder-icon" viewBox="0 0 24 24" aria-hidden="true" style={{ color: color ?? undefined }}><path d="M3 5h7l2 3h9v12H3z" fill="currentColor" fillOpacity=".16" stroke="currentColor" strokeWidth="1.5" strokeLinejoin="round" /></svg>;
+}
+
+function OrganizeDialog({ count, library, fromCollection, saving, error, conflict, onReload, onClose, onSave, onCreateCollection }: {
+  count: number;
+  library: ProjectManagementLibrary;
+  fromCollection?: CollectionDefinition;
+  saving: boolean;
+  error: string | null;
+  conflict: boolean;
+  onReload: () => void;
+  onClose: () => void;
+  onSave: (change: OrganizationChange) => Promise<void>;
+  onCreateCollection: () => void;
+}) {
+  const [action, setAction] = useState<"add" | "move" | "remove" | "label">("add");
+  const [collectionId, setCollectionId] = useState("");
+  const [labelId, setLabelId] = useState("");
+  const [value, setValue] = useState<ProjectLabelValue | undefined>();
+  const [removeLabel, setRemoveLabel] = useState(false);
+  const definition = library.label_definitions.find((label) => label.id === labelId);
+  const valid = action === "label" ? Boolean(definition && (removeLabel || value !== undefined)) : Boolean(collectionId && (action !== "move" || collectionId !== fromCollection?.id));
+  return <DialogFrame title={`Organize ${count} selected ${count === 1 ? "field" : "fields"}`} onClose={onClose}>
+    <div className="pm-dialog-body">
+      {error && <Notice tone={conflict ? "warning" : "danger"}>{error}{conflict && <Button onClick={onReload}>Reload shared metadata</Button>}</Notice>}
+      <label className="pm-field"><span>Action</span><select value={action} onChange={(event) => setAction(event.target.value as typeof action)}>
+        <option value="add">Add to collection</option>
+        {fromCollection && <option value="move">Move from {fromCollection.name} to…</option>}
+        <option value="remove">Remove from collection</option>
+        <option value="label">Set or remove label</option>
+      </select></label>
+      {action === "label" ? <>
+        <label className="pm-field"><span>Label</span><select value={labelId} onChange={(event) => { setLabelId(event.target.value); setValue(undefined); }}>
+          <option value="">Choose label…</option>{library.label_definitions.map((label) => <option key={label.id} value={label.id}>{label.name}</option>)}
+        </select></label>
+        {definition && <><label><input type="checkbox" checked={removeLabel} onChange={(event) => setRemoveLabel(event.target.checked)} /> Remove this label</label>
+          {!removeLabel && <TypedLabelEditor key={labelId} definition={definition} value={value} onChange={setValue} />}
+          <p>Only this label will change. Setting a value replaces its existing value on each selected field.</p></>}
+        {!library.label_definitions.length && <p>Create label types in “Manage collections &amp; labels” first.</p>}
+      </> : <>
+        <label className="pm-field"><span>Collection</span><select value={collectionId} onChange={(event) => setCollectionId(event.target.value)}>
+          <option value="">Choose collection…</option>{library.collections.map((collection) => <option key={collection.id} value={collection.id}>{collection.name}</option>)}
+        </select></label>
+        <Button onClick={onCreateCollection}>New collection with selected fields…</Button>
+        <p>{action === "move" ? `Removes membership in ${fromCollection?.name} and adds the destination. Other memberships are kept.` : action === "remove" ? "Removes only this collection membership. Fields and annotations are kept." : "Adds membership without changing other collections or labels."}</p>
+      </>}
+    </div>
+    <footer className="pm-dialog-actions"><Button disabled={saving} onClick={onClose}>Cancel</Button><Button tone="primary" disabled={saving || conflict || !valid} onClick={() => void onSave(
+      action === "label" ? { kind: "label", labelId, value: removeLabel ? undefined : value } : action === "move" ? { kind: "move", collectionId, fromCollectionId: fromCollection!.id } : { kind: action, collectionId }
+    )}>{saving ? "Saving…" : `Apply to ${count} fields`}</Button></footer>
+  </DialogFrame>;
 }
 
 function LabelFilter({
@@ -403,18 +556,24 @@ function ProjectRow({
   assignment,
   collections,
   labels,
-  onEdit
+  onEdit,
+  selected, onSelect, onCollection, onLabel
 }: {
   project: ManagedProject;
   assignment: ProjectAssignment;
   collections: CollectionDefinition[];
   labels: LabelDefinition[];
   onEdit: () => void;
+  selected: boolean;
+  onSelect: (checked: boolean) => void;
+  onCollection: (id: string) => void;
+  onLabel: (id: string, value: ProjectLabelValue) => void;
 }) {
   const collectionMap = new Map(collections.map((item) => [item.id, item]));
   const labelMap = new Map(labels.map((item) => [item.id, item]));
   return (
-    <article className="pm-project-row">
+    <article className={`pm-project-row ${selected ? "pm-selected" : ""}`}>
+      <input type="checkbox" checked={selected} aria-label={`Select ${project.title}`} onChange={(event) => onSelect(event.target.checked)} />
       <div className="pm-project-main">
         <a href={project.href}>{project.title}</a>
         <span>{project.description || "No description"}</span>
@@ -428,20 +587,21 @@ function ProjectRow({
           {assignment.collection_ids.map((id) => {
             const collection = collectionMap.get(id);
             return collection ? (
-              <span
+              <button
+                onClick={() => onCollection(id)}
                 className="pm-collection-badge"
                 style={{ borderColor: collection.color ?? undefined }}
                 key={id}
               >
                 {collection.color && <i style={{ backgroundColor: collection.color }} />}
                 {collection.name}
-              </span>
+              </button>
             ) : null;
           })}
           {Object.entries(assignment.labels).map(([id, value]) => {
             const definition = labelMap.get(id);
             return definition ? (
-              <Badge key={id}>{definition.name}: {labelValueText(value)}</Badge>
+              <button className="pm-label-badge" key={id} onClick={() => onLabel(id, value)}>{definition.name}: {labelValueText(value)}</button>
             ) : null;
           })}
           {assignment.collection_ids.length === 0 && Object.keys(assignment.labels).length === 0 && (
@@ -456,7 +616,7 @@ function ProjectRow({
         </div>
       </div>
       <div className="pm-project-actions">
-        <Button onClick={onEdit}>Edit metadata</Button>
+        <Button onClick={onEdit}>Collections &amp; labels</Button>
         <a href={project.href}>Open project</a>
       </div>
     </article>

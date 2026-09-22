@@ -506,4 +506,27 @@ def test_routes_replace_library_and_analyze_current_unsaved_geojson(
     assert structural.status_code == 200
     assert structural.json()["provenance"]["panel_source"] == "none"
     assert structural.json()["results"][0]["suggestion_state"] == "no_panel"
+    before_library = client.get("/api/v1/marker-panels").json()
+    inline_panel = {
+        "id": "current-view",
+        "name": "Current transcript groups",
+        "minimum_cell_transcripts": 1,
+        "entries": [{"cell_type": "Beta", "positive_genes": ["A"]}],
+    }
+    request = {
+        "group_id": "annotations", "geojson": document,
+        "current_view_panel": inline_panel,
+    }
+    current = client.post("/api/v1/annotations/sample/assistance", json=request)
+    assert current.status_code == 200, current.text
+    assert current.json()["results"][0]["best_supported_type"] == "Beta"
+    assert current.json()["provenance"]["panel_source"] == "current_view"
+    revision = current.json()["panel_revision"]
+    assert revision != before_library["revision"]
+    assert client.post("/api/v1/annotations/sample/assistance", json=request).json()["panel_revision"] == revision
+    inline_panel["entries"][0]["positive_genes"] = ["B"]
+    changed = client.post("/api/v1/annotations/sample/assistance", json=request)
+    assert changed.json()["panel_revision"] != revision
+    assert changed.json()["results"][0]["best_supported_type"] is None
+    assert client.get("/api/v1/marker-panels").json() == before_library
     assert not (root / "output/draft.geojson").exists()

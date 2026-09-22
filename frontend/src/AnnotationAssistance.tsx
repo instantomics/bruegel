@@ -14,14 +14,16 @@ import {
   type MarkerPanelLibraryUpdate,
   type PolarityEvidence
 } from "./annotationAssistanceApi";
-import type { GroupPayload, ProjectDetail, VectorGroupSpec } from "./types";
+import type { GroupPayload, OverlayViewStates, ProjectDetail, VectorGroupSpec } from "./types";
 import { Badge, Button, Notice } from "./ui";
+import { currentViewMarkers } from "./currentViewMarkers";
 import "./annotationAssistance.css";
 
 export interface AnnotationAssistanceProps {
   open: boolean;
   canEdit: boolean;
   project: ProjectDetail;
+  overlayViewStates: OverlayViewStates;
   document: { spec: VectorGroupSpec; payload: GroupPayload; version: number };
   onLocate: (id: string) => void;
   onApplyType: (id: string, cellType: string, candidate: boolean) => void;
@@ -36,6 +38,7 @@ type AnalysisEnvelope = {
   panelRevision: string;
   panelId: string;
   overlayId: string;
+  markerSignature: string;
 };
 
 const DEFAULT_PANEL: Omit<MarkerPanel, "id" | "name"> = {
@@ -92,6 +95,7 @@ export function AnnotationAssistance({
   open,
   canEdit,
   project,
+  overlayViewStates,
   document,
   onLocate,
   onApplyType,
@@ -102,6 +106,8 @@ export function AnnotationAssistance({
   const [refreshing, setRefreshing] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [selectedPanelId, setSelectedPanelId] = useState("");
+  const [markerSource, setMarkerSource] = useState<"current" | "advanced">("current");
+  const autoStarted = useRef(false);
   const [selectedOverlayId, setSelectedOverlayId] = useState("");
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
@@ -141,6 +147,16 @@ export function AnnotationAssistance({
       ),
     [project.overlays]
   );
+  const currentMarkers = useMemo(() => {
+    const { entries, unmatched } = currentViewMarkers(overlayViewStates[selectedOverlayId]?.groups ?? [], cellTypes);
+    const panel: MarkerPanel = {
+      ...DEFAULT_PANEL, id: "current-view", name: "Current transcript groups",
+      entries
+    };
+    return { panel, unmatched };
+  }, [overlayViewStates, selectedOverlayId, cellTypes]);
+  const markerSignature = JSON.stringify(markerSource === "current" ? currentMarkers.panel : selectedPanelId);
+  const hasMarkers = markerSource === "current" ? currentMarkers.panel.entries.length > 0 : Boolean(selectedPanelId);
 
   useEffect(() => {
     if (!open) return;
@@ -177,7 +193,7 @@ export function AnnotationAssistance({
     setAnalyzing(false);
     setAnalysis(null);
     setAnalysisError(null);
-  }, [document.version, geometrySignature, selectedPanelId, selectedOverlayId, library?.revision]);
+  }, [document.version, geometrySignature, selectedPanelId, selectedOverlayId, library?.revision, markerSignature]);
 
   useEffect(() => {
     if (!open) return;
@@ -228,7 +244,8 @@ export function AnnotationAssistance({
       analysis.documentVersion === document.version &&
       analysis.geometrySignature === geometrySignature &&
       analysis.panelRevision === library.revision &&
-      analysis.response.panel_revision === library.revision &&
+      (markerSource === "current" || analysis.response.panel_revision === library.revision) &&
+      analysis.markerSignature === markerSignature &&
       analysis.panelId === selectedPanelId &&
       analysis.overlayId === selectedOverlayId
   );
@@ -364,7 +381,7 @@ export function AnnotationAssistance({
 
   async function runAnalysis(): Promise<void> {
     if (!library || analyzing || refreshing || loadError) return;
-    if (selectedPanelId && !selectedOverlayId) {
+    if (hasMarkers && !selectedOverlayId) {
       setAnalysisError("Choose a transcript overlay for marker analysis.");
       return;
     }
@@ -378,7 +395,8 @@ export function AnnotationAssistance({
       geometrySignature,
       panelRevision: library.revision,
       panelId: selectedPanelId,
-      overlayId: selectedOverlayId
+      overlayId: selectedOverlayId,
+      markerSignature
     };
     try {
       const response = await analyzeAnnotations(
@@ -387,8 +405,9 @@ export function AnnotationAssistance({
           group_id: document.spec.group_id,
           geojson: document.payload.geojson,
           document_version: document.version,
-          panel_id: selectedPanelId || null,
-          ...(selectedPanelId && selectedOverlayId ? { overlay_id: selectedOverlayId } : {})
+          panel_id: markerSource === "advanced" ? selectedPanelId || null : null,
+          ...(markerSource === "current" && hasMarkers ? { current_view_panel: currentMarkers.panel } : {}),
+          ...(hasMarkers && selectedOverlayId ? { overlay_id: selectedOverlayId } : {})
         },
         project.csrf_token,
         controller.signal
@@ -403,6 +422,14 @@ export function AnnotationAssistance({
       }
     }
   }
+
+  useEffect(() => {
+    if (!open) { autoStarted.current = false; return; }
+    if (!library || refreshing || loadError || analyzing || autoStarted.current) return;
+    if (transcriptOverlays.length && !selectedOverlayId) return;
+    autoStarted.current = true;
+    void runAnalysis();
+  }, [open, library, refreshing, loadError, selectedOverlayId]);
 
   if (!open) return null;
   return (
@@ -423,7 +450,7 @@ export function AnnotationAssistance({
         <header className="aa-header">
           <div>
             <span className="aa-kicker">Automatic checks</span>
-            <h2 id={titleId}>Annotation assistance</h2>
+            <h2 id={titleId}>Check annotations</h2>
             <p>{project.title} · marker evidence is reviewed before any label is applied</p>
           </div>
           <span ref={closeRef}>
@@ -442,7 +469,23 @@ export function AnnotationAssistance({
         {library && (
           <div className="aa-layout">
             <aside className="aa-setup" aria-label="Marker analysis setup">
-              <section>
+              <label className="aa-field">
+                <span>Marker evidence</span>
+                <select value={markerSource} onChange={(event) => setMarkerSource(event.target.value as "current" | "advanced")}>
+                  <option value="current">Current transcript groups</option>
+                  <option value="advanced">Advanced marker panel</option>
+                </select>
+              </label>
+              {markerSource === "current" && <section>
+                <h3>Genes already configured in this view</h3>
+                <p>Enabled genes in matching cell-type groups are positive markers. Hidden groups are still included; colors and point sizes do not affect checks.</p>
+                <details><summary>{currentMarkers.panel.entries.length} cell-type gene groups</summary>
+                  {currentMarkers.panel.entries.map((entry) => <p key={entry.cell_type}><strong>{entry.cell_type}</strong><br />{entry.positive_genes.join(", ")}</p>)}
+                </details>
+                {currentMarkers.unmatched.length > 0 && <Notice tone="warning">Groups without an exact cell-type match are skipped: {currentMarkers.unmatched.join(", ")}.</Notice>}
+                {!hasMarkers && <Notice>No matching gene groups configured. Running structural checks only. Configure transcripts in the viewer to include marker evidence.</Notice>}
+              </section>}
+              {markerSource === "advanced" && <section>
                 <div className="aa-section-heading">
                   <div>
                     <h3>Marker panel</h3>
@@ -483,20 +526,6 @@ export function AnnotationAssistance({
                     {saving ? "Saving…" : "Save assignment"}
                   </Button>
                 </div>
-                {selectedPanelId && (
-                  <label className="aa-field">
-                    <span>Transcript overlay</span>
-                    <select
-                      value={selectedOverlayId}
-                      onChange={(event) => setSelectedOverlayId(event.target.value)}
-                    >
-                      <option value="">Choose transcript data…</option>
-                      {transcriptOverlays.map((overlay) => (
-                        <option key={overlay.overlay_id} value={overlay.overlay_id}>{overlay.label}</option>
-                      ))}
-                    </select>
-                  </label>
-                )}
                 {selectedPanelId && transcriptOverlays.length === 0 && (
                   <Notice tone="warning">This project exposes no semantic transcript overlay.</Notice>
                 )}
@@ -515,7 +544,14 @@ export function AnnotationAssistance({
                     </div>
                   )}
                 </div>
-              </section>
+              </section>}
+              {transcriptOverlays.length > 1 && <label className="aa-field">
+                <span>Transcript overlay</span>
+                <select value={selectedOverlayId} onChange={(event) => setSelectedOverlayId(event.target.value)}>
+                  <option value="">Choose transcript data…</option>
+                  {transcriptOverlays.map((overlay) => <option key={overlay.overlay_id} value={overlay.overlay_id}>{overlay.label}</option>)}
+                </select>
+              </label>}
 
               <section className="aa-method-note">
                 <h3>Interpretation</h3>
@@ -536,7 +572,7 @@ export function AnnotationAssistance({
               <Button
                 tone="primary"
                 className="aa-analyze"
-                disabled={analyzing || refreshing || Boolean(loadError) || Boolean(selectedPanelId && !selectedOverlayId)}
+                disabled={analyzing || refreshing || Boolean(loadError) || Boolean(hasMarkers && !selectedOverlayId)}
                 onClick={() => void runAnalysis()}
               >
                 {analyzing ? "Analyzing…" : "Run automatic checks"}

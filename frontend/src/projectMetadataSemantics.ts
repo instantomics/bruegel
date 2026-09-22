@@ -9,6 +9,37 @@ export interface AssignmentPruneImpact {
   collectionMemberships: number;
 }
 
+export type OrganizationChange =
+  | { kind: "add" | "remove"; collectionId: string }
+  | { kind: "move"; collectionId: string; fromCollectionId: string }
+  | { kind: "label"; labelId: string; value: ProjectLabelValue | undefined };
+
+/** Bulk edits change only the selected fields and the explicitly targeted metadata. */
+export function organizeProjects(
+  original: Record<string, ProjectAssignment>,
+  projectIds: string[],
+  change: OrganizationChange
+): Record<string, ProjectAssignment> {
+  const assignments = { ...original };
+  for (const id of projectIds) {
+    const assignment = original[id] ?? { collection_ids: [], labels: {} };
+    let collections = [...assignment.collection_ids];
+    const labels = { ...assignment.labels };
+    if (change.kind === "label") {
+      if (change.value === undefined) delete labels[change.labelId];
+      else labels[change.labelId] = change.value;
+    } else {
+      if (change.kind === "remove") collections = collections.filter((id) => id !== change.collectionId);
+      else {
+        if (change.kind === "move") collections = collections.filter((id) => id !== change.fromCollectionId);
+        if (!collections.includes(change.collectionId)) collections.push(change.collectionId);
+      }
+    }
+    assignments[id] = { collection_ids: collections, labels };
+  }
+  return assignments;
+}
+
 export interface ReconciledProjectAssignments {
   assignments: Record<string, ProjectAssignment>;
   impact: AssignmentPruneImpact;

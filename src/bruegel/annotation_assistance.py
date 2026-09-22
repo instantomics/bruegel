@@ -132,6 +132,13 @@ class AnnotationAssistanceRequest(_StrictModel):
     document_version: int = Field(default=0, ge=0)
     panel_id: str | None = Field(default=None, pattern=_ID_PATTERN)
     overlay_id: str | None = Field(default=None, min_length=1, max_length=200)
+    current_view_panel: MarkerPanel | None = None
+
+    @model_validator(mode="after")
+    def validate_panel_selection(self) -> AnnotationAssistanceRequest:
+        if self.current_view_panel is not None and self.panel_id is not None:
+            raise ValueError("Choose current-view markers or a saved panel, not both")
+        return self
 
 
 class AutomaticFlag(_StrictModel):
@@ -207,7 +214,7 @@ class AssistanceProvenance(_StrictModel):
     panel_id: str | None
     panel_name: str | None
     panel_revision: str
-    panel_source: Literal["request", "project_assignment", "none"]
+    panel_source: Literal["request", "project_assignment", "none", "current_view"]
     overlay_id: str | None
     score_definition: str = (
         "mean(log1p(10000 * gene_count / total_cell_transcripts)) over positive markers "
@@ -479,10 +486,19 @@ def register_annotation_assistance_routes(
             if "panel_id" in body.model_fields_set
             else library.assignments.get(project_id)
         )
-        source: Literal["request", "project_assignment", "none"] = (
+        if body.current_view_panel is not None:
+            selected_id = None
+        source: Literal["request", "project_assignment", "none", "current_view"] = (
             "request" if body.panel_id else "project_assignment" if selected_id else "none"
         )
         panel = next((item for item in library.panels if item.id == selected_id), None)
+        panel_revision = library.revision
+        if body.current_view_panel is not None:
+            panel = body.current_view_panel
+            source = "current_view"
+            panel_revision = hashlib.sha256(
+                json.dumps(panel.model_dump(mode="json"), sort_keys=True).encode()
+            ).hexdigest()
         if selected_id is not None and panel is None:
             raise AnnotationAssistanceError(
                 "marker_panel_not_found", "Unknown marker panel.", status_code=404
@@ -522,7 +538,7 @@ def register_annotation_assistance_routes(
             document_version=body.document_version,
             cell_type_vocabulary=vocabulary,
             panel=panel,
-            panel_revision=library.revision,
+            panel_revision=panel_revision,
             panel_source=source,
             overlay_id=overlay_id,
             xs=xs,
@@ -540,7 +556,7 @@ def analyze_annotations(
     cell_type_vocabulary: list[str],
     panel: MarkerPanel | None,
     panel_revision: str,
-    panel_source: Literal["request", "project_assignment", "none"],
+    panel_source: Literal["request", "project_assignment", "none", "current_view"],
     overlay_id: str | None,
     xs: np.ndarray,
     ys: np.ndarray,

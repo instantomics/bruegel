@@ -1834,7 +1834,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             <Button onClick={() => changeWorkingMode("comparison")}>Compare candidate</Button>
           )}
           {workingMode === "annotation" && profileDocument && (
-            <Button onClick={() => setAssistanceOpen(true)}>Review cells</Button>
+            <Button onClick={() => setAssistanceOpen(true)}>Check annotations</Button>
           )}
           {transcriptOverlay && (
             <Button
@@ -2841,6 +2841,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         <AnnotationAssistance
           project={project}
           document={profileDocument}
+          overlayViewStates={overlayViewStates}
           open={assistanceOpen}
           canEdit={canEditProfile}
           onClose={() => setAssistanceOpen(false)}

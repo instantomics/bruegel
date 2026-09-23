@@ -769,6 +769,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
     : undefined;
   const isProfile = Boolean(project?.annotation_profile && profileDocument);
+  const supportsTypeRegions = Boolean(profileDocument?.spec.fields.some(
+    field => field.name === "annotation_kind" && field.choices?.includes("Type region")
+  ));
   const emptyRegionTypes = profileDocument ? emptyRegionTypeChoices(profileDocument.spec) : [];
   const nucleusProposalDocument = project?.annotation_profile?.nucleus_proposal_group_id
     ? documents?.find(
@@ -987,6 +990,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setOperationError(null);
       return;
     }
+    if (isProfile) mapEditorRef.current?.clearSelection();
     setActiveGroupId(annotationDocument.spec.group_id);
     setAnnotationMode(mode);
     setDrawMode("polygon");
@@ -2235,7 +2239,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       onClick={() => activateAnnotationMode("nucleus", false)}
                     ><ToolIcon name="nucleus" />Nucleus</Button>
                     {emptyRegionTypes.length > 0 && (
-                      <>
                         <Button
                           active={annotationMode === "empty"}
                           disabled={!canEditProfile}
@@ -2243,19 +2246,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                           aria-keyshortcuts="E"
                           onClick={() => activateAnnotationMode("empty", false)}
                         ><ToolIcon name="empty" />Empty</Button>
-                        <Button
-                          active={Boolean(fillEmptyRegionType)}
-                          disabled={!canEditProfile || !emptyRegionType}
-                          title="Click a completely enclosed gap to create an empty region (F)"
-                          aria-keyshortcuts="F"
-                          onClick={() => {
-                            setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
-                            setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
-                            setPolygonOperation(null); setSplitNucleusMode(false); setExpandToGapMode(false); setVertexDeleteMode(false);
-                            setOperationError(null);
-                          }}
-                        ><ToolIcon name="fill" />Fill gap</Button>
-                      </>
+                    )}
+                    {supportsTypeRegions && (
+                      <Button
+                        active={annotationMode === "type_region"}
+                        disabled={!canEditProfile}
+                        title="Draw a typed area without asserting individual cell boundaries"
+                        onClick={() => activateAnnotationMode("type_region", false)}
+                      ><ToolIcon name="region" />Region</Button>
                     )}
                   </div>
                 </div>
@@ -2320,6 +2318,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <div className="profile-tool-cluster" aria-label="Polygon tools">
                   <span className="profile-tool-label">Shape</span>
                   <div className="profile-tool-actions">
+                    {emptyRegionTypes.length > 0 && <Button
+                      active={Boolean(fillEmptyRegionType)}
+                      disabled={!canEditProfile || !emptyRegionType}
+                      title="Click a completely enclosed gap to create an empty region (F)"
+                      aria-keyshortcuts="F"
+                      onClick={() => {
+                        setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
+                        setDrawMode(null); setLassoMode(false); setBulkSelectMode(false); setAnnotationMode(null);
+                        setPolygonOperation(null); setSplitNucleusMode(false); setExpandToGapMode(false); setVertexDeleteMode(false);
+                        setOperationError(null);
+                      }}
+                    ><ToolIcon name="fill" />Fill gap</Button>}
                     <Button
                       disabled={!canRemoveFocusedOverlaps}
                       title="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries"
@@ -2681,10 +2691,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               focused={selection?.groupId === profileDocument.spec.group_id ? selection : null}
               nextPrimary={defaultCellType}
               drawingMode={annotationMode}
-              onDraw={(mode) => {
-                mapEditorRef.current?.clearSelection();
-                activateAnnotationMode(mode, false);
-              }}
               displayMode={profileDisplayMode}
               lineWeight={profileLineWeight}
               searchRef={cellTypeSearchRef}
@@ -2709,6 +2715,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onToggleCandidate={(value) => mapEditorRef.current?.toggleSelectedCandidate(value)}
               onClearCandidates={() => mapEditorRef.current?.clearSelectedCandidates()}
               onKind={(kind) => {
+                cancelActiveTool();
                 mapEditorRef.current?.setFocusedProfileKind(kind, emptyRegionType);
               }}
               onEmptyRegionType={(value) => {
@@ -3300,7 +3307,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3314,6 +3321,7 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     select: "M4 2.5 15.5 11 10 12l-2.5 5.5Z",
     bulk: "M3.5 3.5h8v8h-8Zm5 5h8v8h-8Z",
     empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
+    region: "M3 4h14v12H3Zm1 7 6-6m-3 10 8-8m-4 8 5-5",
     fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
     focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
     include: "M3 6h8v8H3Zm7 2h7v7h-7Zm3.5 1.5v4m-2-2h4",
@@ -3358,7 +3366,6 @@ function ProfileInspector({
   focused,
   nextPrimary,
   drawingMode,
-  onDraw,
   displayMode,
   lineWeight,
   searchRef,
@@ -3389,7 +3396,6 @@ function ProfileInspector({
   focused: SelectedAnnotation | null;
   nextPrimary: string | null;
   drawingMode: AnnotationMode | null;
-  onDraw: (mode: "cell" | "type_region") => void;
   displayMode: ProfileDisplayMode;
   lineWeight: ProfileLineWeight;
   searchRef: React.RefObject<HTMLInputElement | null>;
@@ -3525,24 +3531,17 @@ function ProfileInspector({
 
   return (
     <div className="profile-inspector">
-      {supportsTypeRegions && <section className="profile-draw-regions" aria-label="New annotation">
-        <div className="profile-section-heading"><h3>Draw</h3></div>
-        <div className="profile-kind-buttons">
-          <Button active={drawingMode === "cell"} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onDraw("cell")}>Cell</Button>
-          <Button active={drawingMode === "type_region"} disabled={!document.spec.editable || document.status === "conflict"} title="Known type, unknown cell count or boundaries" onClick={() => onDraw("type_region")}>Region</Button>
-        </div>
-        {(drawingMode === "type_region" || typeRegions.length > 0) && <small>Known type · no cell count or nucleus link</small>}
-      </section>}
       <section className="profile-target" aria-label="Classification target">
         <span>Target</span><strong>{target}</strong>
         {focused && (
           <div className="profile-kind-choice">
-            <span>Annotation kind</span>
-            <div className="profile-kind-buttons" role="group" aria-label="Annotation kind">
+            <span>Change kind</span>
+            <div className="profile-kind-buttons" role="group" aria-label="Change selected annotation kind">
               {(["Cell", "Nucleus", ...(emptyRegionTypes.length > 0 ? ["Empty"] : []), ...(supportsTypeRegions ? ["Type region"] : [])] as ProfileAnnotationKind[]).map((kind) =>
-                <Button key={kind} active={focused.properties.annotation_kind === kind} disabled={!document.spec.editable || document.status === "conflict"} onClick={() => onKind(kind)}>{kind === "Type region" ? "Region" : kind}</Button>
+                <Button key={kind} active={focused.properties.annotation_kind === kind} disabled={!document.spec.editable || document.status === "conflict"} title={kind === "Type region" ? "Convert this outline to a typed region; keep its cell type" : kind === "Cell" ? "Convert this outline to an individual cell; keep its cell type" : `Convert this outline to ${kind.toLowerCase()}`} onClick={() => { if (focused.properties.annotation_kind !== kind) onKind(kind); }}>{kind === "Type region" ? "Region" : kind}</Button>
               )}
             </div>
+            {["Cell", "Type region"].includes(String(focused.properties.annotation_kind)) && <small>Cell ↔ Region keeps the outline and cell type.</small>}
           </div>
         )}
       </section>

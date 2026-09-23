@@ -312,8 +312,7 @@ code,
 .profile-kind-buttons { display: flex; flex-wrap: wrap; gap: 5px; }
 .profile-kind-buttons > button { flex: 1 1 auto; border: 1px solid var(--pt-border, #d9dde2); border-radius: 5px; padding: 7px 10px; }
 .profile-kind-buttons > button[aria-pressed="true"] { border-color: #316ba8; background: #e8f0fa; color: #184f89; }
-.profile-draw-regions { padding: 12px 14px; border-bottom: 1px solid var(--pt-border, #d9dde2); }
-.profile-draw-regions small { display: block; margin-top: 7px; color: var(--pt-text-muted, #68717d); }
+.profile-kind-choice small { display: block; color: var(--pt-text-muted, #68717d); font-size: 11px; }
 
 .typing-comparison { padding: 14px; font-size: 12px; }
 .typing-comparison h3, .typing-comparison h4 { margin: 0 0 10px; }

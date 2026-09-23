@@ -1,6 +1,7 @@
 import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 
 import { ApiError, basePath } from "./api";
+import type { DepthRange } from "./depth";
 
 export interface MarkerPanelEntry {
   cell_type: string;
@@ -100,6 +101,7 @@ export interface AnnotationAssistanceResponse {
     observed_gene_count: number;
   };
   provenance: {
+    depth?: DepthRange | null;
     algorithm_id: string;
     panel_id: string | null;
     panel_name: string | null;
@@ -183,6 +185,7 @@ export async function analyzeAnnotations(
     document_version: number;
     panel_id?: string | null;
     current_view_panel?: MarkerPanel;
+    depth?: DepthRange;
     overlay_id?: string;
   },
   csrfToken: string,

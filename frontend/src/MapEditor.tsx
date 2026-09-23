@@ -61,6 +61,7 @@ export interface LoadedGroup {
 }
 
 interface MapEditorProps {
+  onDepthLoadingChange?: (loading: boolean) => void;
   project: ProjectDetail;
   groups: LoadedGroup[];
   layerSettings: LayerSettings;
@@ -412,7 +413,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     onCoordinateChange,
     onOperationError,
     onSplitComplete,
-    onExpandToComplete
+    onExpandToComplete,
+    onDepthLoadingChange
   },
   ref
 ) {
@@ -1526,6 +1528,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.getViewport().addEventListener("webglcontextrestored", restoreRendering, true);
 
     mapRef.current = map;
+    map.on("loadstart", () => onDepthLoadingChange?.(true));
+    map.on("loadend", () => onDepthLoadingChange?.(false));
     selectRef.current = select;
     return () => {
       select.getFeatures().clear();
@@ -1547,6 +1551,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       groupSpecsRef.current.clear();
     };
   }, [project.project_id]);
+
+  useEffect(() => {
+    for (const raster of project.rasters) {
+      if (!raster.depth) continue;
+      const source = layersRef.current.get(rasterKey(raster.raster_id))?.getSource();
+      if (source instanceof ViewerTileSource) {
+        source.setTileUrlFunction(coordinate => tileUrl(raster.tile_url, raster.level_count, coordinate), raster.tile_url);
+      }
+    }
+  }, [project]);
 
   function createGroupLayer(group: LoadedGroup): BruegelVectorLayer {
     const groupId = group.spec.group_id;

@@ -55,6 +55,7 @@ from .annotations import (
     validate_annotations_geojson,
     write_annotations_geojson,
 )
+from .depth import DepthAxis, DepthRange
 from .direct_view import DirectViewError, resolve_direct_view
 from .project_management import register_project_management_routes
 from .typing_comparison import compare_typings
@@ -121,6 +122,7 @@ class DashboardResponse(ApiModel):
 
 
 class RasterDescriptor(ApiModel):
+    depth: bool = False
     raster_id: str
     label: str
     available: bool
@@ -136,6 +138,7 @@ class RasterDescriptor(ApiModel):
 
 
 class OverlayDescriptor(ApiModel):
+    depth: bool = False
     overlay_id: str
     label: str
     format: Literal["parquet", "npz"]
@@ -187,6 +190,7 @@ class TranscriptEnrichmentFeature(ApiModel):
 
 
 class TranscriptEnrichmentResponse(ApiModel):
+    depth: DepthRange | None = None
     overlay_id: str
     target_annotation_id: str
     reference_mode: Literal["annotated_cells", "field", "annotation"]
@@ -211,6 +215,7 @@ class CellTranscriptDensityValue(ApiModel):
 
 
 class CellTranscriptDensityResponse(ApiModel):
+    depth: DepthRange | None = None
     overlay_id: str
     feature: str
     area_unit: str
@@ -293,6 +298,7 @@ class AnnotationProfileDescriptor(ApiModel):
 
 
 class ProjectDescriptor(ApiModel):
+    depth_axis: DepthAxis | None = None
     schema_version: Literal[1] = 1
     project_id: str
     title: str
@@ -1556,6 +1562,7 @@ def create_annotation_app(
                 "annotation_raster_not_found", "Unknown raster.", status_code=404
             ) from error
         _assert_runtime_path(project, raster.path)
+        depth = _request_depth(project, raster.config.depth, request)
         if not raster.path.is_dir():
             raise BackendError(
                 "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
@@ -1568,13 +1575,16 @@ def create_annotation_app(
                 "quality": 88,
                 "channels": raster.config.channels,
                 "tile": [z, x, y],
+                "depth": depth.model_dump() if depth else None,
             },
         )
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
-            lambda: _read_raster_tile(raster.path, raster.config.channels, z=z, x=x, y=y),
+            lambda: _read_raster_tile(
+                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth
+            ),
         )
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
@@ -1601,6 +1611,7 @@ def create_annotation_app(
                 "annotation_raster_not_found", "Unknown raster.", status_code=404
             ) from error
         _assert_runtime_path(project, raster.path)
+        depth = _request_depth(project, raster.config.depth, request)
         etag = _asset_etag(
             raster.path,
             {
@@ -1609,13 +1620,16 @@ def create_annotation_app(
                 "quality": 88,
                 "channels": raster.config.channels,
                 "tile": [z, x, y],
+                "depth": depth.model_dump() if depth else None,
             },
         )
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
-            lambda: _read_raster_tile(raster.path, raster.config.channels, z=z, x=x, y=y),
+            lambda: _read_raster_tile(
+                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth
+            ),
         )
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
@@ -1637,15 +1651,17 @@ def create_annotation_app(
                 "annotation_overlay_not_found", "Unknown overlay.", status_code=404
             ) from error
         _assert_runtime_path(project, overlay.path)
+        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth_filters = _depth_filters(project, overlay, depth)
         if not overlay.path.is_file():
             raise BackendError(
                 "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
             )
-        key = _overlay_cache_key(overlay)
+        key = (*_overlay_cache_key(overlay), depth_filters)
         loaded = overlay_cache.get(key)
         if loaded is None:
             try:
-                loaded = _load_overlay(overlay)
+                loaded = _load_overlay(overlay, depth_filters)
             except BackendError:
                 raise
             except Exception as error:
@@ -1668,6 +1684,8 @@ def create_annotation_app(
                 "selectors": _overlay_selectors(overlay),
                 "configured_range": [overlay.config.minimum, overlay.config.maximum],
                 "resolved_range": list(value_range),
+                "depth": depth.model_dump() if depth else None,
+                "depth_filters": depth_filters,
                 "tile": [z, x, y],
             },
         )
@@ -1704,10 +1722,12 @@ def create_annotation_app(
                 "annotation_overlay_not_found", "Unknown overlay.", status_code=404
             ) from error
         _assert_runtime_path(project, overlay.path)
-        key = _overlay_cache_key(overlay)
+        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth_filters = _depth_filters(project, overlay, depth)
+        key = (*_overlay_cache_key(overlay), depth_filters)
         loaded = overlay_cache.get(key)
         if loaded is None:
-            loaded = _load_overlay(overlay)
+            loaded = _load_overlay(overlay, depth_filters)
             overlay_cache[key] = loaded
             if len(overlay_cache) > _OVERLAY_CACHE_SIZE:
                 overlay_cache.popitem(last=False)
@@ -1720,6 +1740,8 @@ def create_annotation_app(
                 "tile_size": TILE_SIZE,
                 "selectors": _overlay_selectors(overlay),
                 "resolved_range": list(loaded[3]),
+                "depth": depth.model_dump() if depth else None,
+                "depth_filters": depth_filters,
                 "tile": [z, x, y],
             },
         )
@@ -1830,6 +1852,8 @@ def create_annotation_app(
         ring_radius: float,
     ) -> Response:
         overlay = _categorical_overlay(project, overlay_id)
+        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth_filters = _depth_filters(project, overlay, depth)
         selection = _category_selection(genes, colors, sizes)
         rendering_effect = {"effect": effect}
         if effect == "ring":
@@ -1841,6 +1865,8 @@ def create_annotation_app(
                 "tile_size": TILE_SIZE,
                 "selectors": _overlay_selectors(overlay),
                 "selection": selection,
+                "depth": depth.model_dump() if depth else None,
+                "depth_filters": depth_filters,
                 "tile": [z, x, y],
                 **rendering_effect,
             },
@@ -1850,10 +1876,15 @@ def create_annotation_app(
 
         def render() -> bytes | None:
             selected_genes = tuple(item[0] for item in selection)
-            key = (*_overlay_cache_key(overlay), "category-selection", selected_genes)
+            key = (
+                *_overlay_cache_key(overlay),
+                "category-selection",
+                selected_genes,
+                depth_filters,
+            )
             loaded = category_selection_cache.get(key)
             if loaded is None:
-                loaded = _load_categorical_overlay(overlay, selected_genes)
+                loaded = _load_categorical_overlay(overlay, selected_genes, depth_filters)
                 category_selection_cache[key] = loaded
                 if len(category_selection_cache) > _CATEGORY_SELECTION_CACHE_SIZE:
                     category_selection_cache.popitem(last=False)
@@ -1882,12 +1913,13 @@ def create_annotation_app(
 
     def cached_transcript_overlay(
         overlay: ResolvedOverlay,
+        filters: tuple = (),
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        cache_key = (*_overlay_cache_key(overlay), "transcript-overlay")
+        cache_key = (*_overlay_cache_key(overlay), "transcript-overlay", filters)
         with transcript_overlay_cache_lock:
             loaded = transcript_overlay_cache.get(cache_key)
             if loaded is None:
-                loaded = _load_transcript_overlay(overlay)
+                loaded = _load_transcript_overlay(overlay, filters)
                 transcript_overlay_cache[cache_key] = loaded
                 if len(transcript_overlay_cache) > _TRANSCRIPT_OVERLAY_CACHE_SIZE:
                     transcript_overlay_cache.popitem(last=False)
@@ -1965,6 +1997,7 @@ def create_annotation_app(
         project_id: str,
         overlay_id: str,
         payload: TranscriptEnrichmentRequest,
+        request: Request,
     ) -> TranscriptEnrichmentResponse:
         project = _project(catalog, project_id)
         overlay = _categorical_overlay(project, overlay_id)
@@ -1995,19 +2028,21 @@ def create_annotation_app(
                 )
             references = [_annotation_region_geometry(item) for item in payload.references]
 
-        xs, ys, values = cached_transcript_overlay(overlay)
+        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        xs, ys, values = cached_transcript_overlay(overlay, _depth_filters(project, overlay, depth))
         target_mask = intersects_xy(target, xs, ys)
         if payload.reference_mode == "field":
             reference_mask = ~target_mask
         else:
             reference_mask = intersects_xy(union_all(references), xs, ys) & ~target_mask
-        return _transcript_enrichment_response(
+        result = _transcript_enrichment_response(
             overlay_id,
             payload,
             values,
             target_mask,
             reference_mask,
         )
+        return result.model_copy(update={"depth": depth})
 
     @app.post(
         "/api/v1/annotations/{project_id}/overlays/{overlay_id}/cell-density",
@@ -2017,6 +2052,7 @@ def create_annotation_app(
         project_id: str,
         overlay_id: str,
         payload: CellTranscriptDensityRequest,
+        request: Request,
     ) -> CellTranscriptDensityResponse:
         project = _project(catalog, project_id)
         overlay = _categorical_overlay(project, overlay_id)
@@ -2026,9 +2062,12 @@ def create_annotation_app(
                 "This overlay is not declared as transcript data.",
                 status_code=422,
             )
-        xs, ys, values = cached_transcript_overlay(overlay)
+        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        xs, ys, values = cached_transcript_overlay(overlay, _depth_filters(project, overlay, depth))
         selected = values == payload.feature
-        if not np.any(selected):
+        if not np.any(selected) and payload.feature not in set(
+            cached_transcript_overlay(overlay)[2]
+        ):
             raise BackendError(
                 "annotation_overlay_feature_not_found",
                 f"Transcript feature {payload.feature!r} is not available.",
@@ -2048,6 +2087,7 @@ def create_annotation_app(
                 )
             )
         return CellTranscriptDensityResponse(
+            depth=depth,
             overlay_id=overlay_id,
             feature=payload.feature,
             area_unit=project.config.units,
@@ -2249,6 +2289,18 @@ def _describe_project(
         channels = list(raster.config.channels or [])
         if available:
             height, width, shapes = _raster_dimensions(raster.path)
+            if raster.config.depth:
+                _, levels = _open_ngff(raster.path)
+                if any(
+                    len(level.shape) != 4
+                    or level.shape[1] != len(project.config.depth_axis.positions)
+                    for level in levels
+                ):
+                    raise BackendError(
+                        "annotation_raster_invalid",
+                        "Image stack depth does not match the project axis.",
+                        status_code=422,
+                    )
             channel_count = shapes[0][0]
             channels = raster.config.channels or list(range(min(channel_count, 3)))
             if max(channels) >= channel_count:
@@ -2272,6 +2324,7 @@ def _describe_project(
             raster_query_suffix = f"{query_suffix}{separator}v={version}"
         rasters.append(
             RasterDescriptor(
+                depth=raster.config.depth,
                 raster_id=raster.config.raster_id,
                 label=raster.config.label or raster.config.raster_id.replace("_", " ").title(),
                 available=available,
@@ -2293,9 +2346,24 @@ def _describe_project(
     for overlay in project.overlays:
         _assert_runtime_path(project, overlay.path)
         separator = "&" if query_suffix else "?"
-        overlay_query_suffix = f"{query_suffix}{separator}v={_OVERLAY_RENDERER_VERSION}"
+        version = (
+            _asset_etag(
+                overlay.path,
+                {
+                    "renderer": _OVERLAY_RENDERER_VERSION,
+                    "selectors": _overlay_selectors(overlay),
+                    "depth_axis": project.config.depth_axis.model_dump()
+                    if overlay.config.depth_column
+                    else None,
+                },
+            )[:16]
+            if overlay.path.is_file()
+            else str(_OVERLAY_RENDERER_VERSION)
+        )
+        overlay_query_suffix = f"{query_suffix}{separator}v={version}"
         overlays.append(
             OverlayDescriptor(
+                depth=overlay.config.depth_column is not None,
                 overlay_id=overlay.config.overlay_id,
                 label=overlay.config.label or overlay.config.overlay_id.replace("_", " ").title(),
                 format=overlay.config.format,
@@ -2407,6 +2475,7 @@ def _describe_project(
         )
     config = project.config
     return ProjectDescriptor(
+        depth_axis=config.depth_axis,
         project_id=config.project_id,
         title=config.title,
         description=config.description,
@@ -2437,6 +2506,49 @@ def _describe_project(
         expressions=expressions,
         groups=groups,
     )
+
+
+def _resolve_depth(
+    project: AnnotationProject, enabled: bool, depth: DepthRange | None
+) -> DepthRange | None:
+    if not enabled:
+        if depth is not None:
+            raise BackendError(
+                "depth_not_supported", "This layer has no depth axis.", status_code=422
+            )
+        return None
+    axis = project.config.depth_axis
+    if axis is None:
+        raise BackendError(
+            "depth_not_supported", "This project has no depth axis.", status_code=422
+        )
+    try:
+        return axis.selection(depth)
+    except ValueError as error:
+        raise BackendError("depth_invalid", str(error), status_code=422) from error
+
+
+def _request_depth(
+    project: AnnotationProject, enabled: bool, request: Request
+) -> DepthRange | None:
+    start, end = request.query_params.get("depth_start"), request.query_params.get("depth_end")
+    try:
+        selected = (
+            None if start is None and end is None else DepthRange(start=int(start), end=int(end))
+        )
+    except (TypeError, ValueError) as error:
+        raise BackendError(
+            "depth_invalid", "Choose a valid slice or range.", status_code=422
+        ) from error
+    return _resolve_depth(project, enabled, selected)
+
+
+def _depth_filters(
+    project: AnnotationProject, overlay: ResolvedOverlay, depth: DepthRange | None
+) -> tuple:
+    if depth is None:
+        return ()
+    return tuple(project.config.depth_axis.filters(overlay.config.depth_column, depth))
 
 
 def _project(catalog: ProjectCatalog, project_id: str) -> AnnotationProject:
@@ -2788,12 +2900,12 @@ def _open_ngff(path: Path):
         raise BackendError(
             "annotation_raster_invalid", f"Invalid OME-NGFF metadata in {path}.", status_code=422
         ) from error
-    expected_dimensions = {("y", "x"): 2, ("c", "y", "x"): 3}
+    expected_dimensions = {("y", "x"): 2, ("c", "y", "x"): 3, ("c", "z", "y", "x"): 4}
     dimensions = expected_dimensions.get(tuple(axes))
     if dimensions is None or not datasets:
         raise BackendError(
             "annotation_raster_invalid",
-            "Raster axes must be y, x or c, y, x.",
+            "Raster axes must be y, x; c, y, x; or c, z, y, x.",
             status_code=422,
         )
     if any(len(array.shape) != dimensions for array in arrays):
@@ -2811,7 +2923,7 @@ def _raster_dimensions(path: Path) -> tuple[int, int, list[list[int]]]:
         (
             [1, *[int(value) for value in array.shape]]
             if len(array.shape) == 2
-            else [int(value) for value in array.shape]
+            else [int(array.shape[0]), *[int(value) for value in array.shape[-2:]]]
         )
         for array in arrays
     ]
@@ -2835,11 +2947,17 @@ def _project_dimensions(project: AnnotationProject) -> tuple[int, int, list[list
 
 
 def _read_raster_tile(
-    path: Path, channels: list[int] | None, *, z: int, x: int, y: int
+    path: Path,
+    channels: list[int] | None,
+    *,
+    z: int,
+    x: int,
+    y: int,
+    depth: DepthRange | None = None,
 ) -> bytes | None:
     from PIL import Image
 
-    _, arrays = _open_ngff(path)
+    root, arrays = _open_ngff(path)
     max_zoom = len(arrays) - 1
     if not 0 <= z <= max_zoom or x < 0 or y < 0:
         return None
@@ -2855,11 +2973,43 @@ def _read_raster_tile(
     if x0 >= width or y0 >= height:
         return None
     x1, y1 = min(x0 + TILE_SIZE, width), min(y0 + TILE_SIZE, height)
-    pixels = (
-        np.asarray(array[y0:y1, x0:x1])[None, :, :]
-        if len(array.shape) == 2
-        else np.asarray(array[selected, y0:y1, x0:x1])
-    )
+    if len(array.shape) == 4:
+        if depth is None or depth.end >= array.shape[1]:
+            raise BackendError(
+                "depth_invalid", "Image stack does not cover the selected depth.", status_code=422
+            )
+        pixels = np.zeros((len(selected), y1 - y0, x1 - x0), dtype=np.float64)
+        for plane in range(depth.start, depth.end + 1):
+            section = np.asarray(array[selected, plane, y0:y1, x0:x1])
+            if not np.isfinite(section).all():
+                raise BackendError(
+                    "annotation_raster_invalid",
+                    "Image stack contains non-finite intensities.",
+                    status_code=422,
+                )
+            pixels += section
+        pixels /= depth.end - depth.start + 1
+        limits = root.attrs.get("bruegel", {}).get("display_range")
+        if (
+            not limits
+            or len(limits) != 2
+            or not all(math.isfinite(v) for v in limits)
+            or limits[1] <= limits[0]
+        ):
+            raise BackendError(
+                "annotation_raster_invalid",
+                "Depth stacks require a common display intensity range.",
+                status_code=422,
+            )
+        pixels = np.round(
+            255 * np.clip((pixels - limits[0]) / (limits[1] - limits[0]), 0, 1)
+        ).astype(np.uint8)
+    else:
+        pixels = (
+            np.asarray(array[y0:y1, x0:x1])[None, :, :]
+            if len(array.shape) == 2
+            else np.asarray(array[selected, y0:y1, x0:x1])
+        )
     pixels = _as_rgb_uint8(pixels)
     canvas = np.full((TILE_SIZE, TILE_SIZE, 3), 255, dtype=np.uint8)
     canvas[: pixels.shape[0], : pixels.shape[1]] = pixels
@@ -2917,6 +3067,7 @@ def _annotation_region_geometry(region: AnnotationRegion) -> BaseGeometry:
 
 def _load_transcript_overlay(
     overlay: ResolvedOverlay,
+    filters: tuple = (),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     import pyarrow as pa
     import pyarrow.compute as pc
@@ -2925,7 +3076,11 @@ def _load_transcript_overlay(
     config = overlay.config
     assert config.coordinate_columns_yx is not None and config.category_column is not None
     y_column, x_column = config.coordinate_columns_yx
-    table = pq.read_table(overlay.path, columns=[y_column, x_column, config.category_column])
+    table = pq.read_table(
+        overlay.path,
+        columns=[y_column, x_column, config.category_column],
+        filters=list(filters) or None,
+    )
     ys = np.asarray(table[y_column].to_numpy(zero_copy_only=False), dtype=np.float64)
     xs = np.asarray(table[x_column].to_numpy(zero_copy_only=False), dtype=np.float64)
     category_values = table[config.category_column].combine_chunks()
@@ -3042,6 +3197,7 @@ def _transcript_enrichment_response(
 
 def _load_overlay(
     overlay: ResolvedOverlay,
+    filters: tuple = (),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
     config = overlay.config
     if config.format == "parquet":
@@ -3049,7 +3205,11 @@ def _load_overlay(
 
         assert config.coordinate_columns_yx is not None and config.value_column is not None
         y_column, x_column = config.coordinate_columns_yx
-        table = pq.read_table(overlay.path, columns=[y_column, x_column, config.value_column])
+        table = pq.read_table(
+            overlay.path,
+            columns=[y_column, x_column, config.value_column],
+            filters=list(filters) or None,
+        )
         ys = table[y_column].to_numpy(zero_copy_only=False)
         xs = table[x_column].to_numpy(zero_copy_only=False)
         values = table[config.value_column].to_numpy(zero_copy_only=False)
@@ -3126,7 +3286,9 @@ def _load_overlay_category_index(overlay: ResolvedOverlay) -> tuple[OverlayCateg
 
 
 def _load_categorical_overlay(
-    overlay: ResolvedOverlay, categories: tuple[str, ...]
+    overlay: ResolvedOverlay,
+    categories: tuple[str, ...],
+    filters: tuple = (),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if not categories:
         empty = np.asarray([], dtype=np.float64)
@@ -3152,7 +3314,7 @@ def _load_categorical_overlay(
     table = pq.read_table(
         overlay.path,
         columns=[y_column, x_column, config.category_column],
-        filters=[(config.category_column, "in", filter_categories)],
+        filters=[(config.category_column, "in", filter_categories), *filters],
     )
     ys = np.asarray(table[y_column].to_numpy(zero_copy_only=False), dtype=np.float64)
     xs = np.asarray(table[x_column].to_numpy(zero_copy_only=False), dtype=np.float64)
@@ -3331,6 +3493,7 @@ def _overlay_selectors(overlay: ResolvedOverlay) -> dict[str, Any]:
         "coordinates_key": config.coordinates_key,
         "value_column": config.value_column,
         "category_column": config.category_column,
+        "depth_column": config.depth_column,
         "values_key": config.values_key,
         "coordinate_transform_xy": config.coordinate_transform_xy,
     }
@@ -3348,6 +3511,7 @@ def _overlay_cache_key(overlay: ResolvedOverlay) -> tuple[Any, ...]:
         config.coordinates_key,
         config.value_column,
         config.category_column,
+        config.depth_column,
         config.values_key,
         config.minimum,
         config.maximum,

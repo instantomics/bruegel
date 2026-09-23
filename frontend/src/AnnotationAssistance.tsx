@@ -17,6 +17,7 @@ import {
 import type { GroupPayload, OverlayViewStates, ProjectDetail, VectorGroupSpec } from "./types";
 import { Badge, Button, Notice } from "./ui";
 import { currentViewMarkers } from "./currentViewMarkers";
+import { depthLabel } from "./depth";
 import "./annotationAssistance.css";
 
 export interface AnnotationAssistanceProps {
@@ -109,6 +110,7 @@ export function AnnotationAssistance({
   const [markerSource, setMarkerSource] = useState<"current" | "advanced">("current");
   const autoStarted = useRef(false);
   const [selectedOverlayId, setSelectedOverlayId] = useState("");
+  const [allDepths, setAllDepths] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [editingPanel, setEditingPanel] = useState<MarkerPanel | null>(null);
@@ -157,6 +159,8 @@ export function AnnotationAssistance({
   }, [overlayViewStates, selectedOverlayId, cellTypes]);
   const markerSignature = JSON.stringify(markerSource === "current" ? currentMarkers.panel : selectedPanelId);
   const hasMarkers = markerSource === "current" ? currentMarkers.panel.entries.length > 0 : Boolean(selectedPanelId);
+  const selectedDepth = transcriptOverlays.find(overlay => overlay.overlay_id === selectedOverlayId)?.selected_depth;
+  const analysisSignature = `${markerSignature}:${allDepths ? "all" : JSON.stringify(selectedDepth)}`;
 
   useEffect(() => {
     if (!open) return;
@@ -193,7 +197,7 @@ export function AnnotationAssistance({
     setAnalyzing(false);
     setAnalysis(null);
     setAnalysisError(null);
-  }, [document.version, geometrySignature, selectedPanelId, selectedOverlayId, library?.revision, markerSignature]);
+  }, [document.version, geometrySignature, selectedPanelId, selectedOverlayId, library?.revision, analysisSignature]);
 
   useEffect(() => {
     if (!open) return;
@@ -245,7 +249,7 @@ export function AnnotationAssistance({
       analysis.geometrySignature === geometrySignature &&
       analysis.panelRevision === library.revision &&
       (markerSource === "current" || analysis.response.panel_revision === library.revision) &&
-      analysis.markerSignature === markerSignature &&
+      analysis.markerSignature === analysisSignature &&
       analysis.panelId === selectedPanelId &&
       analysis.overlayId === selectedOverlayId
   );
@@ -396,7 +400,7 @@ export function AnnotationAssistance({
       panelRevision: library.revision,
       panelId: selectedPanelId,
       overlayId: selectedOverlayId,
-      markerSignature
+      markerSignature: analysisSignature
     };
     try {
       const response = await analyzeAnnotations(
@@ -407,7 +411,8 @@ export function AnnotationAssistance({
           document_version: document.version,
           panel_id: markerSource === "advanced" ? selectedPanelId || null : null,
           ...(markerSource === "current" && hasMarkers ? { current_view_panel: currentMarkers.panel } : {}),
-          ...(hasMarkers && selectedOverlayId ? { overlay_id: selectedOverlayId } : {})
+          ...(hasMarkers && selectedOverlayId ? { overlay_id: selectedOverlayId } : {}),
+          ...(!allDepths && selectedDepth ? { depth: selectedDepth } : {})
         },
         project.csrf_token,
         controller.signal
@@ -469,6 +474,7 @@ export function AnnotationAssistance({
         {library && (
           <div className="aa-layout">
             <aside className="aa-setup" aria-label="Marker analysis setup">
+              {selectedDepth && <label className="depth-scope">Depth <select aria-label="Annotation checks depth" value={allDepths ? "all" : "view"} onChange={event => setAllDepths(event.target.value === "all")}><option value="view">{depthLabel(selectedDepth)} · view</option><option value="all">All depths</option></select></label>}
               <label className="aa-field">
                 <span>Marker evidence</span>
                 <select value={markerSource} onChange={(event) => setMarkerSource(event.target.value as "current" | "advanced")}>
@@ -558,7 +564,7 @@ export function AnnotationAssistance({
                 <p>
                   Scores are marker-evidence heuristics, not probabilities or validated cell-type
                   classifications. Each polarity mean uses only markers observed at least once in
-                  the supplied transcript rows. Markers not observed anywhere have unknown assay
+                  the full transcript dataset; counts use the selected depth. Markers not observed anywhere have unknown assay
                   availability and are excluded, not treated as negative evidence. A type must have
                   a positive net score to be suggested.
                 </p>
@@ -676,6 +682,7 @@ function AnalysisSummary({ analysis }: { analysis: AnnotationAssistanceResponse 
       <div><strong>{analysis.counts.transcript_count.toLocaleString()}</strong><span>transcripts</span></div>
       <div><strong>{analysis.counts.observed_gene_count.toLocaleString()}</strong><span>observed genes</span></div>
       <p>
+        {analysis.provenance.depth && <strong>{depthLabel(analysis.provenance.depth)} · </strong>}
         <code>{analysis.provenance.algorithm_id}</code>
         {analysis.provenance.panel_name
           ? ` · ${analysis.provenance.panel_name}`

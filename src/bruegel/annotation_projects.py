@@ -11,6 +11,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .annotations import AnnotationField
+from .depth import DepthAxis
 
 JsonScalar = str | int | float | bool | None
 JsonFieldValue = JsonScalar | list[JsonScalar]
@@ -32,6 +33,7 @@ class RasterConfig(StrictModel):
     channels: list[int] | None = None
     visible: bool = True
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    depth: bool = False
 
     @field_validator("channels")
     @classmethod
@@ -52,6 +54,7 @@ class OverlayConfig(StrictModel):
     category_column: str | None = None
     category_scaling_group: str | None = Field(default=None, pattern=_ID_PATTERN)
     semantic_type: Literal["transcripts"] | None = None
+    depth_column: str | None = None
     values_key: str | None = None
     visible: bool = False
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
@@ -61,6 +64,10 @@ class OverlayConfig(StrictModel):
 
     @model_validator(mode="after")
     def validate_format_fields(self) -> OverlayConfig:
+        if self.depth_column is not None and (
+            self.format != "parquet" or self.semantic_type != "transcripts"
+        ):
+            raise ValueError("Depth requires a semantic Parquet transcript overlay")
         if self.minimum is not None and self.maximum is not None and self.minimum >= self.maximum:
             raise ValueError("overlay minimum must be smaller than maximum")
         if self.format == "parquet":
@@ -351,9 +358,15 @@ class ProjectConfig(StrictModel):
     expressions: list[ExpressionConfig] = Field(default_factory=list)
     groups: list[VectorGroupConfig] = Field(default_factory=list)
     annotation_profile: AnnotationProfileConfig | None = None
+    depth_axis: DepthAxis | None = None
 
     @model_validator(mode="after")
     def validate_project(self) -> ProjectConfig:
+        if self.depth_axis is None and (
+            any(raster.depth for raster in self.rasters)
+            or any(overlay.depth_column for overlay in self.overlays)
+        ):
+            raise ValueError("Depth-aware layers require a project depth_axis")
         xmin, ymin, xmax, ymax = self.coordinate_extent
         if xmin >= xmax or ymin >= ymax:
             raise ValueError("coordinate_extent must be [xmin, ymin, xmax, ymax]")

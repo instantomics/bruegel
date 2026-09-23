@@ -1,4 +1,5 @@
 import type { Feature, FeatureCollection, Geometry, GeoJsonProperties } from "geojson";
+import type { DepthAxis, DepthRange } from "./depth";
 
 export type JsonPrimitive = string | number | boolean | null;
 export type AnnotationValue = JsonPrimitive | JsonPrimitive[];
@@ -22,6 +23,8 @@ export interface ProjectIndex {
 }
 
 export interface RasterLayerSpec {
+  depth?: boolean;
+  selected_depth?: DepthRange;
   raster_id: string;
   label: string;
   available: boolean;
@@ -33,6 +36,8 @@ export interface RasterLayerSpec {
 }
 
 export interface OverlayLayerSpec {
+  depth?: boolean;
+  selected_depth?: DepthRange;
   overlay_id: string;
   label: string;
   available: boolean;
@@ -67,6 +72,7 @@ export interface TranscriptEnrichmentFeature {
 }
 
 export interface TranscriptEnrichmentResponse {
+  depth?: DepthRange | null;
   overlay_id: string;
   target_annotation_id: string;
   reference_mode: TranscriptEnrichmentReferenceMode;
@@ -86,6 +92,7 @@ export interface CellTranscriptDensityValue {
 }
 
 export interface CellTranscriptDensityResponse {
+  depth?: DepthRange | null;
   overlay_id: string;
   feature: string;
   area_unit: string;
@@ -252,6 +259,7 @@ export interface TypingComparisonResult {
 }
 
 export interface ProjectDetail {
+  depth_axis?: DepthAxis | null;
   schema_version: number;
   project_id: string;
   title: string;

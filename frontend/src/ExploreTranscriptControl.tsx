@@ -14,6 +14,7 @@ import { Badge, Button } from "./ui";
 import "./ExploreTranscriptControl.css";
 
 export interface ExploreTranscriptControlProps {
+  depthControl?: React.ReactNode;
   overlay: OverlayLayerSpec;
   setting?: { visible: boolean; opacity: number };
   viewState?: OverlayViewState;
@@ -46,6 +47,7 @@ function newGroupId(): string {
 }
 
 export function ExploreTranscriptControl({
+  depthControl,
   overlay,
   setting,
   viewState,
@@ -284,6 +286,7 @@ export function ExploreTranscriptControl({
         />
         <output>{Math.round(opacity * 100)}</output>
       </label>
+      {depthControl}
 
       {!overlay.available ? (
         <p className="explore-transcript-unavailable" role="status">
@@ -328,7 +331,7 @@ export function ExploreTranscriptControl({
                   onClick={() => addGene(category)}
                 >
                   <strong>{category.name}</strong>
-                  <small>{category.count.toLocaleString()} transcripts</small>
+                  <small title={overlay.depth ? "Field total across all depths" : undefined}>{category.count.toLocaleString()} transcripts</small>
                 </button>
               ))}
             </div>
@@ -366,7 +369,7 @@ export function ExploreTranscriptControl({
                       />
                       <div>
                         <strong>{gene.name}</strong>
-                        <small>{gene.count.toLocaleString()} transcripts</small>
+                        <small title={overlay.depth ? "Field total across all depths" : undefined}>{gene.count.toLocaleString()} transcripts</small>
                       </div>
                       <Button
                         active={effectivelyVisible}

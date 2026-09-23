@@ -25,6 +25,8 @@ import {
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
+import { DepthControl, LayerDepthControl } from "./DepthControl";
+import { depthProject, loadDepthPreferences, depthUrl, depthLabel, type DepthPreferences, type DepthRange } from "./depth";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
 import { TypingComparison } from "./TypingComparison";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
@@ -250,7 +252,26 @@ export function App() {
 }
 
 function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: string }) {
-  const [project, setProject] = useState<ProjectDetail | null>(null);
+  const [rawProject, setProject] = useState<ProjectDetail | null>(null);
+  const [depthPreferences, setDepthPreferences] = useState<DepthPreferences | null>(null);
+  const [appliedDepth, setAppliedDepth] = useState<DepthPreferences | null>(null);
+  const project = useMemo(() => depthProject(rawProject, appliedDepth), [rawProject, appliedDepth]);
+  const [depthLoading, setDepthLoading] = useState(false);
+  const [densityAllDepths, setDensityAllDepths] = useState(false);
+  useEffect(() => {
+    if (!depthPreferences || !rawProject) return;
+    const timer = window.setTimeout(() => setAppliedDepth(depthPreferences), 100);
+    try { localStorage.setItem(`bruegel.depth.v1:${rawProject.project_id}`, JSON.stringify(depthPreferences)); } catch { /* Optional preference storage. */ }
+    return () => window.clearTimeout(timer);
+  }, [depthPreferences, rawProject]);
+  function setLayerDepth(key: string, range: DepthRange | undefined) {
+    setDepthPreferences(current => {
+      if (!current) return current;
+      const overrides = { ...current.overrides };
+      if (range) overrides[key] = range; else delete overrides[key];
+      return { ...current, overrides };
+    });
+  }
   const [documents, setDocuments] = useState<GroupDocument[] | null>(null);
   const [groupLoads, setGroupLoads] = useState<Record<string, GroupLoadState>>({});
   const groupRequestsRef = useRef(new Map<string, AbortController>());
@@ -374,6 +395,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         });
         const profilePreferences = loadProfileViewPreferences(detail);
         setProject(detail);
+        const depth = loadDepthPreferences(detail);
+        setDepthPreferences(depth);
+        setAppliedDepth(depth);
         setDocuments(groups);
         documentsRef.current = groups;
         const rasterPresentation = inferRasterPresentation(detail.rasters);
@@ -751,7 +775,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         (document) => document.spec.group_id === project.annotation_profile?.nucleus_proposal_group_id
       )
     : undefined;
-  const cellViewOverlay = project?.overlays.find((overlay) => overlay.cell_density_url) ?? null;
+  const selectedCellViewOverlay = project?.overlays.find((overlay) => overlay.cell_density_url) ?? null;
+  const cellViewOverlay = selectedCellViewOverlay && densityAllDepths
+    ? { ...selectedCellViewOverlay, cell_density_url: depthUrl(selectedCellViewOverlay.cell_density_url ?? undefined, null) }
+    : selectedCellViewOverlay;
   const segmentationDocument = documents?.find((item) => item.spec.group_id === emphasizedGroupId);
   const cellViewCells = useMemo<AnnotationRegion[]>(() => {
     if (!segmentationDocument || cellViewColorBy !== "gene_density") return [];
@@ -1887,6 +1914,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               <details className="view-settings">
                 <summary>View colors</summary>
                 <div className="view-settings-body">
+                  {selectedCellViewOverlay?.depth && <label className="depth-scope">Depth <select aria-label="Cell counts depth" value={densityAllDepths ? "all" : "view"} onChange={event => setDensityAllDepths(event.target.value === "all")}><option value="view">{depthLabel(selectedCellViewOverlay.selected_depth!)} · view</option><option value="all">All depths</option></select></label>}
                   <CellViewControls
                     overlay={cellViewOverlay}
                     colorBy={cellViewColorBy}
@@ -1907,6 +1935,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           {workingMode === "exploration" && <span className="mode-description">Read-only · search genes and inspect features</span>}
         </div>
       </header>
+
+      {project.depth_axis && depthPreferences && <div className="depth-toolbar">
+        <DepthControl axis={project.depth_axis} value={depthPreferences.shared} onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))} />
+        <span className="depth-status" role="status">{depthLoading || appliedDepth !== depthPreferences ? "Loading depth…" : ""}</span>
+      </div>}
 
       {(conflicts.length > 0 || errors.length > 0) && (
         <section className="issue-strip" aria-live="assertive">
@@ -2008,20 +2041,23 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </div>
             )}
             {rasterPresentation.ordinary.map((layer) => (
+              <div key={layer.raster_id}>
               <LayerControl
-                key={layer.raster_id}
                 label={rasterDisplayLabel(layer)}
-                detail={layer.available ? `${layer.level_count} pyramid levels` : "Unavailable"}
+                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : `${layer.level_count} pyramid levels` : "Unavailable"}
                 color="#d49145"
                 disabled={!layer.available}
                 setting={layerSettings[`raster:${layer.raster_id}`]}
                 onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
               />
+              {layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`raster:${layer.raster_id}`]} label={layer.label} onChange={range => setLayerDepth(`raster:${layer.raster_id}`, range)} />}
+              </div>
             ))}
           </LayerSection>
           <LayerSection title="Point overlays">
-            {project.overlays.map((layer) => workingMode !== "annotation" ? (
+            {project.overlays.map((layer) => <div key={layer.overlay_id}>{workingMode !== "annotation" ? (
               <ExploreTranscriptControl
+                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
                 key={layer.overlay_id}
                 overlay={layer}
                 setting={layerSettings[`overlay:${layer.overlay_id}`]}
@@ -2031,6 +2067,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               />
             ) : (
               <OverlayControl
+                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
                 key={layer.overlay_id}
                 overlay={layer}
                 setting={layerSettings[`overlay:${layer.overlay_id}`]}
@@ -2055,7 +2092,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   );
                 }}
               />
-            ))}
+            )}
+            </div>)}
           </LayerSection>
           <LayerSection title="Gene expression">
             {project.expressions.length === 0 && (
@@ -2084,7 +2122,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   <LayerControl
                     label={spec.label}
                     detail={document
-                      ? `${document.payload.geojson.features.length} features · ${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
+                      ? `${document.payload.geojson.features.length} features · ${project.depth_axis ? "2D · " : ""}${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
                       : loadState?.status === "loading" ? "Loading reference…"
                         : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
                     color={spec.color}
@@ -2516,6 +2554,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           {operationError && <div className="operation-error" role="alert">{operationError}</div>}
           <div className="map-frame">
             <MapEditor
+              onDepthLoadingChange={setDepthLoading}
               ref={mapEditorRef}
               project={project}
               groups={documents}
@@ -2839,6 +2878,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       </div>
       {profileDocument && (
         <AnnotationAssistance
+          key={JSON.stringify(project.overlays.map(overlay => overlay.selected_depth))}
           project={project}
           document={profileDocument}
           overlayViewStates={overlayViewStates}
@@ -2863,6 +2903,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )}
       {enrichmentOpen && transcriptOverlay?.transcript_enrichment_url && selection?.feature.geometry && (
         <TranscriptEnrichmentModal
+          key={transcriptOverlay.transcript_enrichment_url}
           overlay={transcriptOverlay}
           target={selection}
           documents={documents}
@@ -3050,6 +3091,7 @@ function TranscriptEnrichmentModal({
   onClose: () => void;
 }) {
   const [referenceMode, setReferenceMode] = useState<TranscriptEnrichmentReferenceMode>("annotated_cells");
+  const [allDepths, setAllDepths] = useState(false);
   const [referenceKey, setReferenceKey] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -3100,7 +3142,7 @@ function TranscriptEnrichmentModal({
 
   async function runAnalysis(): Promise<void> {
     if (referencesPending && referenceMode !== "field") return;
-    const url = overlay.transcript_enrichment_url;
+    const url = allDepths ? depthUrl(overlay.transcript_enrichment_url ?? undefined, null) : overlay.transcript_enrichment_url;
     const geometry = target.feature.geometry;
     if (!url || !geometry || !["Polygon", "MultiPolygon"].includes(geometry.type)) return;
     let references: AnnotationRegion[] = [];
@@ -3167,6 +3209,7 @@ function TranscriptEnrichmentModal({
         </header>
         <div className="overlay-modal-body enrichment-modal-body">
           <section className="enrichment-controls">
+            {overlay.selected_depth && <label className="depth-scope">Depth <select aria-label="Enrichment depth" disabled={pending} value={allDepths ? "all" : "view"} onChange={event => { setAllDepths(event.target.value === "all"); setResult(null); setError(null); }}><option value="view">{depthLabel(overlay.selected_depth)} · view</option><option value="all">All depths</option></select></label>}
             <label>
               <span>Transcript source</span>
               <strong>{overlay.label}</strong>
@@ -4089,6 +4132,7 @@ function AnnotationTable({
 }
 
 function OverlayControl({
+  depthControl,
   overlay,
   setting,
   viewState,
@@ -4098,6 +4142,7 @@ function OverlayControl({
   onViewStateChange,
   onPulse
 }: {
+  depthControl?: React.ReactNode;
   overlay: OverlayLayerSpec;
   setting?: { visible: boolean; opacity: number };
   viewState?: OverlayViewState;
@@ -4468,6 +4513,7 @@ function OverlayControl({
         setting={setting}
         onChange={onLayerChange}
       />
+      {depthControl}
       {overlay.available && supportsCategories && (
         <div className="expression-body">
           <div className="overlay-group-heading">
@@ -4514,7 +4560,7 @@ function OverlayControl({
                     {group.genes.map((gene) => (
                       <span className={gene.enabled ? "" : "disabled"} key={gene.name}>
                         <strong>{gene.name}</strong>
-                        <small>{gene.count.toLocaleString()}</small>
+                        <small title={overlay.depth ? "Field total across all depths" : undefined}>{gene.count.toLocaleString()}</small>
                         <button
                           type="button"
                           className="eye-button"

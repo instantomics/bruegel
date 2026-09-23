@@ -22,6 +22,8 @@ from shapely.geometry import MultiPolygon, Polygon, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 
+from .depth import DepthRange
+
 ALGORITHM_ID = "bruegel-marker-evidence-v1"
 DEFAULT_MINIMUM_CELL_TRANSCRIPTS = 20
 DEFAULT_MINIMUM_POSITIVE_GENES = 1
@@ -127,6 +129,7 @@ class MarkerPanelLibrary(MarkerPanelLibraryUpdate):
 
 
 class AnnotationAssistanceRequest(_StrictModel):
+    depth: DepthRange | None = None
     group_id: str = Field(min_length=1, max_length=200)
     geojson: dict[str, Any]
     document_version: int = Field(default=0, ge=0)
@@ -210,6 +213,7 @@ class AssistanceCounts(_StrictModel):
 
 
 class AssistanceProvenance(_StrictModel):
+    depth: DepthRange | None = None
     algorithm_id: Literal["bruegel-marker-evidence-v1"] = ALGORITHM_ID
     panel_id: str | None
     panel_name: str | None
@@ -405,11 +409,17 @@ class _AnnotationNucleus:
 def register_annotation_assistance_routes(
     app: FastAPI,
     catalog: Any,
-    load_transcripts: Callable[[Any], tuple[np.ndarray, np.ndarray, np.ndarray]],
+    load_transcripts: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray]],
 ) -> None:
     """Register marker-library and read-only automatic analysis routes."""
 
-    from .annotation_server import _categorical_overlay, _group, _project
+    from .annotation_server import (
+        _categorical_overlay,
+        _depth_filters,
+        _group,
+        _project,
+        _resolve_depth,
+    )
 
     store = MarkerPanelStore(marker_panels_path(), {project.project_id for project in catalog})
     app.state.marker_panel_store = store
@@ -505,6 +515,8 @@ def register_annotation_assistance_routes(
             )
 
         overlay_id: str | None = None
+        depth = None
+        observed_genes = None
         xs = np.empty(0, dtype=np.float64)
         ys = np.empty(0, dtype=np.float64)
         genes = np.empty(0, dtype=object)
@@ -530,6 +542,10 @@ def register_annotation_assistance_routes(
                     )
             overlay_id = overlay.config.overlay_id
             xs, ys, genes = load_transcripts(overlay)
+            observed_genes = set(genes)
+            depth = _resolve_depth(project, bool(overlay.config.depth_column), body.depth)
+            if depth is not None:
+                xs, ys, genes = load_transcripts(overlay, _depth_filters(project, overlay, depth))
 
         return analyze_annotations(
             project_id=project_id,
@@ -544,6 +560,8 @@ def register_annotation_assistance_routes(
             xs=xs,
             ys=ys,
             genes=genes,
+            depth=depth,
+            dataset_observed_genes=observed_genes,
         )
 
 
@@ -561,6 +579,8 @@ def analyze_annotations(
     xs: np.ndarray,
     ys: np.ndarray,
     genes: np.ndarray,
+    depth: DepthRange | None = None,
+    dataset_observed_genes: set[str] | None = None,
 ) -> AnnotationAssistanceResponse:
     """Analyze an in-memory annotation document without modifying it."""
 
@@ -602,7 +622,9 @@ def analyze_annotations(
                 "maximum_marker_evidence_values": MAX_MARKER_EVIDENCE_VALUES,
             },
         )
-    dataset_observed_genes = set(genes)
+    dataset_observed_genes = (
+        set(genes) if dataset_observed_genes is None else dataset_observed_genes
+    )
     containment = _ambiguous_nucleus_containment(cells, nuclei)
 
     if len(xs):
@@ -799,9 +821,10 @@ def analyze_annotations(
             cell_count=len(cells),
             valid_cell_count=sum(cell.geometry is not None for cell in cells),
             transcript_count=len(genes),
-            observed_gene_count=len(dataset_observed_genes),
+            observed_gene_count=len(set(genes)),
         ),
         provenance=AssistanceProvenance(
+            depth=depth,
             panel_id=panel.id if panel else None,
             panel_name=panel.name if panel else None,
             panel_revision=panel_revision,

@@ -2448,9 +2448,16 @@ code,
   }
 
   .workbench-header {
-    grid-template-columns: 62px minmax(0, 1fr) auto;
+    grid-template-columns: 62px minmax(0, 1fr);
     gap: 8px;
     padding: 0 8px;
+  }
+
+  .header-actions {
+    grid-column: 1 / -1;
+    flex-wrap: wrap;
+    justify-content: flex-start;
+    padding-bottom: 6px;
   }
 
   .project-title {

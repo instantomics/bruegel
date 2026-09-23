@@ -1,0 +1,31 @@
+.depth-toolbar { display: flex; flex-shrink: 0; align-items: center; justify-content: center; gap: 14px; padding: 4px 18px 2px; background: var(--pt-surface, #fff); border-bottom: 1px solid var(--pt-border, #d9dde2); }
+.depth-control { width: 360px; max-width: 100%; color: var(--pt-text, #243746); font-size: 12px; }
+.depth-heading { display: flex; align-items: center; gap: 6px; }
+.depth-heading strong { margin-right: auto; font-size: 12px; }
+.depth-heading button, .layer-depth button { background: transparent; color: inherit; border: 1px solid transparent; padding: 3px 7px; border-radius: 4px; cursor: pointer; min-height: 28px; }
+.depth-heading button:hover, .layer-depth button:hover { background: #eef3f7; }
+.depth-heading button[aria-pressed="true"] { background: #dfeaf5; color: #205c8e; }
+.depth-heading button:disabled { opacity: .35; cursor: default; }
+.depth-values { display: flex; align-items: center; gap: 1px; font-variant-numeric: tabular-nums; }
+.depth-values input { width: 32px; appearance: textfield; border: 0; border-bottom: 1px solid #c8d4df; padding: 2px; text-align: center; background: transparent; color: inherit; }
+.depth-values input::-webkit-inner-spin-button { appearance: none; }
+.depth-track { position: relative; height: 36px; margin: 0 12px; touch-action: none; cursor: crosshair; user-select: none; }
+.depth-rail { position: absolute; left: 0; right: 0; top: 12px; height: 4px; border-radius: 2px; background: #dce4eb; pointer-events: none; }
+.depth-band { position: absolute; top: 9px; height: 10px; background: #80b1d7; border-radius: 4px; cursor: grab; }
+.depth-band:active { cursor: grabbing; }
+.depth-tick { position: absolute; top: 23px; font-size: 9px; color: #657789; transform: translateX(-50%); pointer-events: none; }
+.depth-handle { position: absolute; top: 6px; width: 16px; height: 16px; border-radius: 50%; background: #fff; border: 2px solid #326e9c; transform: translateX(-50%); cursor: ew-resize; }
+.depth-handle::after { content: ""; position: absolute; inset: -6px; }
+.depth-handle:focus-visible { outline: 3px solid #92b7d8; outline-offset: 2px; }
+.depth-handle-start { z-index: 2; }
+.depth-handle-end { z-index: 3; }
+.depth-physical { display: block; text-align: right; font-size: 10px; color: #64748b; }
+.layer-depth { position: relative; margin: -4px 10px 8px; font-size: 10px; color: #5c7081; }
+.layer-depth summary { cursor: pointer; width: fit-content; }
+.layer-depth-popover { padding: 8px 0 4px; }
+.layer-depth .depth-heading { gap: 2px; flex-wrap: wrap; }
+.layer-depth .depth-heading strong { flex-basis: 100%; margin-bottom: 2px; }
+.depth-status { color: #657789; font-size: 11px; min-width: 80px; }
+.depth-scope { display: flex; align-items: center; gap: 6px; font-size: 12px; margin: 8px 0; }
+.depth-scope select { border: 1px solid #c8d4df; border-radius: 4px; padding: 4px; background: white; color: inherit; }
+@media (max-width: 600px) { .depth-toolbar { padding: 6px 10px 0; flex-wrap: wrap; gap: 0; } .depth-status { min-width: 0; } }

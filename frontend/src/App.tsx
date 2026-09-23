@@ -32,6 +32,7 @@ import { TypingComparison } from "./TypingComparison";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
   ANNOTATION_PALETTE,
+  alignMarkerGroupColors,
   cellTypeChoices,
   cellTypeColor,
   emptyRegionTypeChoices,
@@ -292,7 +293,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [segmentationGroupId, setSegmentationGroupId] = useState<string | null>(null);
   const [annotationOverlayStates, setAnnotationOverlayStates] = useState<OverlayViewStates>({});
   const [explorationOverlayStates, setExplorationOverlayStates] = useState<OverlayViewStates>({});
-  const overlayViewStates = workingMode === "annotation" ? annotationOverlayStates : explorationOverlayStates;
+  const annotationColorSpec = project?.groups.find(
+    (group) => group.group_id === project.annotation_profile?.group_id
+  );
+  const alignedAnnotationOverlayStates = useMemo(() => {
+    if (!annotationColorSpec) return annotationOverlayStates;
+    return Object.fromEntries(
+      Object.entries(annotationOverlayStates).map(([overlayId, state]) => [
+        overlayId,
+        { ...state, groups: alignMarkerGroupColors(annotationColorSpec, state.groups) }
+      ])
+    );
+  }, [annotationColorSpec, annotationOverlayStates]);
+  const overlayViewStates = workingMode === "annotation" ? alignedAnnotationOverlayStates : explorationOverlayStates;
   const setOverlayViewStates = workingMode === "annotation" ? setAnnotationOverlayStates : setExplorationOverlayStates;
   const [overlayPreferencesReady, setOverlayPreferencesReady] = useState(false);
   const [pendingOverlayScaling, setPendingOverlayScaling] = useState<Set<string>>(new Set());
@@ -617,13 +630,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!project || !overlayPreferencesReady) return;
     const timer = window.setTimeout(
       () => {
-        saveOverlayViewStates(project.project_id, annotationOverlayStates);
+        saveOverlayViewStates(project.project_id, alignedAnnotationOverlayStates);
         saveOverlayViewStates(project.project_id, explorationOverlayStates, "exploration");
       },
       250
     );
     return () => window.clearTimeout(timer);
-  }, [overlayPreferencesReady, annotationOverlayStates, explorationOverlayStates, project]);
+  }, [overlayPreferencesReady, alignedAnnotationOverlayStates, explorationOverlayStates, project]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -2071,6 +2084,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 overlay={layer}
                 setting={layerSettings[`overlay:${layer.overlay_id}`]}
                 viewState={overlayViewStates[layer.overlay_id]}
+                annotationColorSpec={annotationColorSpec}
                 csrfToken={project.csrf_token}
                 pulsingGroupIds={new Set(
                   pulsingTranscriptGroups
@@ -4136,6 +4150,7 @@ function OverlayControl({
   overlay,
   setting,
   viewState,
+  annotationColorSpec,
   csrfToken,
   pulsingGroupIds,
   onLayerChange,
@@ -4146,6 +4161,7 @@ function OverlayControl({
   overlay: OverlayLayerSpec;
   setting?: { visible: boolean; opacity: number };
   viewState?: OverlayViewState;
+  annotationColorSpec?: VectorGroupSpec;
   csrfToken: string;
   pulsingGroupIds: Set<string>;
   onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
@@ -4759,6 +4775,10 @@ function OverlayControl({
                               style={{ backgroundColor: color }}
                               aria-label={`Use ${color} for colour ${index + 1}`}
                               aria-pressed={group.color.toLowerCase() === color}
+                              disabled={Boolean(annotationColorSpec && cellTypeChoices(annotationColorSpec).includes(group.name))}
+                              title={annotationColorSpec && cellTypeChoices(annotationColorSpec).includes(group.name)
+                                ? `${group.name} uses its annotation colour`
+                                : undefined}
                               onClick={(event) => {
                                 event.stopPropagation();
                                 updateGroup(group.id, { color });

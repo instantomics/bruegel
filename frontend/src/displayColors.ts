@@ -1,4 +1,9 @@
-import type { AnnotationValue, ProfileDisplayMode, VectorGroupSpec } from "./types";
+import type {
+  AnnotationValue,
+  ProfileDisplayMode,
+  TranscriptColorGroup,
+  VectorGroupSpec
+} from "./types";
 
 export const ANNOTATION_PALETTE = [
   "#4e79a7",
@@ -45,6 +50,18 @@ export function cellTypeColor(spec: VectorGroupSpec, value: unknown): string {
   const choices = cellTypeChoices(spec);
   const index = typeof value === "string" ? choices.indexOf(value) : -1;
   return index >= 0 ? ANNOTATION_PALETTE[index % ANNOTATION_PALETTE.length] : spec.color;
+}
+
+export function alignMarkerGroupColors(
+  spec: VectorGroupSpec,
+  groups: TranscriptColorGroup[]
+): TranscriptColorGroup[] {
+  const cellTypes = new Set(cellTypeChoices(spec));
+  return groups.map((group) => {
+    if (!cellTypes.has(group.name)) return group;
+    const color = cellTypeColor(spec, group.name);
+    return color === group.color ? group : { ...group, color };
+  });
 }
 
 export function annotationColor(spec: VectorGroupSpec, kind: unknown, cellType: unknown): string {

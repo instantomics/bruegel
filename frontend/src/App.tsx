@@ -25,7 +25,7 @@ import {
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
-import { DepthControl, LayerDepthControl } from "./DepthControl";
+import { FloatingDepthControl, LayerDepthControl } from "./DepthControl";
 import { depthProject, loadDepthPreferences, depthUrl, depthLabel, type DepthPreferences, type DepthRange } from "./depth";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
 import { TypingComparison } from "./TypingComparison";
@@ -1936,11 +1936,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         </div>
       </header>
 
-      {project.depth_axis && depthPreferences && <div className="depth-toolbar">
-        <DepthControl axis={project.depth_axis} value={depthPreferences.shared} onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))} />
-        <span className="depth-status" role="status">{depthLoading || appliedDepth !== depthPreferences ? "Loading depth…" : ""}</span>
-      </div>}
-
       {(conflicts.length > 0 || errors.length > 0) && (
         <section className="issue-strip" aria-live="assertive">
           {conflicts.map((document) => (
@@ -2597,6 +2592,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onSplitComplete={() => setSplitNucleusMode(false)}
               onExpandToComplete={() => setExpandToGapMode(false)}
             />
+            {project.depth_axis && depthPreferences && <FloatingDepthControl
+              axis={project.depth_axis}
+              value={depthPreferences.shared}
+              onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))}
+              loading={depthLoading || appliedDepth !== depthPreferences}
+            />}
             {activeToolHint && (
               <div className="vertex-help tool-guidance" role="status">
                 <span>{activeToolHint}</span>

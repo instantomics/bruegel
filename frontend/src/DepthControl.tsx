@@ -1,9 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { depthLabel, shiftDepth, type DepthAxis, type DepthRange } from "./depth";
 import "./depth.css";
 
-export function DepthControl({ axis, value, onChange, label = "Depth" }: {
+export function DepthControl({ axis, value, onChange, label = "Depth", onHide, loading = false }: {
   axis: DepthAxis; value: DepthRange; onChange: (range: DepthRange) => void; label?: string;
+  onHide?: () => void;
+  loading?: boolean;
 }) {
   const [rangeMode, setRangeMode] = useState(value.start !== value.end);
   useEffect(() => { if (value.start !== value.end) setRangeMode(true); }, [value.start, value.end]);
@@ -44,7 +46,7 @@ export function DepthControl({ axis, value, onChange, label = "Depth" }: {
     if (Number.isFinite(end)) onChange({ start: value.start, end });
   }
   return <div className="depth-control" aria-label={label} onKeyDown={event => event.stopPropagation()}>
-    <div className="depth-heading"><strong>{label}</strong>
+    <div className="depth-heading"><strong>{label}{loading && <DepthLoading />}</strong>
       <button type="button" aria-label={`Previous ${label.toLowerCase()}`} disabled={value.start === 0} onClick={() => onChange(shiftDepth(value, -1, maximum + 1))}>‹</button>
       <span className="depth-values">z<input aria-label={`${label} start slice`} type="number" min={0} max={rangeMode ? value.end : maximum} value={value.start} onChange={event => changeStart(event.target.value)} />
         {(rangeMode || value.start !== value.end) && <>–<input aria-label={`${label} end slice`} type="number" min={value.start} max={maximum} value={value.end} onChange={event => changeEnd(event.target.value)} /></>}
@@ -52,6 +54,7 @@ export function DepthControl({ axis, value, onChange, label = "Depth" }: {
       <button type="button" aria-label={`Next ${label.toLowerCase()}`} disabled={value.end === maximum} onClick={() => onChange(shiftDepth(value, 1, maximum + 1))}>›</button>
       <button type="button" className="depth-mode" title="Select a range; drag its band to move through the stack" aria-pressed={rangeMode} onClick={() => { setRangeMode(!rangeMode); if (rangeMode) onChange({ start: value.start, end: value.start }); }}>Range</button>
       <button type="button" onClick={() => { setRangeMode(true); onChange({ start: 0, end: maximum }); }}>All</button>
+      {onHide && <button type="button" className="depth-hide" aria-label="Hide depth controls" title="Hide depth controls" onClick={onHide}>×</button>}
     </div>
     <div ref={track} className="depth-track" onPointerDown={event => begin(event, "select")} onPointerMove={move} onPointerUp={() => { drag.current = null; }} onPointerCancel={() => { drag.current = null; }}>
       <div className="depth-rail" />
@@ -73,6 +76,47 @@ export function DepthControl({ axis, value, onChange, label = "Depth" }: {
       })}
     </div>
     {axis.unit === "µm" && <small className="depth-physical">{axis.positions[value.start]}{value.start !== value.end ? `–${axis.positions[value.end]}` : ""} µm</small>}
+  </div>;
+}
+
+function DepthLoading() {
+  return <span className="depth-loading-dot" role="status" aria-label="Loading depth" title="Loading depth…" />;
+}
+
+export function FloatingDepthControl({ axis, value, onChange, loading }: {
+  axis: DepthAxis;
+  value: DepthRange;
+  onChange: (range: DepthRange) => void;
+  loading: boolean;
+}) {
+  const [open, setOpen] = useState(() => {
+    try { return localStorage.getItem("bruegel.ui.depth-visible.v1") === "true"; }
+    catch { return false; }
+  });
+  const panelId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    try { localStorage.setItem("bruegel.ui.depth-visible.v1", String(open)); } catch { /* Optional preference. */ }
+    if (open) panelRef.current?.querySelector<HTMLElement>('[role="slider"]')?.focus({ preventScroll: true });
+  }, [open]);
+
+  function hide() {
+    setOpen(false);
+    requestAnimationFrame(() => toggleRef.current?.focus({ preventScroll: true }));
+  }
+
+  return <div className="floating-depth" onPointerDown={event => event.stopPropagation()} onDoubleClick={event => event.stopPropagation()} onKeyDownCapture={event => {
+    if (open && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); hide(); }
+  }}>
+    <button ref={toggleRef} hidden={open} type="button" className="depth-toggle" aria-label="Show depth controls" aria-expanded={open} aria-controls={panelId} onClick={() => setOpen(true)}>
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m3 6 7-3 7 3-7 3zM3 10l7 3 7-3M3 14l7 3 7-3" /></svg>
+      <strong>Depth</strong><span>{depthLabel(value)}</span>{loading && <DepthLoading />}
+    </button>
+    <div ref={panelRef} id={panelId} hidden={!open} className="floating-depth-panel" role="region" aria-label="Depth controls">
+      <DepthControl axis={axis} value={value} onChange={onChange} onHide={hide} loading={loading} />
+    </div>
   </div>;
 }
 

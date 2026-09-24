@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import numpy as np
 from fastapi import FastAPI, Header, Query, Request
@@ -101,6 +101,20 @@ class ErrorBody(ApiModel):
 
 class ErrorResponse(ApiModel):
     error: ErrorBody
+
+
+class EvaluationView(ApiModel):
+    project_id: str
+    dataset_id: str
+    title: str
+    href: str
+
+
+class EvaluationViews(ApiModel):
+    schema_id: Literal["bruegel.evaluation_views"] = "bruegel.evaluation_views"
+    schema_version: Literal[1] = 1
+    evaluation_id: str
+    views: list[EvaluationView]
 
 
 class ProjectSummary(ApiModel):
@@ -1341,6 +1355,32 @@ def create_annotation_app(
             descriptor.model_dump(mode="json"),
             headers={"ETag": f'"{etag}"', "Cache-Control": "no-store"},
         )
+
+    @app.get("/api/v1/evaluations/{evaluation_id}/views", response_model=EvaluationViews)
+    def evaluation_views(evaluation_id: str, dataset_id: str | None = None) -> EvaluationViews:
+        views = []
+        for entry in catalog:
+            project = catalog.get(entry.project_id)
+            for group in project.groups:
+                comparison = group.config.comparison
+                if not comparison or group.config.editable:
+                    continue
+                provenance = comparison.provenance
+                if provenance.get("evaluation_id") != evaluation_id:
+                    continue
+                recorded_dataset = str(provenance.get("dataset_id") or project.config.dataset_id)
+                if dataset_id is not None and recorded_dataset != dataset_id:
+                    continue
+                query = urlencode({"mode": "comparison", "candidate": group.config.group_id})
+                views.append(
+                    EvaluationView(
+                        project_id=project.project_id,
+                        dataset_id=recorded_dataset,
+                        title=f"{project.config.title} · {group.config.label or group.config.group_id}",
+                        href=f"{normalized_prefix}/annotations/{quote(project.project_id, safe='')}/?{query}",
+                    )
+                )
+        return EvaluationViews(evaluation_id=evaluation_id, views=views)
 
     @app.get("/api/v1/view", response_model=ProjectDescriptor)
     def direct_view_descriptor(descriptor: str, request: Request) -> Response:

@@ -253,6 +253,8 @@ export function App() {
 }
 
 function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: string }) {
+  const returnTo = new URLSearchParams(window.location.search).get("return_to");
+  const returnHref = returnTo && /^\/(?![\/\\])/.test(returnTo) ? returnTo : null;
   const [rawProject, setProject] = useState<ProjectDetail | null>(null);
   const [depthPreferences, setDepthPreferences] = useState<DepthPreferences | null>(null);
   const [appliedDepth, setAppliedDepth] = useState<DepthPreferences | null>(null);
@@ -396,7 +398,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         const viewerPreferences = loadViewerPreferences(detail);
         const query = new URLSearchParams(window.location.search);
         if (query.get("mode") === "comparison") viewerPreferences.mode = "comparison";
-        setComparisonGroupId(detail.groups.find((group) => group.comparison_url && group.group_id === query.get("candidate"))?.group_id ?? detail.groups.find((group) => group.comparison_url)?.group_id ?? null);
+        setComparisonGroupId(query.has("candidate")
+          ? detail.groups.find((group) => group.comparison_url && group.group_id === query.get("candidate"))?.group_id ?? null
+          : detail.groups.find((group) => group.comparison_url)?.group_id ?? null);
         const scalingRefreshes = detail.overlays.flatMap((overlay) => {
           const names = [...new Set([
             ...restoredGeneNames(restoredOverlayStates[overlay.overlay_id]),
@@ -1874,6 +1878,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           <code>{project.project_id}</code>
         </div>
         <div className="header-actions">
+          {returnHref && <a href={returnHref}>Back to result</a>}
           {workingMode !== "comparison" && comparisonGroupId && (
             <Button onClick={() => changeWorkingMode("comparison")}>Compare candidate</Button>
           )}

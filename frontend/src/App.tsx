@@ -604,7 +604,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       const type = feature.properties?.cell_type as string | null;
       const alias = Object.entries(comparisonGroup.comparison!.type_mapping).find(([,labels])=>labels.length === 1 && labels[0] === type)?.[0] ?? type;
       const color = manualTypes.includes(alias ?? "") ? cellTypeColor(comparisonReference.spec, alias) : "#858b92";
-      return {...feature, properties:{...feature.properties, color, type_label:alias ?? "Unspecified"}};
+      const referenceTypes = feature.properties?.reference_types as string[] | undefined;
+      const referenceType = referenceTypes?.length === 1 ? referenceTypes[0] : null;
+      const referenceAlias = Object.entries(comparisonGroup.comparison!.type_mapping).find(([,labels])=>labels.length === 1 && labels[0] === referenceType)?.[0] ?? referenceType;
+      const referenceColor = manualTypes.includes(referenceAlias ?? "") ? cellTypeColor(comparisonReference.spec, referenceAlias) : "#858b92";
+      return {...feature, properties:{...feature.properties, color, type_label:alias ?? "Unspecified",
+        reference_color:referenceColor, reference_type_label:referenceAlias ?? "Ambiguous manual type"}};
     })};
   }, [workingMode, comparisonView, typeAreaResult, comparisonGroup, comparisonReference]);
 

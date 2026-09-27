@@ -96,7 +96,6 @@ def compare_type_areas(
     prediction_unknown = unary_union(
         [model.get(frozenset(), GeometryCollection()), conflicts(model)]
     )
-    manual_known = manual_all.difference(manual_unknown)
     features = []
     areas = {
         status: 0.0
@@ -109,7 +108,7 @@ def compare_type_areas(
         )
     }
 
-    def emit(geometry, status, label=None):
+    def emit(geometry, status, label=None, reference_types=()):
         if geometry.is_empty or geometry.area <= 0:
             return
         geometry = polygonal(geometry)
@@ -121,7 +120,11 @@ def compare_type_areas(
                 "type": "Feature",
                 "id": f"area-{len(features)}",
                 "geometry": mapping(geometry),
-                "properties": {"status": status, "cell_type": label},
+                "properties": {
+                    "status": status,
+                    "cell_type": label,
+                    "reference_types": sorted(reference_types),
+                },
             }
         )
 
@@ -135,7 +138,14 @@ def compare_type_areas(
         )
         agree = geometry.intersection(accepted)
         emit(agree, "agreement", label)
-        emit(geometry.intersection(manual_known).difference(agree), "disagreement", label)
+        for reference_types, reference_geometry in manual.items():
+            if reference_types and label not in reference_types:
+                emit(
+                    geometry.intersection(reference_geometry.difference(manual_unknown)),
+                    "disagreement",
+                    label,
+                    reference_types,
+                )
         emit(geometry.intersection(manual_unknown), "untyped", label)
         emit(geometry.difference(manual_all), "unmatched_prediction", label)
     emit(prediction_unknown.intersection(manual_all), "untyped")

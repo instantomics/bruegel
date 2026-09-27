@@ -1598,7 +1598,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const layer = new VectorLayer({source, zIndex:30, style:feature => {
       const color = feature.get("color") as string;
       const status = feature.get("status") as import("./types").ComparisonStatus;
-      return new Style({fill:new Fill({color:status === "agreement" ? `${color}cc` : comparisonFill(status,color)}),
+      return new Style({fill:new Fill({color:status === "agreement" ? `${color}cc` : comparisonFill(status,color,feature.get("reference_color") as string | undefined)}),
         stroke:new Stroke({color:`${color}bb`,width:0.7})});
     }});
     map.addLayer(layer);

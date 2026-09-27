@@ -8,15 +8,15 @@ export const comparisonLabels: Record<ComparisonStatus, string> = {
   unmatched_reference: "Manual cell unmatched", unmatched_prediction: "Prediction unmatched"
 };
 
-function PatternSwatch({ status }: { status: ComparisonStatus }) {
+function PatternSwatch({ status, color = "#64748b", referenceColor = color }: { status: ComparisonStatus; color?: string; referenceColor?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const context = ref.current?.getContext("2d");
     if (!context) return;
     context.clearRect(0, 0, 32, 22);
-    context.fillStyle = comparisonFill(status, "#64748b");
+    context.fillStyle = comparisonFill(status, color, referenceColor);
     context.fillRect(0, 0, 32, 22);
-  }, [status]);
+  }, [status, color, referenceColor]);
   return <canvas ref={ref} width={32} height={22} aria-label={comparisonPatterns[status].label} style={{borderStyle:status === "unmatched_prediction" ? "dashed" : "solid"}} />;
 }
 
@@ -122,21 +122,26 @@ function TypeAreaComparison({result, overlay, pending, error}: {
   for(const feature of overlay?.features ?? []) {
     const props=feature.properties;
     if(props?.cell_type) colors.set(String(props.type_label),String(props.color));
+    if(props?.status === "disagreement") colors.set(String(props.reference_type_label),String(props.reference_color));
   }
+  const example = overlay?.features.find(feature=>feature.properties?.status === "disagreement")?.properties;
   return <section className="typing-comparison" aria-label="Area-wise type agreement">
     <h3>Type agreement by area</h3>
     <p><strong>Solid regions have agreeing types. Shaded regions disagree or cannot be compared.</strong> Internal cell boundaries are ignored.</p>
+    <p><strong>↗ / stripes = predicted type. ↘ \ stripes = manual type.</strong> On disagreements, both stripe colors use the cell-type legend. Gray manual stripes mean multiple accepted types, not a single known type.</p>
     <p>Uses each prediction's top type and the manual annotation's accepted types. No cell matching or IoU threshold is required.</p>
     {pending && <p role="status">Comparing typed regions…</p>}
     {error && <p role="alert">{error}</p>}
     {result && <>
       <div className="comparison-legend">
         {(Object.keys(areaLabels) as ComparisonStatus[]).map(status=><div key={status} style={{display:"flex",gap:8,padding:8}}>
-          <PatternSwatch status={status}/><span><strong>{areaLabels[status]}</strong><br/>
+          <PatternSwatch status={status} color={status === "disagreement" ? String(example?.color ?? "#64748b") : undefined}
+            referenceColor={status === "disagreement" ? String(example?.reference_color ?? "#858b92") : undefined}/><span><strong>{areaLabels[status]}</strong><br/>
             {result.total_area ? (100*result.areas[status]/result.total_area).toFixed(1) : "0.0"}% of displayed area</span>
         </div>)}
       </div>
-      <details className="comparison-type-legend" open><summary>Predicted type colors</summary><div>
+      {example && <p>Hatch example above: <span style={{color:String(example.color)}}>↗ {String(example.type_label)} predicted</span>; <span style={{color:String(example.reference_color)}}>↘ {String(example.reference_type_label)} manual</span>.</p>}
+      <details className="comparison-type-legend" open><summary>Cell-type colors</summary><div>
         {[...colors].sort(([a],[b])=>a.localeCompare(b)).map(([label,color])=><span key={label}><i style={{backgroundColor:color}}/>{label}</span>)}
       </div></details>
       <p>Displayed area is the union of manual and predicted regions. Outside manual annotations means unannotated, not necessarily incorrect. Conflicting overlapping annotations are shaded as uncertain.</p>

@@ -10,8 +10,8 @@ export const comparisonPatterns: Record<ComparisonStatus, { label: string; meani
 
 const fills = new Map<string, string | CanvasPattern>();
 
-export function comparisonFill(status: ComparisonStatus, color: string): string | CanvasPattern {
-  const key = `${status}:${color}`;
+export function comparisonFill(status: ComparisonStatus, color: string, referenceColor = color): string | CanvasPattern {
+  const key = `${status}:${color}:${referenceColor}`;
   const cached = fills.get(key);
   if (cached) return cached;
   if (status === "agreement") return `${color}60`;
@@ -33,11 +33,15 @@ export function comparisonFill(status: ComparisonStatus, color: string): string 
       context.beginPath();
       context.moveTo(offset, 12);
       context.lineTo(offset + 12, 0);
+      context.stroke();
       if (status === "disagreement") {
+        context.beginPath();
+        context.strokeStyle = `${referenceColor}cc`;
         context.moveTo(offset, 0);
         context.lineTo(offset + 12, 12);
+        context.stroke();
+        context.strokeStyle = `${color}cc`;
       }
-      context.stroke();
     }
   }
   const fill = context.createPattern(tile, "repeat") ?? `${color}30`;

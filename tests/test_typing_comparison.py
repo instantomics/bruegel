@@ -101,6 +101,36 @@ def test_touching_boundaries_and_subpixel_slivers_do_not_become_uncertain_region
     )
 
 
+def test_disagreement_regions_retain_both_types_and_do_not_choose_an_ambiguous_label():
+    manual = collection(
+        cell("a", (0, 0, 1, 1), cell_type="Hepatocytes"),
+        cell("b", (1, 0, 2, 1), cell_type="Endothelium"),
+        cell(
+            "ambiguous", (2, 0, 3, 1), cell_type="Hepatocytes", cell_type_candidates=["Endothelium"]
+        ),
+    )
+    prediction = collection(cell("p", (0, 0, 4, 1), type_probabilities={"MF": 1.0}))
+    result = compare_type_areas(manual, prediction, {"Hepatocytes": ["Hep"], "Endothelium": ["EC"]})
+    disagreements = [
+        f for f in result["geojson"]["features"] if f["properties"]["status"] == "disagreement"
+    ]
+    assert {tuple(f["properties"]["reference_types"]) for f in disagreements} == {
+        ("Hep",),
+        ("EC",),
+        ("EC", "Hep"),
+    }
+    assert all(f["properties"]["cell_type"] == "MF" for f in disagreements)
+    assert all(shape(f["geometry"]).area == 1 for f in disagreements)
+    unannotated = next(
+        f
+        for f in result["geojson"]["features"]
+        if f["properties"]["status"] == "unmatched_prediction"
+    )
+    assert unannotated["properties"]["reference_types"] == []
+    assert result["areas"]["disagreement"] == 3
+    assert result["areas"]["unmatched_prediction"] == 1
+
+
 def test_import_is_discovered_live_readonly_and_compares_latest_manual(tmp_path):
     (tmp_path / "bruegel.toml").write_text("""schema_version = 1
 [[projects]]

@@ -234,7 +234,8 @@ export interface VectorGroupSpec {
 }
 
 export type ComparisonStatus = "agreement" | "disagreement" | "untyped" | "unmatched_reference" | "unmatched_prediction";
-export interface ComparisonFeatureStyle { color: string; status: ComparisonStatus }
+export type ComparisonView = "predicted_types" | "manual_types" | "cell_matches";
+export interface ComparisonFeatureStyle { color: string; status: ComparisonStatus; display?: "types" | "matches" }
 export interface TypingComparisonRow {
   reference_id: string | null;
   prediction_id: string | null;

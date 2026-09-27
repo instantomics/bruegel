@@ -306,7 +306,7 @@ function vectorStyle(
           kind !== "Nucleus" || Boolean(feature.get("parent_cell_id"))
         )
       : annotationColor(spec, kind, feature.get("cell_type")));
-    const styleKey = `${color}:${profile ? String(kind) : "generic"}:${comparison?.status ?? ""}`;
+    const styleKey = `${color}:${profile ? String(kind) : "generic"}:${comparison?.status ?? ""}:${comparison?.display ?? ""}`;
     let style = styles.get(styleKey);
     if (!style) {
       const strokeWidth = profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7;
@@ -315,11 +315,12 @@ function vectorStyle(
           color,
           width: strokeWidth,
           offset: profile && kind === "Cell" ? strokeWidth / 2 : undefined,
-          lineDash: comparisonColors ? (spec.comparison ? [7, 5] : undefined)
+          lineDash: comparison?.display === "types" ? undefined : comparisonColors ? (spec.comparison ? [7, 5] : undefined)
             : profile && kind === "Type region" ? [2, 4]
             : profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
-        fill: new Fill({ color: comparison ? comparisonFill(comparison.status, color) : `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
+        fill: new Fill({ color: comparison?.display === "types" ? `${color}dd`
+          : comparison ? comparisonFill(comparison.status, color) : `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),

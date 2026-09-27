@@ -91,6 +91,7 @@ import type {
   VectorGroupSpec,
   ComparisonStatus,
   ComparisonFeatureStyle,
+  ComparisonView,
   TypingComparisonResult
 } from "./types";
 
@@ -287,6 +288,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [comparisonPending, setComparisonPending] = useState(false);
   const [comparisonError, setComparisonError] = useState<string | null>(null);
   const [comparisonFilter, setComparisonFilter] = useState<ComparisonStatus | "all">("all");
+  const [comparisonView, setComparisonView] = useState<ComparisonView>(() => {
+    const view = new URLSearchParams(window.location.search).get("comparison_view");
+    return view === "manual_types" || view === "cell_matches" ? view : "predicted_types";
+  });
   const comparisonGroup = project?.groups.find((group) => group.group_id === comparisonGroupId);
   const comparisonReferenceId = comparisonGroup?.comparison?.reference_group_id;
   const comparisonReference = documents?.find((doc) => doc.spec.group_id === comparisonReferenceId);
@@ -592,32 +597,37 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     const additionalTypes = cellTypeChoices(comparisonGroup).filter((type) => !manualTypes.includes(type)).sort();
     const additionalColors = ["#8f6bb3", ...ANNOTATION_PALETTE].filter((color) => !usedColors.has(color));
     for (const row of comparisonResult.rows) {
-      if (comparisonFilter !== "all" && comparisonFilter !== row.status) continue;
+      if (comparisonView === "cell_matches" && comparisonFilter !== "all" && comparisonFilter !== row.status) continue;
       if (row.reference_id) styles[comparisonResult.reference_group_id][row.reference_id] = {
         color: row.reference_types.length === 1 ? cellTypeColor(comparisonReference.spec, row.reference_types[0]) : "#858b92",
-        status: row.status
+        status: row.status,
+        display: comparisonView === "cell_matches" ? "matches" : "types"
       };
       if (row.prediction_id) {
         const alias = Object.entries(comparisonGroup.comparison!.type_mapping).find(([, labels]) => labels.length === 1 && labels[0] === row.predicted_type)?.[0] ?? row.predicted_type;
         styles[comparisonResult.prediction_group_id][row.prediction_id] = {
           color: manualTypes.includes(alias ?? "") ? cellTypeColor(comparisonReference.spec, alias)
             : additionalColors[Math.max(0, additionalTypes.indexOf(alias ?? "")) % additionalColors.length] ?? comparisonGroup.color,
-          status: row.status
+          status: row.status,
+          display: comparisonView === "cell_matches" ? "matches" : "types"
         };
       }
     }
     return styles;
-  }, [workingMode, comparisonResult, comparisonGroup, comparisonReference, comparisonFilter]);
+  }, [workingMode, comparisonResult, comparisonGroup, comparisonReference, comparisonFilter, comparisonView]);
 
   const effectiveLayerSettings = useMemo(() => {
     if (workingMode !== "comparison" || !project) return layerSettings;
     const next = { ...layerSettings };
     for (const group of project.groups) {
       const key = `group:${group.group_id}`;
-      next[key] = { ...next[key], visible: Boolean(next[key]?.visible) && (group.group_id === comparisonGroupId || group.group_id === comparisonReferenceId) };
+      const visibleGroup = comparisonView === "predicted_types" ? group.group_id === comparisonGroupId
+        : comparisonView === "manual_types" ? group.group_id === comparisonReferenceId
+        : group.group_id === comparisonGroupId || group.group_id === comparisonReferenceId;
+      next[key] = { ...next[key], visible: Boolean(next[key]?.visible) && visibleGroup };
     }
     return next;
-  }, [workingMode, project, layerSettings, comparisonGroupId, comparisonReferenceId]);
+  }, [workingMode, project, layerSettings, comparisonGroupId, comparisonReferenceId, comparisonView]);
 
   useEffect(() => {
     if (workingMode !== "comparison" || !comparisonGroupId || !comparisonReferenceId) return;
@@ -1922,7 +1932,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 {project.groups.filter((group) => group.comparison_url).map((group) => <option key={group.group_id} value={group.group_id}>{group.label}</option>)}
               </select>
             </label>
-            <span className="mode-description">Read-only · color = cell type · fill pattern = match status</span>
+            <label>Show
+              <select aria-label="Comparison view" value={comparisonView} onChange={(event) => {
+                const view = event.target.value as ComparisonView;
+                setComparisonView(view); setComparisonFilter("all"); mapEditorRef.current?.clearSelection();
+                const url = new URL(window.location.href);
+                url.searchParams.set("comparison_view", view);
+                window.history.replaceState(null, "", url);
+              }}>
+                <option value="predicted_types">Predicted types</option>
+                <option value="manual_types">Manual types</option>
+                <option value="cell_matches">Cell matches</option>
+              </select>
+            </label>
+            <span className="mode-description">{comparisonView === "cell_matches"
+              ? "Read-only · color = cell type · fill pattern = match status"
+              : "Read-only · solid color = cell type · no matching threshold"}</span>
           </>}
           {workingMode !== "comparison" && displayView === "segmentation" && (
             <>
@@ -2129,7 +2154,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Vector groups">
-            {project.groups.filter((spec) => workingMode !== "comparison" || spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId).map((spec) => {
+            {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "predicted_types"
+              ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
+              ? spec.group_id === comparisonReferenceId : spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId)).map((spec) => {
               const document = documents.find((item) => item.spec.group_id === spec.group_id);
               const loadState = groupLoads[spec.group_id];
               const choices = cellTypeChoices(spec);
@@ -2670,12 +2697,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           {workingMode === "comparison" ? <TypingComparison
             result={comparisonResult} group={comparisonGroup} referenceGroup={comparisonReference?.spec} styles={comparisonStyles} selection={selection}
             filter={comparisonFilter} onFilter={(value) => { setComparisonFilter(value); mapEditorRef.current?.clearSelection(); }}
+            view={comparisonView}
             pending={comparisonPending} error={comparisonError}
             onSelect={(row) => {
               if (!comparisonResult) return;
               mapEditorRef.current?.clearSelection();
-              if (row.reference_id) mapEditorRef.current?.selectFeatures(comparisonResult.reference_group_id, [row.reference_id], "add");
-              if (row.prediction_id) mapEditorRef.current?.selectFeatures(comparisonResult.prediction_group_id, [row.prediction_id], "add");
+              if (row.reference_id && comparisonView !== "predicted_types") mapEditorRef.current?.selectFeatures(comparisonResult.reference_group_id, [row.reference_id], "add");
+              if (row.prediction_id && comparisonView !== "manual_types") mapEditorRef.current?.selectFeatures(comparisonResult.prediction_group_id, [row.prediction_id], "add");
               mapEditorRef.current?.zoomToSelected();
             }}
           /> : workingMode === "exploration" ? (

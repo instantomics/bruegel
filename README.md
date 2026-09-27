@@ -139,6 +139,11 @@ Unmatched predictions in a partially annotated field are not established false
 positives. This live comparison includes all manual cells and is not an immutable
 benchmark evaluation or a reconstruction of its eligibility rules.
 
+Area-wise typing agreement compares predicted top types with accepted manual
+types wherever their regions overlap, independently of cell matching. Conflicting
+manual typing and missing counterparts remain distinct from type disagreement.
+Its unweighted area fractions are not the benchmark's probability-weighted score.
+
 Convert a full-resolution tiled TIFF or BigTIFF to an OME-NGFF Zarr v2 pyramid
 without materializing the slide. The OME-NGFF 0.4 arrays use conformant `(c, y, x)`
 axis order. Level 0 is padded with white pixels on the bottom and right until both

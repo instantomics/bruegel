@@ -66,6 +66,7 @@ interface MapEditorProps {
   groups: LoadedGroup[];
   layerSettings: LayerSettings;
   comparisonStyles?: Record<string, Record<string, ComparisonFeatureStyle>>;
+  typeAgreementOverlay?: FeatureCollection;
   expressionViewStates: ExpressionViewStates;
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
@@ -387,6 +388,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     groups,
     layerSettings,
     comparisonStyles,
+    typeAgreementOverlay,
     expressionViewStates,
     overlayViewStates,
     activeGroupId,
@@ -1585,6 +1587,23 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     layersRef.current.set(groupKey(groupId), layer);
     return layer;
   }
+
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !typeAgreementOverlay) return;
+    const features = geojsonFormat.readFeatures(typeAgreementOverlay, {
+      dataProjection: canonicalProjectionRef.current!, featureProjection: mapProjectionRef.current!
+    });
+    const source = new VectorSource({features, wrapX:false});
+    const layer = new VectorLayer({source, zIndex:30, style:feature => {
+      const color = feature.get("color") as string;
+      const status = feature.get("status") as import("./types").ComparisonStatus;
+      return new Style({fill:new Fill({color:status === "agreement" ? `${color}cc` : comparisonFill(status,color)}),
+        stroke:new Stroke({color:`${color}bb`,width:0.7})});
+    }});
+    map.addLayer(layer);
+    return () => {map.removeLayer(layer); layer.dispose(); source.dispose();};
+  }, [project.project_id, typeAgreementOverlay]);
 
   useEffect(() => {
     for (const group of groups) {

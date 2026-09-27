@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
+import type { FeatureCollection } from "geojson";
 import { comparisonFill, comparisonPatterns } from "./comparisonAppearance";
-import type { ComparisonFeatureStyle, ComparisonStatus, ComparisonView, SelectedAnnotation, TypingComparisonResult, TypingComparisonRow, VectorGroupSpec } from "./types";
+import type { ComparisonFeatureStyle, ComparisonStatus, ComparisonView, TypeAreaComparisonResult, SelectedAnnotation, TypingComparisonResult, TypingComparisonRow, VectorGroupSpec } from "./types";
 
 export const comparisonLabels: Record<ComparisonStatus, string> = {
   agreement: "Type agrees", disagreement: "Type differs", untyped: "No comparable type",
@@ -19,7 +20,7 @@ function PatternSwatch({ status }: { status: ComparisonStatus }) {
   return <canvas ref={ref} width={32} height={22} aria-label={comparisonPatterns[status].label} style={{borderStyle:status === "unmatched_prediction" ? "dashed" : "solid"}} />;
 }
 
-export function TypingComparison({ result, group, referenceGroup, styles, selection, filter, view, onFilter, onSelect, pending, error }: {
+export function TypingComparison({ result, group, referenceGroup, styles, selection, filter, view, areaResult, areaOverlay, onFilter, onSelect, pending, error }: {
   result: TypingComparisonResult | null;
   group: VectorGroupSpec | undefined;
   referenceGroup: VectorGroupSpec | undefined;
@@ -27,12 +28,15 @@ export function TypingComparison({ result, group, referenceGroup, styles, select
   selection: SelectedAnnotation | null;
   filter: ComparisonStatus | "all";
   view: ComparisonView;
+  areaResult: TypeAreaComparisonResult | null;
+  areaOverlay: FeatureCollection | undefined;
   onFilter: (value: ComparisonStatus | "all") => void;
   onSelect: (row: TypingComparisonRow) => void;
   pending: boolean;
   error: string | null;
 }) {
   const [search, setSearch] = useState("");
+  if (view === "type_agreement") return <TypeAreaComparison result={areaResult} overlay={areaOverlay} pending={pending} error={error} />;
   const matches = view === "cell_matches";
   const predictions = view === "predicted_types";
   const selected = result?.rows.find((row) => selection && (
@@ -103,5 +107,40 @@ export function TypingComparison({ result, group, referenceGroup, styles, select
     {group?.comparison && <details><summary>Candidate provenance</summary><dl>
       {Object.entries(group.comparison.provenance).filter(([, value]) => value !== null).map(([key, value]) => <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{String(value)}</dd></div>)}
     </dl></details>}
+  </section>;
+}
+
+const areaLabels: Record<ComparisonStatus, string> = {
+  agreement:"Types agree", disagreement:"Types disagree", untyped:"Unspecified or conflicting typing",
+  unmatched_reference:"Manual area without prediction", unmatched_prediction:"Prediction outside manual annotations"
+};
+
+function TypeAreaComparison({result, overlay, pending, error}: {
+  result:TypeAreaComparisonResult | null; overlay:FeatureCollection | undefined; pending:boolean; error:string | null;
+}) {
+  const colors=new Map<string,string>();
+  for(const feature of overlay?.features ?? []) {
+    const props=feature.properties;
+    if(props?.cell_type) colors.set(String(props.type_label),String(props.color));
+  }
+  return <section className="typing-comparison" aria-label="Area-wise type agreement">
+    <h3>Type agreement by area</h3>
+    <p><strong>Solid regions have agreeing types. Shaded regions disagree or cannot be compared.</strong> Internal cell boundaries are ignored.</p>
+    <p>Uses each prediction's top type and the manual annotation's accepted types. No cell matching or IoU threshold is required.</p>
+    {pending && <p role="status">Comparing typed regions…</p>}
+    {error && <p role="alert">{error}</p>}
+    {result && <>
+      <div className="comparison-legend">
+        {(Object.keys(areaLabels) as ComparisonStatus[]).map(status=><div key={status} style={{display:"flex",gap:8,padding:8}}>
+          <PatternSwatch status={status}/><span><strong>{areaLabels[status]}</strong><br/>
+            {result.total_area ? (100*result.areas[status]/result.total_area).toFixed(1) : "0.0"}% of displayed area</span>
+        </div>)}
+      </div>
+      <details className="comparison-type-legend" open><summary>Predicted type colors</summary><div>
+        {[...colors].sort(([a],[b])=>a.localeCompare(b)).map(([label,color])=><span key={label}><i style={{backgroundColor:color}}/>{label}</span>)}
+      </div></details>
+      <p>Displayed area is the union of manual and predicted regions. Outside manual annotations means unannotated, not necessarily incorrect. Conflicting overlapping annotations are shaded as uncertain.</p>
+      <p>This top-type area comparison is not the benchmark's probability-weighted score. Switch to Predicted types to inspect individual probabilities.</p>
+    </>}
   </section>;
 }

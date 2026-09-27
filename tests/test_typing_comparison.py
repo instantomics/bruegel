@@ -1,10 +1,12 @@
 import json
 
+import pytest
 from fastapi.testclient import TestClient
-from shapely.geometry import box, mapping
+from shapely.geometry import box, mapping, shape
+from shapely.ops import unary_union
 
 from bruegel.annotation_server import create_annotation_app
-from bruegel.typing_comparison import compare_typings
+from bruegel.typing_comparison import compare_type_areas, compare_typings
 
 
 def cell(identifier, bounds, **properties):
@@ -39,6 +41,64 @@ def test_split_cannot_reuse_manual_cell_and_typing_preserves_ambiguity():
     assert result["rows"][0]["accepted_probability"] == 0.8999999999999999
     assert result["rows"][0]["iou"] == 0.5
     assert result["rows"][0]["probabilities"]["Other"] == 0.1
+
+
+def test_area_agreement_ignores_cell_splits_and_partitions_disagreements():
+    manual = collection(
+        cell("a", (0, 0, 4, 1), cell_type="Hepatocytes"),
+        cell("b", (4, 0, 5, 1), cell_type="EC"),
+        cell("region", (8, 0, 9, 1), annotation_kind="Type region", cell_type="Hepatocytes"),
+    )
+    predictions = collection(
+        *(cell(f"p{i}", (i, 0, i + 1, 1), type_probabilities={"Hep": 1.0}) for i in range(6))
+    )
+    result = compare_type_areas(manual, predictions, {"Hepatocytes": ["Hep"]})
+    assert compare_typings(manual, predictions, {"Hepatocytes": ["Hep"]})["matched_count"] == 1
+    assert result["areas"] == {
+        "agreement": 4.0,
+        "disagreement": 1.0,
+        "untyped": 0.0,
+        "unmatched_prediction": 1.0,
+        "unmatched_reference": 1.0,
+    }
+    shapes = [shape(f["geometry"]) for f in result["geojson"]["features"]]
+    assert sum(g.area for g in shapes) == unary_union(shapes).area == 7
+
+
+def test_area_agreement_accepts_ambiguous_types_but_shades_conflicts_and_absent_types():
+    manual = collection(
+        cell("a", (0, 0, 2, 1), cell_type="A", cell_type_candidates=["B"]),
+        cell("b", (1, 0, 3, 1), cell_type="C"),
+        cell("u", (3, 0, 4, 1)),
+    )
+    prediction = collection(cell("p", (0, 0, 4, 1), type_probabilities={"B": 0.7, "C": 0.3}))
+    result = compare_type_areas(manual, prediction, {})
+    assert result["areas"]["agreement"] == 1
+    assert result["areas"]["disagreement"] == 1
+    assert result["areas"]["untyped"] == 2
+    assert result["total_area"] == 4
+    unknown = compare_type_areas(manual, collection(cell("p", (0, 0, 4, 1))), {})
+    assert unknown["areas"]["untyped"] == 4
+    invalid = collection(cell("p", (0, 0, 4, 1), type_probabilities={"B": float("nan")}))
+    with pytest.raises(ValueError, match="probabilities"):
+        compare_type_areas(manual, invalid, {})
+
+
+def test_touching_boundaries_and_subpixel_slivers_do_not_become_uncertain_regions():
+    manual = collection(
+        cell("a", (0, 0, 2, 2), cell_type="A"),
+        cell("b", (2 - 1e-12, 0, 4, 2), cell_type="B"),
+        cell("c", (1, 1, 3, 2), cell_type="C"),
+    )
+    prediction = collection(cell("p", (0, 0, 4, 2), type_probabilities={"A": 1.0}))
+    result = compare_type_areas(manual, prediction, {})
+    assert result["areas"]["agreement"] == 3
+    assert result["areas"]["disagreement"] == 3
+    assert result["areas"]["untyped"] == 2
+    assert all(
+        shape(f["geometry"]).geom_type in ("Polygon", "MultiPolygon")
+        for f in result["geojson"]["features"]
+    )
 
 
 def test_import_is_discovered_live_readonly_and_compares_latest_manual(tmp_path):
@@ -113,3 +173,7 @@ export_path = "output/reviewed.geojson"
     changed = client.get(group["comparison_url"]).json()
     assert changed["counts"] == {"disagreement": 1}
     assert result["reference_revision"] != changed["reference_revision"]
+    area = client.get(group["comparison_url"] + "?view=areas").json()
+    assert area["areas"]["disagreement"] == 4
+    assert area["reference_revision"] == changed["reference_revision"]
+    assert area["prediction_revision"] == changed["prediction_revision"]

@@ -58,7 +58,7 @@ from .annotations import (
 from .depth import DepthAxis, DepthRange
 from .direct_view import DirectViewError, resolve_direct_view
 from .project_management import register_project_management_routes
-from .typing_comparison import compare_typings
+from .typing_comparison import compare_type_areas, compare_typings
 
 EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
@@ -1430,7 +1430,9 @@ def create_annotation_app(
         )
 
     @app.get("/api/v1/annotations/{project_id}/groups/{group_id}/typing-comparison")
-    def typing_comparison(project_id: str, group_id: str) -> Response:
+    def typing_comparison(
+        project_id: str, group_id: str, view: Literal["cells", "areas"] = "cells"
+    ) -> Response:
         project = _project(catalog, project_id)
         group = _group(project, group_id)
         config = group.config.comparison
@@ -1441,7 +1443,10 @@ def create_annotation_app(
         reference = store.current(project, _group(project, config.reference_group_id))
         prediction = store.current(project, group)
         try:
-            result = compare_typings(reference.payload, prediction.payload, config.type_mapping)
+            if view == "areas":
+                result = compare_type_areas(reference.payload, prediction.payload, config.type_mapping)
+            else:
+                result = compare_typings(reference.payload, prediction.payload, config.type_mapping)
         except ValueError as error:
             raise BackendError("comparison_invalid", str(error), status_code=422) from error
         return JSONResponse(

@@ -13,6 +13,7 @@ import {
   getGroup,
   getProject,
   getTypingComparison,
+  getTypeAreaComparison,
   importGeneratedInitial,
   normalizeGroupPolygons,
   putGroup,
@@ -92,6 +93,7 @@ import type {
   ComparisonStatus,
   ComparisonFeatureStyle,
   ComparisonView,
+  TypeAreaComparisonResult,
   TypingComparisonResult
 } from "./types";
 
@@ -290,8 +292,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [comparisonFilter, setComparisonFilter] = useState<ComparisonStatus | "all">("all");
   const [comparisonView, setComparisonView] = useState<ComparisonView>(() => {
     const view = new URLSearchParams(window.location.search).get("comparison_view");
-    return view === "manual_types" || view === "cell_matches" ? view : "predicted_types";
+    return view === "manual_types" || view === "cell_matches" || view === "type_agreement" ? view : "predicted_types";
   });
+  const [typeAreaResult, setTypeAreaResult] = useState<TypeAreaComparisonResult | null>(null);
   const comparisonGroup = project?.groups.find((group) => group.group_id === comparisonGroupId);
   const comparisonReferenceId = comparisonGroup?.comparison?.reference_group_id;
   const comparisonReference = documents?.find((doc) => doc.spec.group_id === comparisonReferenceId);
@@ -565,6 +568,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   useEffect(() => {
     setComparisonResult(null);
+    setTypeAreaResult(null);
     setComparisonError(null);
     setComparisonPending(false);
     if (workingMode !== "comparison" || !comparisonGroup?.comparison_url || !comparisonReference || !comparisonPrediction) return;
@@ -574,18 +578,35 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     const controller = new AbortController();
     setComparisonPending(true);
-    getTypingComparison(comparisonGroup.comparison_url, controller.signal).then((result) => {
+    const request = comparisonView === "type_agreement"
+      ? getTypeAreaComparison(comparisonGroup.comparison_url, controller.signal)
+      : getTypingComparison(comparisonGroup.comparison_url, controller.signal);
+    request.then((result) => {
       if (result.reference_revision !== comparisonReference.payload.revision || result.prediction_revision !== comparisonPrediction.payload.revision) {
         throw new Error("A layer changed on the server. Reload the page to compare its current revision.");
       }
-      if (!controller.signal.aborted) setComparisonResult(result);
+      if (!controller.signal.aborted) {
+        if ("geojson" in result) setTypeAreaResult(result);
+        else setComparisonResult(result);
+      }
     }).catch((error) => {
       if (!controller.signal.aborted) setComparisonError(messageFrom(error));
     }).finally(() => {
       if (!controller.signal.aborted) setComparisonPending(false);
     });
     return () => controller.abort();
-  }, [workingMode, comparisonGroup?.comparison_url, comparisonReference?.status, comparisonReference?.payload.revision, comparisonPrediction?.payload.revision]);
+  }, [workingMode, comparisonGroup?.comparison_url, comparisonReference?.status, comparisonReference?.payload.revision, comparisonPrediction?.payload.revision, comparisonView]);
+
+  const typeAgreementOverlay = useMemo(() => {
+    if (workingMode !== "comparison" || comparisonView !== "type_agreement" || !typeAreaResult || !comparisonGroup || !comparisonReference) return undefined;
+    const manualTypes = cellTypeChoices(comparisonReference.spec);
+    return {...typeAreaResult.geojson, features:typeAreaResult.geojson.features.map(feature => {
+      const type = feature.properties?.cell_type as string | null;
+      const alias = Object.entries(comparisonGroup.comparison!.type_mapping).find(([,labels])=>labels.length === 1 && labels[0] === type)?.[0] ?? type;
+      const color = manualTypes.includes(alias ?? "") ? cellTypeColor(comparisonReference.spec, alias) : "#858b92";
+      return {...feature, properties:{...feature.properties, color, type_label:alias ?? "Unspecified"}};
+    })};
+  }, [workingMode, comparisonView, typeAreaResult, comparisonGroup, comparisonReference]);
 
   const comparisonStyles = useMemo(() => {
     if (workingMode !== "comparison" || !comparisonResult || !comparisonGroup || !comparisonReference) return undefined;
@@ -621,7 +642,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     const next = { ...layerSettings };
     for (const group of project.groups) {
       const key = `group:${group.group_id}`;
-      const visibleGroup = comparisonView === "predicted_types" ? group.group_id === comparisonGroupId
+      const visibleGroup = comparisonView === "type_agreement" ? false : comparisonView === "predicted_types" ? group.group_id === comparisonGroupId
         : comparisonView === "manual_types" ? group.group_id === comparisonReferenceId
         : group.group_id === comparisonGroupId || group.group_id === comparisonReferenceId;
       next[key] = { ...next[key], visible: Boolean(next[key]?.visible) && visibleGroup };
@@ -1942,11 +1963,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               }}>
                 <option value="predicted_types">Predicted types</option>
                 <option value="manual_types">Manual types</option>
+                <option value="type_agreement">Type agreement</option>
                 <option value="cell_matches">Cell matches</option>
               </select>
             </label>
             <span className="mode-description">{comparisonView === "cell_matches"
               ? "Read-only · color = cell type · fill pattern = match status"
+              : comparisonView === "type_agreement" ? "Solid = types agree · shaded = disagreement or no comparable type"
               : "Read-only · solid color = cell type · no matching threshold"}</span>
           </>}
           {workingMode !== "comparison" && displayView === "segmentation" && (
@@ -2154,7 +2177,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             ))}
           </LayerSection>
           <LayerSection title="Vector groups">
-            {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "predicted_types"
+            {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
+            {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
               ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
               ? spec.group_id === comparisonReferenceId : spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId)).map((spec) => {
               const document = documents.find((item) => item.spec.group_id === spec.group_id);
@@ -2611,6 +2635,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               groups={documents}
               layerSettings={effectiveLayerSettings}
               comparisonStyles={comparisonStyles}
+              typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
               overlayViewStates={renderableOverlayViewStates}
               activeGroupId={activeGroupId}
@@ -2698,6 +2723,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             result={comparisonResult} group={comparisonGroup} referenceGroup={comparisonReference?.spec} styles={comparisonStyles} selection={selection}
             filter={comparisonFilter} onFilter={(value) => { setComparisonFilter(value); mapEditorRef.current?.clearSelection(); }}
             view={comparisonView}
+            areaResult={typeAreaResult}
+            areaOverlay={typeAgreementOverlay}
             pending={comparisonPending} error={comparisonError}
             onSelect={(row) => {
               if (!comparisonResult) return;

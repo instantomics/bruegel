@@ -6,17 +6,20 @@ from typing import Any
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
-from shapely import STRtree
-from shapely.geometry import shape
+from shapely import STRtree, set_precision
+from shapely.geometry import GeometryCollection, mapping, shape
+from shapely.ops import unary_union
 
 
-def _cells(document: dict[str, Any]) -> list[dict[str, Any]]:
+def _cells(document: dict[str, Any], *, include_regions: bool = False) -> list[dict[str, Any]]:
     cells = []
     ids = set()
     for feature in document["features"]:
         properties = feature.get("properties", {})
         kind = properties.get("annotation_kind")
-        if kind not in (None, "Cell") or feature["geometry"]["type"] not in (
+        if kind not in (
+            (None, "Cell", "Type region") if include_regions else (None, "Cell")
+        ) or feature["geometry"]["type"] not in (
             "Polygon",
             "MultiPolygon",
         ):
@@ -30,6 +33,121 @@ def _cells(document: dict[str, Any]) -> list[dict[str, Any]]:
             raise ValueError(f"invalid comparison polygon: {identifier}")
         cells.append({"id": identifier, "polygon": polygon, "properties": properties})
     return sorted(cells, key=lambda cell: cell["id"])
+
+
+def compare_type_areas(
+    reference: dict[str, Any], prediction: dict[str, Any], type_mapping: dict[str, list[str]]
+) -> dict[str, Any]:
+    """Top-type spatial agreement against current annotations, without cell matching."""
+    truth = _cells(reference, include_regions=True)
+    predicted = _cells(prediction, include_regions=True)
+
+    def regions(cells, manual):
+        grouped = {}
+        for cell in cells:
+            props = cell["properties"]
+            if manual:
+                labels = filter(
+                    None, [props.get("cell_type"), *props.get("cell_type_candidates", [])]
+                )
+                types = frozenset(t for label in labels for t in type_mapping.get(label, [label]))
+            else:
+                probabilities = props.get("type_probabilities", {})
+                if probabilities:
+                    if any(
+                        not isinstance(p, (int, float)) or not math.isfinite(p) or not 0 <= p <= 1
+                        for p in probabilities.values()
+                    ) or not math.isclose(sum(probabilities.values()), 1, abs_tol=1e-6):
+                        raise ValueError(
+                            "type probabilities must be finite, in [0, 1], and sum to one"
+                        )
+                    best = min(probabilities, key=lambda label: (-probabilities[label], label))
+                else:
+                    best = props.get("cell_type")
+                types = frozenset([best]) if best else frozenset()
+            # Derived display geometry only: align subpixel roundoff before
+            # unions/intersections of nearly coincident imported boundaries.
+            grouped.setdefault(types, []).append(set_precision(cell["polygon"], 1e-6))
+        return {types: unary_union(polygons) for types, polygons in grouped.items()}
+
+    def conflicts(groups):
+        typed = [(types, geom) for types, geom in groups.items() if types]
+        return unary_union(
+            [
+                polygonal(left.intersection(right))
+                for i, (a, left) in enumerate(typed)
+                for b, right in typed[i + 1 :]
+                if a != b
+            ]
+        )
+
+    def polygonal(geometry):
+        if geometry.geom_type in ("Polygon", "MultiPolygon"):
+            return geometry
+        if geometry.geom_type == "GeometryCollection":
+            return unary_union([polygonal(part) for part in geometry.geoms])
+        return GeometryCollection()
+
+    manual = regions(truth, True)
+    model = regions(predicted, False)
+    manual_all = unary_union(list(manual.values()))
+    prediction_all = unary_union(list(model.values()))
+    manual_unknown = unary_union([manual.get(frozenset(), GeometryCollection()), conflicts(manual)])
+    prediction_unknown = unary_union(
+        [model.get(frozenset(), GeometryCollection()), conflicts(model)]
+    )
+    manual_known = manual_all.difference(manual_unknown)
+    features = []
+    areas = {
+        status: 0.0
+        for status in (
+            "agreement",
+            "disagreement",
+            "untyped",
+            "unmatched_prediction",
+            "unmatched_reference",
+        )
+    }
+
+    def emit(geometry, status, label=None):
+        if geometry.is_empty or geometry.area <= 0:
+            return
+        geometry = polygonal(geometry)
+        if geometry.is_empty or geometry.area <= 0:
+            return
+        areas[status] += geometry.area
+        features.append(
+            {
+                "type": "Feature",
+                "id": f"area-{len(features)}",
+                "geometry": mapping(geometry),
+                "properties": {"status": status, "cell_type": label},
+            }
+        )
+
+    for types, geometry in model.items():
+        if not types:
+            continue
+        (label,) = types
+        geometry = geometry.difference(prediction_unknown)
+        accepted = unary_union([g for labels, g in manual.items() if label in labels]).difference(
+            manual_unknown
+        )
+        agree = geometry.intersection(accepted)
+        emit(agree, "agreement", label)
+        emit(geometry.intersection(manual_known).difference(agree), "disagreement", label)
+        emit(geometry.intersection(manual_unknown), "untyped", label)
+        emit(geometry.difference(manual_all), "unmatched_prediction", label)
+    emit(prediction_unknown.intersection(manual_all), "untyped")
+    emit(prediction_unknown.difference(manual_all), "unmatched_prediction")
+    emit(manual_all.difference(prediction_all), "unmatched_reference")
+    return {
+        "geojson": {"type": "FeatureCollection", "features": features},
+        "areas": areas,
+        "total_area": sum(areas.values()),
+        "reference_count": len(truth),
+        "prediction_count": len(predicted),
+    }
 
 
 def compare_typings(

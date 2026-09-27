@@ -13,7 +13,8 @@ import type {
   SavedColorProfileGroup,
   TranscriptEnrichmentReferenceMode,
   TranscriptEnrichmentResponse,
-  TypingComparisonResult
+  TypingComparisonResult,
+  TypeAreaComparisonResult
 } from "./types";
 
 export const basePath =
@@ -85,6 +86,12 @@ export function getProject(projectId: string): Promise<ProjectDetail> {
 
 export function getTypingComparison(url: string, signal: AbortSignal): Promise<TypingComparisonResult> {
   return fetch(url, { signal, headers: { Accept: "application/json" } }).then(readResponse<TypingComparisonResult>);
+}
+
+export function getTypeAreaComparison(url: string, signal: AbortSignal): Promise<TypeAreaComparisonResult> {
+  const selected = new URL(url, window.location.href);
+  selected.searchParams.set("view", "areas");
+  return fetch(selected, { signal, headers: { Accept: "application/json" } }).then(readResponse<TypeAreaComparisonResult>);
 }
 
 export function getDirectView(descriptor: string): Promise<ProjectDetail> {

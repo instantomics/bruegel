@@ -49,9 +49,6 @@ annotation = [
     "uvicorn>=0.35",
 ]
 dev = [
-    "pytest",
-]
-test = [
     "fastapi>=0.116",
     "httpx>=0.28",
     "pillow>=11",

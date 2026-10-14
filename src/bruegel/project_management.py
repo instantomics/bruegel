@@ -15,6 +15,8 @@ from fastapi import FastAPI, Header, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
+from ._shared_files import open_shared
+
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]{0,79}$"
 _COLOR_PATTERN = r"^#[0-9a-fA-F]{6}$"
 _MAX_DEFINITIONS = 200
@@ -222,12 +224,10 @@ class ProjectMetadataStore:
     @contextmanager
     def _lock(self) -> Iterator[None]:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self.path.with_name(f".{self.path.name}.lock")
-            descriptor = os.open(
-                lock_path,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            descriptor = open_shared(
+                lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
             )
         except OSError as error:
             raise ProjectManagementError(
@@ -246,10 +246,8 @@ class ProjectMetadataStore:
         staging = self.path.with_name(f".{self.path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
         descriptor: int | None = None
         try:
-            descriptor = os.open(
-                staging,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            descriptor = open_shared(
+                staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             )
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 descriptor = None

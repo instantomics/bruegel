@@ -31,6 +31,7 @@ from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
+from ._shared_files import open_shared
 from ._tile_cache import TileCache
 from .annotation_assistance import register_annotation_assistance_routes
 from .annotation_profiles import (
@@ -994,10 +995,8 @@ class FilesystemGroupStore:
         project.output_path.mkdir(parents=True, exist_ok=True)
         lock_path = project.output_path / ".bruegel.lock"
         try:
-            descriptor = os.open(
-                lock_path,
-                os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            descriptor = open_shared(
+                lock_path, os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
             )
         except OSError as error:
             raise BackendError(
@@ -1085,9 +1084,9 @@ def _color_profile_library(path: Path) -> ColorProfileLibrary:
 
 @contextmanager
 def _color_profile_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = path.with_name(f".{path.name}.lock")
-    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    descriptor = open_shared(lock_path, os.O_RDWR | os.O_CREAT)
     try:
         fcntl.flock(descriptor, fcntl.LOCK_EX)
         yield
@@ -1099,7 +1098,7 @@ def _color_profile_lock(path: Path) -> Iterator[None]:
 def _write_color_profiles(path: Path, profiles: list[ColorProfile]) -> None:
     payload = {"profiles": [profile.model_dump(mode="json") for profile in profiles]}
     staging = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-    descriptor = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    descriptor = open_shared(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)

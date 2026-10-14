@@ -151,7 +151,6 @@ def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo, staging: 
         shutil.copyfileobj(source, output, length=8 * 1024 * 1024)
         output.flush()
         os.fsync(output.fileno())
-    target.chmod(member.mode & 0o777)
 
 
 def _extract_hardlink(

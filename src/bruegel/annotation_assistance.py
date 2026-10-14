@@ -22,6 +22,7 @@ from shapely.geometry import MultiPolygon, Polygon, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 
+from ._shared_files import open_shared
 from .depth import DepthRange
 
 ALGORITHM_ID = "bruegel-marker-evidence-v1"
@@ -331,12 +332,10 @@ class MarkerPanelStore:
     @contextmanager
     def _lock(self) -> Iterator[None]:
         try:
-            self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            self.path.parent.mkdir(parents=True, exist_ok=True)
             lock_path = self.path.with_name(f".{self.path.name}.lock")
-            descriptor = os.open(
-                lock_path,
-                os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            descriptor = open_shared(
+                lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
             )
         except OSError as error:
             raise AnnotationAssistanceError(
@@ -355,10 +354,8 @@ class MarkerPanelStore:
         staging = self.path.with_name(f".{self.path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
         descriptor: int | None = None
         try:
-            descriptor = os.open(
-                staging,
-                os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
-                0o600,
+            descriptor = open_shared(
+                staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
             )
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 descriptor = None

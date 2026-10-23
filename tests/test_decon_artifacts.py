@@ -12,13 +12,14 @@ from bruegel.decon import (
     PreparedRegionContrastGroup,
     PreparedRegionContrastTruth,
     PreparedSpatialObservation,
+    normalized_dataset_for_hash,
     spatial_axis_sha256,
     write_dataset_resources,
     write_reference_resources,
 )
 
 
-def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path) -> None:
+def _fixture(coordinates: np.ndarray, explicit_negative: np.ndarray):
     reference = PreparedReference(
         dataset_id="reference",
         gene_ids=("g1", "g2"),
@@ -51,7 +52,7 @@ def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path)
             counts=sparse.csr_matrix(np.asarray([[1, 1], [2, 0], [0, 3]], dtype=np.int32)),
             bin_ids=("b1", "b2", "b3"),
             sections=("section--tile-0-0",) * 3,
-            coordinates=np.asarray([[0, 0], [8, 0], [16, 0]], dtype=np.float64),
+            coordinates=coordinates,
             coordinate_unit="um",
         ),
         reference_complete=True,
@@ -70,7 +71,7 @@ def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path)
                     ),
                     PreparedRegionContrast(
                         "explicit",
-                        np.asarray([True, False, False]),
+                        explicit_negative,
                         ("b",),
                         "explicit",
                         2.0,
@@ -85,6 +86,14 @@ def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path)
         observations=observations,
         region_contrast_truth=truth,
         truth_channel_weights={"region_contrast": 1.0},
+    )
+    return reference, second_reference, observations, evaluation
+
+
+def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path) -> None:
+    reference, second_reference, observations, evaluation = _fixture(
+        np.asarray([[0, 0], [8, 0], [16, 0]], dtype=np.float64),
+        np.asarray([True, False, False]),
     )
 
     write_reference_resources(tmp_path, (reference, second_reference))
@@ -143,3 +152,19 @@ def test_decon_artifact_writer_handles_shared_reference_and_mask_modes(tmp_path)
         masks,
         [[True, False, False], [True, False, False], [False, True, True]],
     )
+
+
+def test_hash_normalization_matches_the_contiguous_task_load_layout() -> None:
+    coordinates = np.asfortranarray([[0, 0], [8, 0], [16, 0]], dtype=np.float64)
+    strided_mask = np.asarray([[True, False], [False, False], [False, False]])[:, 0]
+    assert not coordinates.flags.c_contiguous and not strided_mask.flags.c_contiguous
+    *_, evaluation = _fixture(coordinates, strided_mask)
+
+    normalized = normalized_dataset_for_hash(evaluation)
+
+    spatial = normalized.observations.spatial
+    assert spatial.coordinates.dtype == np.float32 and spatial.coordinates.flags.c_contiguous
+    for group in normalized.region_contrast_truth.groups:
+        for contrast in group.contrasts:
+            masks = (contrast.negative_bin_mask, contrast.positive_bin_mask)
+            assert all(mask is None or mask.flags.c_contiguous for mask in masks)

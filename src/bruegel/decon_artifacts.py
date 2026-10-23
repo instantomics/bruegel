@@ -128,12 +128,35 @@ def normalized_dataset_for_hash(
     observations = replace(
         dataset.observations,
         references=references,
-        spatial=replace(spatial, coordinates=np.asarray(spatial.coordinates, dtype=np.float32)),
+        spatial=replace(
+            spatial, coordinates=np.ascontiguousarray(spatial.coordinates, dtype=np.float32)
+        ),
+    )
+    # The content hash covers memory layout, and the task loads C-contiguous arrays.
+    truth = dataset.region_contrast_truth
+    groups = tuple(
+        replace(
+            group,
+            contrasts=tuple(
+                replace(
+                    contrast,
+                    negative_bin_mask=np.ascontiguousarray(contrast.negative_bin_mask),
+                    positive_bin_mask=(
+                        None
+                        if contrast.positive_bin_mask is None
+                        else np.ascontiguousarray(contrast.positive_bin_mask)
+                    ),
+                )
+                for contrast in group.contrasts
+            ),
+        )
+        for group in truth.groups
     )
     weights = dataset.truth_channel_weights
     return replace(
         dataset,
         observations=observations,
+        region_contrast_truth=replace(truth, groups=groups),
         truth_channel_weights=None if weights is None else dict(sorted(weights.items())),
     )
 

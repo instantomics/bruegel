@@ -323,4 +323,188 @@ def _values(values, size, name):
     return result
 
 
-__all__ = ["HNEVeinRegions", "detect_hne_vein_regions", "segment_hne_lumen_pixels"]
+def detect_nuclear_clusters(
+    image: np.ndarray,
+    *,
+    microns_per_pixel: float,
+    radius_um: tuple[float, float] = (30.0, 60.0),
+    radius_step_um: float = 5.0,
+    analysis_microns_per_pixel: float = 2.0,
+    density_sigma_um: float = 6.0,
+    background_sigma_um: float = 150.0,
+    min_contrast: float = 1.25,
+    tissue_mask: np.ndarray | None = None,
+) -> pd.DataFrame:
+    """Find compact patches of densely packed nuclei in a nuclear-stain image.
+
+    Nuclear density is the smoothed stain intensity relative to its broad
+    surroundings, which removes tile seams and tissue-wide gradients. Patches
+    are scale-normalized Laplacian-of-Gaussian maxima within the radius range.
+    A patch is kept when its core is at least `min_contrast` times denser than
+    the ring around it. Kidney glomeruli and lymphoid aggregates have this
+    appearance in DAPI. Coordinates are micrometres from the image origin.
+    """
+
+    image = np.asarray(image, dtype=np.float32)
+    if image.ndim != 2:
+        raise ValueError("image must be a single-channel 2D array")
+    if microns_per_pixel <= 0 or analysis_microns_per_pixel < microns_per_pixel:
+        raise ValueError("analysis resolution must be no finer than the image resolution")
+    low, high = radius_um
+    if not 0 < low <= high:
+        raise ValueError("radius_um must be an increasing positive range")
+    scale = microns_per_pixel / analysis_microns_per_pixel
+    reduced = ndimage.zoom(ndimage.uniform_filter(image, max(1, round(1 / scale))), scale, order=1)
+    pixel = microns_per_pixel / scale
+    density = ndimage.gaussian_filter(reduced, density_sigma_um / pixel)
+    background = ndimage.gaussian_filter(reduced, background_sigma_um / pixel)
+    relative = density / np.maximum(background, np.finfo(np.float32).eps)
+    if tissue_mask is not None:
+        tissue = np.asarray(tissue_mask, dtype=bool)
+        if tissue.shape != image.shape:
+            raise ValueError("tissue_mask must match the image shape")
+        tissue = (
+            ndimage.zoom(tissue.astype(np.float32), np.divide(reduced.shape, tissue.shape), order=0)
+            > 0.5
+        )
+        tissue = np.pad(
+            tissue,
+            [(0, max(0, n - m)) for n, m in zip(reduced.shape, tissue.shape, strict=True)],
+        )[: reduced.shape[0], : reduced.shape[1]]
+        relative = np.where(tissue, relative, 0.0)
+    else:
+        tissue = np.ones_like(relative, dtype=bool)
+
+    radii = np.arange(low, high + radius_step_um / 2, radius_step_um)
+    responses = np.stack(
+        [
+            -((radius / np.sqrt(2) / pixel) ** 2)
+            * ndimage.gaussian_laplace(relative, radius / np.sqrt(2) / pixel)
+            for radius in radii
+        ]
+    )
+    best = responses.max(axis=0)
+    best_radius = radii[responses.argmax(axis=0)]
+    window = max(3, int(2 * low / pixel) | 1)
+    peaks = (best == ndimage.maximum_filter(best, size=window)) & (best > 0) & tissue
+    rows, cols = np.nonzero(peaks)
+    order = np.argsort(-best[rows, cols])
+    rows, cols = rows[order], cols[order]
+
+    yy, xx = np.indices(relative.shape)
+    kept = []
+    for row, col in zip(rows, cols, strict=True):
+        radius = float(best_radius[row, col])
+        if any(
+            np.hypot((row - r) * pixel, (col - c) * pixel) < 0.8 * (radius + rr)
+            for r, c, rr, _ in kept
+        ):
+            continue
+        r0, r1 = max(0, int(row - 2 * radius / pixel)), int(row + 2 * radius / pixel) + 1
+        c0, c1 = max(0, int(col - 2 * radius / pixel)), int(col + 2 * radius / pixel) + 1
+        distance = np.hypot((yy[r0:r1, c0:c1] - row) * pixel, (xx[r0:r1, c0:c1] - col) * pixel)
+        window_values = relative[r0:r1, c0:c1]
+        window_tissue = tissue[r0:r1, c0:c1]
+        core = window_values[(distance <= 0.8 * radius) & window_tissue]
+        ring = window_values[
+            (distance >= 1.2 * radius) & (distance <= 1.8 * radius) & window_tissue
+        ]
+        if not len(core) or not len(ring):
+            continue
+        contrast = float(core.mean() / max(ring.mean(), np.finfo(np.float32).eps))
+        if contrast >= min_contrast:
+            kept.append((row, col, radius, contrast))
+    return pd.DataFrame(
+        {
+            "x_um": [(col + 0.5) * pixel for _, col, _, _ in kept],
+            "y_um": [(row + 0.5) * pixel for row, _, _, _ in kept],
+            "radius_um": [radius for _, _, radius, _ in kept],
+            "contrast": [contrast for _, _, _, contrast in kept],
+        }
+    )
+
+
+def distance_to_clusters(coordinates, clusters: pd.DataFrame) -> np.ndarray:
+    """Signed distance in micrometres from each coordinate to the nearest cluster edge (negative inside)."""
+
+    coordinates = _coordinates(coordinates, "coordinates")
+    if not len(clusters):
+        return np.full(len(coordinates), np.inf)
+    from scipy.spatial import cKDTree
+
+    centres = clusters[["x_um", "y_um"]].to_numpy(dtype=np.float64)
+    radii = clusters["radius_um"].to_numpy(dtype=np.float64)
+    neighbours = min(len(centres), 8)
+    distances, indices = cKDTree(centres).query(coordinates, k=neighbours)
+    distances = distances.reshape(len(coordinates), neighbours)
+    indices = indices.reshape(len(coordinates), neighbours)
+    return (distances - radii[indices]).min(axis=1)
+
+
+def stain_texture_features(
+    image: np.ndarray,
+    *,
+    microns_per_pixel: float,
+    grid_shape: tuple[int, int],
+    bin_um: float,
+    scales_um: tuple[float, ...] = (3.0, 6.0, 12.0, 24.0, 48.0),
+    blob_radii_um: tuple[float, ...] = (20.0, 30.0, 40.0, 50.0),
+    background_sigma_um: float = 150.0,
+) -> pd.DataFrame:
+    """Multi-scale nuclear-stain texture sampled at the centres of a square bin grid.
+
+    The image and grid share the coordinate origin. Features are relative stain
+    intensity, stained coverage (pixels above half the broad local level),
+    local intensity variation and blob responses of both, so a classifier can
+    learn tissue structures such as glomeruli from the stain alone. Rows follow
+    the grid in row-major order.
+    """
+
+    image = np.asarray(image, dtype=np.float32)
+    if image.ndim != 2:
+        raise ValueError("image must be a single-channel 2D array")
+    if microns_per_pixel <= 0 or bin_um <= 0:
+        raise ValueError("pixel and bin sizes must be positive")
+    background = ndimage.gaussian_filter(image, background_sigma_um / microns_per_pixel)
+    relative = image / np.maximum(background, np.finfo(np.float32).eps)
+    stained = (image > 0.5 * background).astype(np.float32)
+    features: dict[str, np.ndarray] = {}
+    for scale in scales_um:
+        sigma = scale / microns_per_pixel
+        features[f"intensity_{scale:g}um"] = ndimage.gaussian_filter(relative, sigma)
+        features[f"coverage_{scale:g}um"] = ndimage.gaussian_filter(stained, sigma)
+    for scale in scales_um[1:3]:
+        sigma = scale / microns_per_pixel
+        mean = ndimage.gaussian_filter(relative, sigma)
+        features[f"variation_{scale:g}um"] = np.sqrt(
+            np.maximum(ndimage.gaussian_filter(relative**2, sigma) - mean**2, 0)
+        )
+    for radius in blob_radii_um:
+        sigma = radius / np.sqrt(2) / microns_per_pixel
+        features[f"intensity_blob_{radius:g}um"] = -(sigma**2) * ndimage.gaussian_laplace(
+            relative, sigma
+        )
+        features[f"coverage_blob_{radius:g}um"] = -(sigma**2) * ndimage.gaussian_laplace(
+            stained, sigma
+        )
+    rows = np.minimum(
+        ((np.arange(grid_shape[0]) + 0.5) * bin_um / microns_per_pixel).astype(int),
+        image.shape[0] - 1,
+    )
+    cols = np.minimum(
+        ((np.arange(grid_shape[1]) + 0.5) * bin_um / microns_per_pixel).astype(int),
+        image.shape[1] - 1,
+    )
+    return pd.DataFrame(
+        {name: values[np.ix_(rows, cols)].ravel() for name, values in features.items()}
+    )
+
+
+__all__ = [
+    "HNEVeinRegions",
+    "detect_hne_vein_regions",
+    "detect_nuclear_clusters",
+    "distance_to_clusters",
+    "segment_hne_lumen_pixels",
+    "stain_texture_features",
+]

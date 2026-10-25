@@ -534,6 +534,150 @@ def plot_mosaic_splits(
     return fig
 
 
+def plot_spatial_regions(
+    coordinates,
+    regions: Mapping[str, np.ndarray],
+    *,
+    region_colors: Mapping[str, str],
+    bin_size: float,
+    image: np.ndarray | None = None,
+    image_extents=None,
+    circles: pd.DataFrame | None = None,
+    extents=None,
+    title: str | None = None,
+    alpha_bins: float = 0.55,
+    ax=None,
+    figsize=(6.0, 6.0),
+):
+    """Draw named boolean bin regions, optionally over a stain image and circle outlines.
+
+    `image_extents` is `[[x0, x1], [y0, y1]]` in micrometres; `circles` has
+    `x_um`, `y_um` and `radius_um` columns. Later regions are drawn on top.
+    """
+
+    coordinates = _coordinates(coordinates)
+    extents = _extents(extents, coordinates, padding=bin_size / 2)
+    if ax is None:
+        fig, ax = plt.subplots(figsize=figsize, constrained_layout=True)
+    else:
+        fig = ax.figure
+    if image is not None:
+        image_extents = np.asarray(image_extents, dtype=np.float64)
+        ax.imshow(
+            image,
+            cmap="gray",
+            vmax=np.percentile(image, 99.5),
+            extent=[
+                image_extents[0, 0],
+                image_extents[0, 1],
+                image_extents[1, 1],
+                image_extents[1, 0],
+            ],
+        )
+    handles = []
+    for name, mask in regions.items():
+        mask = np.asarray(mask, dtype=bool)
+        if mask.shape != (len(coordinates),):
+            raise ValueError(f"region {name!r} must contain one value per coordinate")
+        if name not in region_colors:
+            raise ValueError(f"region_colors is missing {name!r}")
+        if not mask.any():
+            continue
+        ax.add_collection(
+            RectangleCollection(
+                widths=np.full(mask.sum(), float(bin_size) * 1.01),
+                heights=np.full(mask.sum(), float(bin_size) * 1.01),
+                angles=np.zeros(mask.sum()),
+                facecolors=region_colors[name],
+                edgecolors="none",
+                units="xy",
+                offsets=coordinates[mask],
+                transOffset=ax.transData,
+                alpha=alpha_bins,
+                rasterized=True,
+            )
+        )
+        handles.append(
+            mpl.patches.Patch(facecolor=region_colors[name], alpha=alpha_bins, label=name)
+        )
+    if circles is not None:
+        for row in circles.itertuples():
+            ax.add_patch(
+                mpl.patches.Circle(
+                    (row.x_um, row.y_um), row.radius_um, fill=False, color="cyan", lw=0.8
+                )
+            )
+    if handles:
+        ax.legend(handles=handles, frameon=True, framealpha=0.85, loc="upper right", fontsize="small")
+    _format_spatial_axis(ax, extents, title)
+    return fig
+
+
+def plot_axis_profiles(
+    axis_values,
+    numerators: pd.DataFrame,
+    denominator,
+    *,
+    groups=None,
+    edges=None,
+    scale: float = 1000.0,
+    bands: Mapping[str, tuple[float, float]] | None = None,
+    band_colors: Mapping[str, str] | None = None,
+    xlabel: str = "position",
+    ylabel: str = "per mille",
+    ncols: int = 3,
+):
+    """Plot pooled ratios of named numerators to a shared denominator along a 1D axis.
+
+    Each panel is one numerator; each line is one group. A value is the sum of
+    the numerator over the observations in an axis bin divided by the sum of the
+    denominator, so larger observations weigh more. Optional shaded bands mark
+    axis intervals.
+    """
+
+    axis_values = np.asarray(axis_values, dtype=np.float64)
+    denominator = np.asarray(denominator, dtype=np.float64)
+    if numerators.shape[0] != len(axis_values) or denominator.shape != axis_values.shape:
+        raise ValueError("axis, numerators and denominator must have matching rows")
+    if edges is None:
+        edges = np.linspace(np.nanmin(axis_values), np.nanmax(axis_values), 21)
+    edges = np.asarray(edges, dtype=np.float64)
+    if groups is None:
+        groups = np.zeros(len(axis_values), dtype=object)
+    groups = np.asarray(groups, dtype=object)
+    centres = (edges[:-1] + edges[1:]) / 2
+    index = np.digitize(axis_values, edges) - 1
+    valid = (index >= 0) & (index < len(centres)) & np.isfinite(axis_values)
+    ncols = min(max(1, int(ncols)), numerators.shape[1])
+    nrows = int(np.ceil(numerators.shape[1] / ncols))
+    fig, axes = plt.subplots(
+        nrows, ncols, figsize=(4.2 * ncols, 3.2 * nrows), constrained_layout=True, squeeze=False
+    )
+    group_names = list(dict.fromkeys(groups[valid]))
+    colors = mpl.colormaps["tab10"](np.arange(len(group_names)) % 10)
+    for ax, name in zip(axes.flat, numerators.columns, strict=False):
+        values = numerators[name].to_numpy(dtype=np.float64)
+        for color, group in zip(colors, group_names, strict=True):
+            selected = valid & (groups == group)
+            top = np.bincount(index[selected], weights=values[selected], minlength=len(centres))
+            bottom = np.bincount(
+                index[selected], weights=denominator[selected], minlength=len(centres)
+            )
+            with np.errstate(invalid="ignore", divide="ignore"):
+                ratio = np.where(bottom > 0, scale * top / bottom, np.nan)
+            ax.plot(centres, ratio, color=color, lw=1.4, label=str(group))
+        for band, (low, high) in (bands or {}).items():
+            ax.axvspan(low, high, color=(band_colors or {}).get(band, "0.85"), alpha=0.25, lw=0)
+        ax.set_title(str(name), fontsize="medium")
+        ax.set_xlabel(xlabel)
+        ax.set_ylabel(ylabel)
+    for ax in axes.flat[numerators.shape[1] :]:
+        ax.remove()
+    if len(group_names) > 1:
+        axes.flat[0].legend(frameon=False, fontsize="small")
+    return fig
+
+
 def _draw_spatial_values(
     ax,
     coordinates,
@@ -659,12 +803,14 @@ def _format_spatial_axis(ax, extents, title) -> None:
 
 __all__ = [
     "compute_gene_module_scores",
+    "plot_axis_profiles",
     "plot_exclusion_support",
     "plot_module_grid",
     "plot_mosaic_splits",
     "plot_registered_spatial_categories",
     "plot_registered_spatial_values",
     "plot_registered_transcript_categories",
+    "plot_spatial_regions",
     "plot_spatial_values",
     "select_zoom_extent",
 ]

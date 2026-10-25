@@ -7,6 +7,8 @@ from typing import Any
 import numpy as np
 from scipy import sparse
 
+UNKNOWN_COMPONENT = "__unknown__"
+
 
 def _hash_type(name: str):
     def decorate(cls):
@@ -171,6 +173,13 @@ class PreparedDataset:
             )
         )
 
+    @property
+    def prediction_components(self) -> tuple[str, ...]:
+        """Predicted simplex components; an incomplete reference adds `__unknown__`."""
+        if self.reference_complete:
+            return self.components
+        return (*self.components, UNKNOWN_COMPONENT)
+
 
 @_hash_type("RegionContrast")
 @dataclass(frozen=True)
@@ -204,8 +213,8 @@ class PreparedRegionContrast:
             raise ValueError("contrast regions must be non-empty and disjoint")
         if not self.contrast_id or not self.target_components:
             raise ValueError("contrast identity and targets must be present")
-        if not set(self.target_components) <= set(dataset.components):
-            raise ValueError("contrast targets are absent from the reference")
+        if not set(self.target_components) <= set(dataset.prediction_components):
+            raise ValueError("contrast targets are absent from the predicted components")
         if not np.isfinite(self.ideal_minimum_fold_change) or self.ideal_minimum_fold_change <= 1:
             raise ValueError("contrast fold change must be finite and greater than one")
         abundance = self.ideal_minimum_abundance

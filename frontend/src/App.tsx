@@ -1814,17 +1814,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const canEditProfile = Boolean(
     workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
   );
-  const focusedProfileCellId = selection &&
-    selection.groupId === profileDocument?.spec.group_id &&
-    selection.properties.annotation_kind === "Cell"
-    ? selection.id
+  // A focused nucleus stands for its own cell, as it does in the map's cell operations.
+  const focusedProfileCellId = selection && selection.groupId === profileDocument?.spec.group_id
+    ? selection.properties.annotation_kind === "Cell"
+      ? selection.id
+      : selection.properties.annotation_kind === "Nucleus" && typeof selection.properties.parent_cell_id === "string"
+        ? selection.properties.parent_cell_id
+        : null
     : null;
-  const canCombineSelectedCells = Boolean(
-    canEditProfile &&
-    focusedProfileCellId &&
-    selectedProfileCellIds.has(focusedProfileCellId) &&
-    selectedProfileCellIds.size >= 2
-  );
+  const canCombineSelectedCells = Boolean(canEditProfile && selectedProfileCellIds.size >= 2);
   const canIncludeSelectedNuclei = Boolean(
     canEditProfile &&
     onlySelectedProfileCellId &&
@@ -2455,7 +2453,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="grow-to" />Fill</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
-                      title="Select at least two cells; merge them while the focused cell keeps its identity and type"
+                      title="Select at least two cells; merge them into the focused (or first selected) cell, which keeps its identity and type"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("union");
@@ -2463,7 +2461,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="union" />Merge</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
-                      title="Select at least two cells; subtract every other selected cell from the focused cell"
+                      title="Select at least two cells; subtract every other selected cell from the focused (or first selected) cell"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("difference");

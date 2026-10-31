@@ -879,9 +879,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const selectedCells = [...new Set(selectedFeatures().filter((feature) =>
         feature.get("_bruegel_group") === profileGroupId && feature.get("annotation_kind") === "Cell"
       ))];
-      const subject = focusedProfileCell();
-      if (!subject || !selectedCells.includes(subject) || selectedCells.length < 2) {
-        onOperationErrorRef.current("Select at least two cells and focus the cell that should retain its identity.");
+      // The focused cell keeps its identity and type; without one, the first selected cell does.
+      const focused = focusedProfileCell();
+      const subject = focused && selectedCells.includes(focused) ? focused : selectedCells[0];
+      if (!subject || selectedCells.length < 2) {
+        onOperationErrorRef.current("Select at least two cells.");
         return;
       }
       const subjectGeometry = subject.getGeometry();

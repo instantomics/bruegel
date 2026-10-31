@@ -31,6 +31,7 @@ import { FloatingDepthControl, LayerDepthControl } from "./DepthControl";
 import { depthProject, loadDepthPreferences, depthUrl, depthLabel, type DepthPreferences, type DepthRange } from "./depth";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
 import { TypingComparison } from "./TypingComparison";
+import { CellGenesModal } from "./CellGenes";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
   ANNOTATION_PALETTE,
@@ -349,6 +350,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
   const [enrichmentOpen, setEnrichmentOpen] = useState(false);
+  const [cellGenesOpen, setCellGenesOpen] = useState(false);
   const [assistanceOpen, setAssistanceOpen] = useState(false);
   const [nucleusProposalState, setNucleusProposalState] = useState<{
     pending: boolean;
@@ -1110,6 +1112,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       }
       const control = target?.closest("input, select, textarea, button, [contenteditable='true']");
       if (control && control !== pointerButtonRef.current) return;
+      if (
+        key === "g" && !event.ctrlKey && !event.metaKey && !event.altKey && !typeCommand &&
+        selection?.feature.geometry && ["Polygon", "MultiPolygon"].includes(selection.feature.geometry.type) &&
+        project?.overlays.some((overlay) => overlay.transcript_enrichment_url)
+      ) {
+        event.preventDefault();
+        setCellGenesOpen(true);
+        return;
+      }
       if (workingMode !== "annotation") {
         if (key === "l" && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault();
@@ -1337,7 +1348,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexDeleteMode]);
+  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexDeleteMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -2658,7 +2669,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               ))}
             </div>
             <div className="tool-group secondary-tools">
-              <span className="shortcut-hint"><kbd>V</kbd> select <kbd>P</kbd> polygon <kbd>Esc</kbd> cancel</span>
+              <span className="shortcut-hint"><kbd>V</kbd> select <kbd>P</kbd> polygon <kbd>G</kbd> top genes <kbd>Esc</kbd> cancel</span>
               <Button
                 disabled={!canUndo}
                 aria-keyshortcuts="Control+Z Meta+Z"
@@ -3080,6 +3091,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             if (candidate) mapEditorRef.current?.toggleSelectedCandidate(cellType);
             else mapEditorRef.current?.classifySelected(cellType);
           }}
+        />
+      )}
+      {cellGenesOpen && transcriptOverlay?.transcript_enrichment_url && selection?.feature.geometry && (
+        <CellGenesModal
+          overlay={transcriptOverlay}
+          target={selection}
+          csrfToken={project.csrf_token}
+          onClose={() => setCellGenesOpen(false)}
         />
       )}
       {enrichmentOpen && transcriptOverlay?.transcript_enrichment_url && selection?.feature.geometry && (

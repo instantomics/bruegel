@@ -2669,3 +2669,38 @@ code,
   font-size: 9px;
   opacity: 0.8;
 }
+
+.cell-genes-modal {
+  width: min(420px, 100%);
+}
+
+.cell-genes-summary {
+  margin: 0 0 8px;
+  font-size: 12px;
+}
+
+.cell-genes-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cell-genes-table th,
+.cell-genes-table td {
+  padding: 3px 8px;
+  text-align: right;
+  border-bottom: 1px solid var(--pt-border, #d9dde2);
+}
+
+.cell-genes-table th:first-child,
+.cell-genes-table td:first-child {
+  text-align: left;
+}
+
+.cell-genes-note {
+  display: block;
+  margin-top: 8px;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 10px;
+}

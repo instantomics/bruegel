@@ -3172,7 +3172,11 @@ def _transcript_enrichment_response(
     selected_target = target_mask[target_mask | reference_mask]
     target_counts = np.bincount(inverse[selected_target], minlength=len(features))
     reference_counts = np.bincount(inverse[~selected_target], minlength=len(features))
-    p_values = np.asarray(
+    # Each test depends only on its count pair, and most features share a few small pairs.
+    pairs, pair_index = np.unique(
+        np.stack([target_counts, reference_counts], axis=1), axis=0, return_inverse=True
+    )
+    pair_p_values = np.asarray(
         [
             fisher_exact(
                 [
@@ -3181,10 +3185,11 @@ def _transcript_enrichment_response(
                 ],
                 alternative="two-sided",
             ).pvalue
-            for target_count, reference_count in zip(target_counts, reference_counts, strict=True)
+            for target_count, reference_count in pairs
         ],
         dtype=np.float64,
     )
+    p_values = pair_p_values[np.asarray(pair_index).reshape(-1)]
     order = np.argsort(p_values, kind="stable")
     adjusted = np.empty_like(p_values)
     ranked = p_values[order] * len(p_values) / np.arange(1, len(p_values) + 1)

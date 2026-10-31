@@ -1064,6 +1064,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     updateLayer(`group:${annotationDocument.spec.group_id}`, { visible: true });
   }
 
+  // A clicked toolbar button keeps focus; it should not swallow map shortcuts the way a
+  // button reached with the keyboard does.
+  const pointerButtonRef = useRef<Element | null>(null);
+  useEffect(() => {
+    function rememberPointerButton(event: PointerEvent): void {
+      pointerButtonRef.current = (event.target as Element | null)?.closest?.("button") ?? null;
+    }
+    window.addEventListener("pointerdown", rememberPointerButton, true);
+    return () => window.removeEventListener("pointerdown", rememberPointerButton, true);
+  }, []);
+
   useEffect(() => {
     function handleShortcut(event: KeyboardEvent): void {
       const target = event.target as HTMLElement | null;
@@ -1090,7 +1101,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         mapEditorRef.current?.clearSelection();
         return;
       }
-      if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
+      const control = target?.closest("input, select, textarea, button, [contenteditable='true']");
+      if (control && control !== pointerButtonRef.current) return;
       if (workingMode !== "annotation") {
         if (key === "l" && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault();
@@ -1159,6 +1171,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (isProfile && key === "/") {
         event.preventDefault();
         cellTypeSearchRef.current?.focus();
+        return;
+      }
+      if (
+        isProfile && key === "x" && !event.ctrlKey && !event.metaKey && !event.altKey &&
+        profileDocument?.spec.editable && profileDocument.status !== "conflict" &&
+        selection?.groupId === profileDocument.spec.group_id &&
+        ["Cell", "Nucleus", "Empty"].includes(String(selection.properties.annotation_kind))
+      ) {
+        event.preventDefault();
+        // Trim keeps the drawing tool active, so the next cell can be drawn straight away.
+        setLassoMode(false);
+        setBulkSelectMode(false);
+        setPolygonOperation(null);
+        setSplitNucleusMode(false);
+        setFillEmptyRegionType(null);
+        setExpandToGapMode(false);
+        setVertexDeleteMode(false);
+        setOperationError(null);
+        mapEditorRef.current?.removeFocusedOverlaps();
         return;
       }
       if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -2426,7 +2457,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="fill" />Fill gap</Button>}
                     <Button
                       disabled={!canRemoveFocusedOverlaps}
-                      title="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries"
+                      title="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries (X)"
+                      aria-keyshortcuts="X"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.removeFocusedOverlaps();

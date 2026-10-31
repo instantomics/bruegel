@@ -352,6 +352,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [enrichmentOpen, setEnrichmentOpen] = useState(false);
   const [cellGenesOpen, setCellGenesOpen] = useState(false);
   const [assistanceOpen, setAssistanceOpen] = useState(false);
+  const [headerOpen, setHeaderOpen] = useState(false);
   const [nucleusProposalState, setNucleusProposalState] = useState<{
     pending: boolean;
     message: string | null;
@@ -1914,6 +1915,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               : isProfile && drawMode && annotationMode
                 ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish.`
                 : null;
+  const touchScreen = window.matchMedia("(pointer: coarse)").matches;
+  const toolHint = touchScreen && activeToolHint
+    ? activeToolHint.replaceAll("double-click", "double-tap").replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap")
+    : activeToolHint;
 
   function cancelActiveTool(): void {
     setDrawMode(null);
@@ -1980,7 +1985,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   return (
     <main className={`workbench ${isProfile ? "profile-workbench" : ""} ${workingMode}-workbench`}>
-      <header className="workbench-header">
+      <header className={`workbench-header${headerOpen ? " is-open" : ""}`}>
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
           <span>Bruegel</span>
         </a>
@@ -2010,6 +2015,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             hasUnsavedChanges={documents.some((document) => document.status !== "clean")}
           />
         </div>
+        <button
+          type="button"
+          className="header-toggle"
+          aria-expanded={headerOpen}
+          aria-label={headerOpen ? "Hide project controls" : "Show project controls"}
+          onClick={() => setHeaderOpen(!headerOpen)}
+        >{headerOpen ? "✕" : "⋯"}</button>
         <div className="workbench-mode-controls">
           <label>Mode
             <select aria-label="Working mode" value={workingMode} onChange={(event) => changeWorkingMode(event.target.value as WorkingMode)}>
@@ -2797,7 +2809,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             />}
             {activeToolHint && (
               <div className="vertex-help tool-guidance" role="status">
-                <span>{activeToolHint}</span>
+                <span>{toolHint}</span>
                 <div>
                   {splitNucleusMode && <Button onClick={() => mapEditorRef.current?.undoLastSplitCut()}>Undo path</Button>}
                   <Button onClick={cancelActiveTool}>Cancel <kbd>Esc</kbd></Button>
@@ -5433,7 +5445,7 @@ function SaveIndicator({ documents }: { documents: GroupDocument[] }) {
   const dirty = documents.some((document) => document.status === "dirty");
   const status = conflicts ? "Conflict" : errors ? "Save failed" : saving ? "Saving draft" : dirty ? "Unsaved changes" : "All changes saved";
   const tone = conflicts || errors ? "problem" : saving || dirty ? "working" : "saved";
-  return <div className={`save-indicator ${tone}`} role="status" aria-live="polite"><i />{status}</div>;
+  return <div className={`save-indicator ${tone}`} role="status" aria-live="polite" title={status}><i />{status}</div>;
 }
 
 function Loading({ label, fullPage = false }: { label: string; fullPage?: boolean }) {

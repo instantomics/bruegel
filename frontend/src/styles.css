@@ -411,6 +411,10 @@ code,
 .save-indicator.working { color: var(--pt-warning, #98641a); }
 .save-indicator.problem { color: var(--pt-danger, #a13d35); }
 
+.header-toggle {
+  display: none;
+}
+
 .header-actions,
 .restart-control {
   display: flex;
@@ -2571,6 +2575,66 @@ code,
 }
 
 @media (max-width: 760px) {
+  /* Narrow screens: a one-row header whose project controls fold out behind a toggle. */
+  .workbench-header {
+    min-height: 40px;
+    grid-template-columns: auto minmax(0, 1fr) auto auto;
+    gap: 8px;
+    padding: 0 6px 0 10px;
+  }
+
+  .project-title {
+    padding-left: 8px;
+  }
+
+  .project-title h1 {
+    font-size: 12px;
+  }
+
+  .project-title code {
+    display: none;
+  }
+
+  .header-actions {
+    grid-column: auto;
+    flex-wrap: nowrap;
+    padding-bottom: 0;
+  }
+
+  .header-toggle {
+    width: 34px;
+    height: 34px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0;
+    color: var(--pt-text, #20252b);
+    font: inherit;
+    font-size: 18px;
+    line-height: 1;
+    background: none;
+    border: 0;
+    border-radius: 3px;
+    cursor: pointer;
+  }
+
+  .workbench-header:not(.is-open) .header-actions > :not(.save-indicator),
+  .workbench-header:not(.is-open) .workbench-mode-controls {
+    display: none;
+  }
+
+  .workbench-header:not(.is-open) .save-indicator {
+    gap: 0;
+    font-size: 0;
+  }
+
+  .workbench-header.is-open .header-actions {
+    grid-column: 1 / -1;
+    grid-row: 2;
+    flex-wrap: wrap;
+    padding-bottom: 6px;
+  }
+
   /* Narrow screens: icon-only tools that wrap; names stay as tooltips and accessible names. */
   .profile-workbench .map-toolbar {
     min-height: 0;
@@ -2609,6 +2673,10 @@ code,
 @media (pointer: coarse) {
   .map-toolbar .pt-button {
     min-height: 40px;
+  }
+
+  .tool-guidance kbd {
+    display: none;
   }
 
   .transcript-gene-chips button,

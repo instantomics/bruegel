@@ -1631,6 +1631,41 @@ code,
 }
 
 .coordinate-readout { left: 9px; }
+
+.map-fab-group {
+  position: absolute;
+  right: 14px;
+  bottom: 44px;
+  z-index: 6;
+  display: flex;
+  gap: 10px;
+}
+
+.map-fab {
+  width: 48px;
+  height: 48px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  color: var(--pt-text, #20252b);
+  background: #fff;
+  border: 1px solid var(--pt-border, #d9dde2);
+  border-radius: 50%;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.3);
+  cursor: pointer;
+}
+
+.map-fab .tool-icon {
+  width: 22px;
+  height: 22px;
+}
+
+.map-fab.primary {
+  color: #fff;
+  background: var(--pt-accent, #2463a8);
+  border-color: var(--pt-accent, #2463a8);
+}
 .map-scale-label { right: 9px; }
 
 .ol-control,

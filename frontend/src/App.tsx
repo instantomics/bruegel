@@ -1899,7 +1899,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           }
       : {};
   const activeToolHint = splitNucleusMode
-    ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path. Backspace removes the latest path; Enter applies the split."
+    ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path, then apply the split with ✓."
     : expandToGapMode
       ? "Click an enclosed gap touching the focused cell to expand the cell into it."
     : polygonOperation
@@ -2807,11 +2807,28 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))}
               loading={depthLoading || appliedDepth !== depthPreferences}
             />}
+            {splitNucleusMode && (
+              <div className="map-fab-group">
+                <button
+                  type="button"
+                  className="map-fab"
+                  title="Remove the latest cut path (Backspace)"
+                  aria-label="Remove the latest cut path"
+                  onClick={() => mapEditorRef.current?.undoLastSplitCut()}
+                ><ToolIcon name="undo" /></button>
+                <button
+                  type="button"
+                  className="map-fab primary"
+                  title="Apply the split (Enter)"
+                  aria-label="Apply the split"
+                  onClick={() => mapEditorRef.current?.applySplitCuts()}
+                ><ToolIcon name="apply" /></button>
+              </div>
+            )}
             {activeToolHint && (
               <div className="vertex-help tool-guidance" role="status">
                 <span>{toolHint}</span>
                 <div>
-                  {splitNucleusMode && <Button onClick={() => mapEditorRef.current?.undoLastSplitCut()}>Undo path</Button>}
                   <Button onClick={cancelActiveTool}>Cancel <kbd>Esc</kbd></Button>
                 </div>
               </div>
@@ -3517,7 +3534,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3549,7 +3566,8 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     "grow-to": "M2.5 10h9m-3-3 3 3-3 3M14 3.5h3.5v13H14",
     add: "M3.5 3.5h13v13h-13Zm6.5 3v7m-3.5-3.5h7",
     cut: "M3.5 3.5h13v13h-13Zm3 6.5h7",
-    intersect: "M8 4a6 6 0 1 0 0 12A6 6 0 1 0 8 4Zm4 0a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z"
+    intersect: "M8 4a6 6 0 1 0 0 12A6 6 0 1 0 8 4Zm4 0a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z",
+    apply: "M4 10.5 8 14.5 16 5.5"
   } as const;
   return (
     <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">

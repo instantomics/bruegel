@@ -107,6 +107,7 @@ interface MapEditorProps {
 export interface MapEditorHandle {
   isModifyingGroup: (groupId: string) => boolean;
   undoLastSplitCut: () => void;
+  applySplitCuts: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
   createCellFromFocusedNucleus: () => void;
   includeSelectedNuclei: () => void;
@@ -455,6 +456,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const vertexDeleteModeRef = useRef(vertexDeleteMode);
   const bulkSelectModeRef = useRef(bulkSelectMode);
   const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
+  const applySplitCutsRef = useRef<(() => void) | null>(null);
   const profileDisplayModeRef = useRef(profileDisplayMode);
   const profileLineWeightRef = useRef(profileLineWeight);
   const emphasizedGroupIdRef = useRef(emphasizedGroupId);
@@ -854,6 +856,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const cuts = splitCutsRef.current;
       const latest = cuts?.getFeatures().at(-1);
       if (latest) cuts?.removeFeature(latest);
+    },
+    applySplitCuts() {
+      applySplitCutsRef.current?.();
     },
     combineSelectedCells(operation) {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
@@ -2019,7 +2024,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.addLayer(cutLayer);
     map.addInteraction(draw);
 
-    function applyCuts(event: KeyboardEvent): void {
+    function handleCutKeys(event: KeyboardEvent): void {
       if ((event.key === "Backspace" || event.key === "Delete") && cuts.getFeatures().length > 0) {
         const target = event.target as HTMLElement | null;
         if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
@@ -2032,6 +2037,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const target = event.target as HTMLElement | null;
       if (target?.closest("input, select, textarea, button, [contenteditable='true']")) return;
       event.preventDefault();
+      applyCuts();
+    }
+
+    function applyCuts(): void {
       const currentSubject = splitSubject.getGeometry();
       const subjectCoordinates = currentSubject ? polygonCoordinates(currentSubject) : null;
       const lines = cuts.getFeatures().flatMap((feature) => {
@@ -2072,9 +2081,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       }
     }
 
-    window.addEventListener("keydown", applyCuts);
+    applySplitCutsRef.current = applyCuts;
+    window.addEventListener("keydown", handleCutKeys);
     return () => {
-      window.removeEventListener("keydown", applyCuts);
+      if (applySplitCutsRef.current === applyCuts) applySplitCutsRef.current = null;
+      window.removeEventListener("keydown", handleCutKeys);
       map.removeInteraction(draw);
       map.removeLayer(cutLayer);
       if (splitCutsRef.current === cuts) splitCutsRef.current = null;

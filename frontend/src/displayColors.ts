@@ -5,6 +5,7 @@ import type {
   VectorGroupSpec
 } from "./types";
 
+// Saturated colours first, then lighter variants; grey last because empty regions are grey.
 export const ANNOTATION_PALETTE = [
   "#4e79a7",
   "#f28e2b",
@@ -15,9 +16,21 @@ export const ANNOTATION_PALETTE = [
   "#af7aa1",
   "#ff9da7",
   "#9c755f",
-  "#6f6f6f",
   "#2f7f74",
-  "#8f6bb3"
+  "#8f6bb3",
+  "#b6992d",
+  "#d37295",
+  "#499894",
+  "#a0cbe8",
+  "#ffbe7d",
+  "#8cd17d",
+  "#fabfd2",
+  "#d4a6c8",
+  "#d7b5a6",
+  "#86bcb6",
+  "#f1ce63",
+  "#bab0ac",
+  "#6f6f6f"
 ];
 
 const NAMED_CELL_TYPE_COLORS: Record<string, string> = {
@@ -43,13 +56,33 @@ export function emptyRegionTypeChoices(spec: VectorGroupSpec): string[] {
   return (field?.choices ?? []).filter((value): value is string => typeof value === "string");
 }
 
+const typeColorCache = new WeakMap<VectorGroupSpec, Map<string, string>>();
+
+/** Named types keep their colour; the others take palette colours no other type in the vocabulary uses. */
+function vocabularyColors(spec: VectorGroupSpec): Map<string, string> {
+  const cached = typeColorCache.get(spec);
+  if (cached) return cached;
+  const choices = cellTypeChoices(spec);
+  const colors = new Map<string, string>();
+  for (const choice of choices) {
+    const named = NAMED_CELL_TYPE_COLORS[choice];
+    if (named) colors.set(choice, named);
+  }
+  const used = new Set(colors.values());
+  const free = ANNOTATION_PALETTE.filter((color) => !used.has(color));
+  let next = 0;
+  for (const choice of choices.filter((item) => !colors.has(item))) {
+    colors.set(choice, free[next++ % free.length]);
+  }
+  typeColorCache.set(spec, colors);
+  return colors;
+}
+
 export function cellTypeColor(spec: VectorGroupSpec, value: unknown): string {
   if (typeof value === "string" && NAMED_CELL_TYPE_COLORS[value]) {
     return NAMED_CELL_TYPE_COLORS[value];
   }
-  const choices = cellTypeChoices(spec);
-  const index = typeof value === "string" ? choices.indexOf(value) : -1;
-  return index >= 0 ? ANNOTATION_PALETTE[index % ANNOTATION_PALETTE.length] : spec.color;
+  return (typeof value === "string" && vocabularyColors(spec).get(value)) || spec.color;
 }
 
 export function alignMarkerGroupColors(

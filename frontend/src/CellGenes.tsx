@@ -5,6 +5,7 @@ import { calculateTranscriptEnrichment } from "./api";
 import type { OverlayLayerSpec, SelectedAnnotation, TranscriptEnrichmentResponse } from "./types";
 
 const SHOWN_GENES = 20;
+const MIN_COPIES = 2;
 
 /** Genes most enriched in one selected shape against the rest of the field; opened with G, closed with Esc or G. */
 export function CellGenesModal({ overlay, target, csrfToken, onClose }: {
@@ -57,8 +58,11 @@ export function CellGenesModal({ overlay, target, csrfToken, onClose }: {
     return () => controller.abort();
   }, [overlay.transcript_enrichment_url, target.groupId, target.id, JSON.stringify(target.feature.geometry)]);
 
-  // The response is ranked by significance in either direction; this view lists only what the shape gains.
-  const enriched = result?.features.filter((feature) => feature.log2_enrichment > 0).slice(0, SHOWN_GENES) ?? [];
+  // The response is ranked by significance in either direction; this view lists only what the shape gains,
+  // and a single molecule is too little to call a gene enriched.
+  const enriched = result?.features
+    .filter((feature) => feature.log2_enrichment > 0 && feature.target_count >= MIN_COPIES)
+    .slice(0, SHOWN_GENES) ?? [];
   const cellType = typeof target.properties.cell_type === "string" ? target.properties.cell_type : null;
 
   return (
@@ -81,8 +85,7 @@ export function CellGenesModal({ overlay, target, csrfToken, onClose }: {
           {result && (
             <>
               <p className="cell-genes-summary">
-                <strong>{result.target_total.toLocaleString()}</strong> transcripts inside ·{" "}
-                {(result.target_total / Math.max(result.reference_total, 1) * 100).toFixed(2)}% of the field's
+                <strong>{result.target_total.toLocaleString()}</strong> transcripts inside
               </p>
               {enriched.length === 0 ? <p>No gene is enriched in this shape.</p> : (
                 <table className="cell-genes-table">
@@ -99,7 +102,7 @@ export function CellGenesModal({ overlay, target, csrfToken, onClose }: {
                   </tbody>
                 </table>
               )}
-              <small className="cell-genes-note">Fold is the gene's share of the shape's transcripts over its share elsewhere in the field. A few copies can give a large fold; trust genes with several copies and a small p.</small>
+              <small className="cell-genes-note">Fold is the gene's share of the shape's transcripts over its share elsewhere in the field. Genes with a single copy are hidden; trust genes with several copies and a small p.</small>
             </>
           )}
         </div>

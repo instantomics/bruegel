@@ -3152,6 +3152,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             onSelect={(ids, mode) =>
               mapEditorRef.current?.selectFeatures(activeGroupSpec.group_id, ids, mode)
             }
+            onZoom={() => mapEditorRef.current?.zoomToSelected()}
             onClear={() => mapEditorRef.current?.clearSelection()}
           />
         )}
@@ -4269,6 +4270,7 @@ function AnnotationTable({
   onActivate,
   onToggleBulk,
   onSelect,
+  onZoom,
   onClear
 }: {
   document: GroupDocument | null;
@@ -4284,6 +4286,7 @@ function AnnotationTable({
   onActivate: (groupId: string) => void;
   onToggleBulk: () => void;
   onSelect: (ids: string[], mode: "replace" | "add" | "toggle") => void;
+  onZoom: () => void;
   onClear: () => void;
 }) {
   const [query, setQuery] = useState("");
@@ -4464,6 +4467,9 @@ function AnnotationTable({
             >
               Select matches ({matchingRows.length})
             </Button>
+            <Button disabled={selectedIds.size === 0} title="Zoom the map to the selection (L)" onClick={onZoom}>
+              Zoom to selection
+            </Button>
             <Button disabled={selectedIds.size === 0} onClick={onClear}>Clear selection</Button>
           </div>
           <div className="annotation-table-scroll">
@@ -4488,7 +4494,10 @@ function AnnotationTable({
                       aria-selected={selected}
                       onClick={(event) => {
                         if (!row.id) return;
-                        onSelect([row.id], bulkSelectMode || event.shiftKey ? "toggle" : "replace");
+                        const toggle = bulkSelectMode || event.shiftKey;
+                        onSelect([row.id], toggle ? "toggle" : "replace");
+                        // Building a multi-selection should not move the map on every row.
+                        if (!toggle) onZoom();
                       }}
                     >
                       <td>

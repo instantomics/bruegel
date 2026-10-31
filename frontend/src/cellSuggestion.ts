@@ -5,11 +5,15 @@ import { currentViewMarkers } from "./currentViewMarkers";
 import { cellTypeChoices } from "./displayColors";
 import type { GroupPayload, OverlayViewStates, ProjectDetail, SelectedAnnotation, VectorGroupSpec } from "./types";
 
+const AMBIGUITY_MARGIN = 0.25;
+const MAX_OPTIONS = 3;
+
 export interface CellSuggestion {
   cellId: string;
   state: "suggested" | "ambiguous" | "insufficient_evidence";
   cellType: string | null;
-  runnerUp: string | null;
+  // Every type within the ambiguity margin of the best one, best first (at most three).
+  options: string[];
   transcriptCount: number | null;
   markers: Array<{ gene: string; count: number }>;
   // The type the cell had when it was scored; a different type now means the annotator decided.
@@ -38,7 +42,7 @@ export function useCellSuggestion(
       if (!entries.length) continue;
       const panel: MarkerPanel = {
         id: "current-view", name: "Current transcript groups", entries,
-        minimum_cell_transcripts: 20, minimum_positive_genes: 1, ambiguity_margin: 0.25
+        minimum_cell_transcripts: 20, minimum_positive_genes: 1, ambiguity_margin: AMBIGUITY_MARGIN
       };
       return { overlay, panel };
     }
@@ -98,7 +102,10 @@ export function useCellSuggestion(
         cellId: cell.id,
         state,
         cellType: best,
-        runnerUp: result.suggestions[1]?.cell_type ?? null,
+        options: result.suggestions
+          .filter((item) => result.suggestions[0].score - item.score < AMBIGUITY_MARGIN)
+          .slice(0, MAX_OPTIONS)
+          .map((item) => item.cell_type),
         transcriptCount: result.transcript_count,
         markers: (evidence?.positive.detected_in_cell ?? [])
           .map(({ gene, count }) => ({ gene, count }))

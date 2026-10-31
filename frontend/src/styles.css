@@ -2637,3 +2637,28 @@ code,
   display: block;
   font-size: 10px;
 }
+
+.cell-suggestion-options {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 2px 6px;
+}
+
+.cell-suggestion-option {
+  display: contents;
+  color: var(--pt-text, #20252b);
+}
+
+.cell-suggestion-option kbd {
+  padding: 0 4px;
+  text-align: center;
+  border: 1px solid #c9ced4;
+  border-radius: 3px;
+}
+
+.cell-suggestion-option.is-current kbd {
+  color: #fff;
+  background: #20252b;
+  border-color: #20252b;
+}

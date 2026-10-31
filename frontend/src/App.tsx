@@ -2702,7 +2702,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     </span>
                   </>
                 ) : cellSuggestion.state === "ambiguous" ? (
-                  <span>{cellSuggestion.cellType} or {cellSuggestion.runnerUp}?</span>
+                  <span className="cell-suggestion-options">
+                    {cellSuggestion.options.map((cellType) => {
+                      const index = cellTypeChoices(profileDocument.spec).indexOf(cellType);
+                      return (
+                        <span
+                          key={cellType}
+                          className={`cell-suggestion-option${selection?.properties.cell_type === cellType ? " is-current" : ""}`}
+                        >
+                          <span className="cell-suggestion-swatch" style={{ background: cellTypeColor(profileDocument.spec, cellType) }} />
+                          <span>{cellType}</span>
+                          <kbd>{DIRECT_TYPE_KEYS[index] ?? `t${index + 1}↵`}</kbd>
+                        </span>
+                      );
+                    })}
+                  </span>
                 ) : (
                   <span>No clear markers ({cellSuggestion.transcriptCount ?? 0} transcripts)</span>
                 )

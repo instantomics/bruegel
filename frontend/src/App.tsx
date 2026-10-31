@@ -353,6 +353,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [cellGenesOpen, setCellGenesOpen] = useState(false);
   const [assistanceOpen, setAssistanceOpen] = useState(false);
   const [headerOpen, setHeaderOpen] = useState(false);
+  const [toolHelp, setToolHelp] = useState<ToolHelpItem[] | null>(null);
   // Phones show one side panel at a time as a bottom sheet; null keeps the map at full height.
   const [mobilePanel, setMobilePanel] = useState<"layers" | "inspector" | "table" | null>(null);
   const [nucleusProposalState, setNucleusProposalState] = useState<{
@@ -2562,6 +2563,35 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     </Button>
                   </div>
                 </div>
+
+                <div className="profile-tool-cluster" aria-label="Information tools">
+                  <span className="profile-tool-label">Info</span>
+                  <div className="profile-tool-actions">
+                    <Button
+                      disabled={!(
+                        selection?.feature.geometry &&
+                        ["Polygon", "MultiPolygon"].includes(selection.feature.geometry.type) &&
+                        transcriptOverlay?.transcript_enrichment_url
+                      )}
+                      title="List the genes most enriched in the selected shape (G)"
+                      aria-keyshortcuts="G"
+                      onClick={() => setCellGenesOpen(true)}
+                    ><ToolIcon name="genes" />Top genes</Button>
+                    <Button
+                      className="tool-help-button"
+                      title="What each tool does"
+                      onClick={(event) => {
+                        // The help lists the toolbar's own buttons, so it cannot drift from them.
+                        const toolbar = event.currentTarget.closest(".profile-tools");
+                        setToolHelp([...toolbar?.querySelectorAll<HTMLButtonElement>(".pt-button:not(.tool-help-button)") ?? []].map((button) => ({
+                          icon: button.querySelector("svg")?.outerHTML ?? "",
+                          name: button.textContent?.trim() ?? "",
+                          description: button.title
+                        })));
+                      }}
+                    ><ToolIcon name="help" />Help</Button>
+                  </div>
+                </div>
                 {typeCommand && (
                   <span className="type-command" role="status">
                     {typeCommand.candidate ? "Candidate" : "Primary"}: T{typeCommand.digits || "…"} Enter
@@ -3122,6 +3152,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           </button>
         ))}
       </nav>
+      {toolHelp && <ToolHelp items={toolHelp} onClose={() => setToolHelp(null)} />}
       {profileDocument && (
         <AnnotationAssistance
           key={JSON.stringify(project.overlays.map(overlay => overlay.selected_depth))}
@@ -3553,7 +3584,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3586,12 +3617,82 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     add: "M3.5 3.5h13v13h-13Zm6.5 3v7m-3.5-3.5h7",
     cut: "M3.5 3.5h13v13h-13Zm3 6.5h7",
     intersect: "M8 4a6 6 0 1 0 0 12A6 6 0 1 0 8 4Zm4 0a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z",
-    apply: "M4 10.5 8 14.5 16 5.5"
+    apply: "M4 10.5 8 14.5 16 5.5",
+    genes: "M3 16.5h14M5 14V9m3.5 5V4m3.5 10V7m3.5 7v-3",
+    help: "M10 2.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15ZM7.7 7.8a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.5M10 14.2v.3"
   } as const;
   return (
     <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
       <path d={paths[name]} fill={name === "select" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
+  );
+}
+
+interface ToolHelpItem {
+  icon: string;
+  name: string;
+  description: string;
+}
+
+const KEYBOARD_HELP: Array<[string, string]> = [
+  ["Enter", "Accept the highlighted cell-type suggestion"],
+  ["Tab / Shift+Tab", "Highlight the next or previous suggestion"],
+  ["1–9, 0, -", "Set the selected cell's type; with nothing selected, the next new cell's type"],
+  ["T, number, Enter", "Set any type by its number; Shift+T adds a candidate type"],
+  ["/", "Search cell types"],
+  ["L", "Zoom to the selection"],
+  ["Esc", "Cancel the active tool, or clear the selection"],
+  ["Ctrl/Command+Z", "Undo; add Shift to redo"]
+];
+
+function ToolHelp({ items, onClose }: { items: ToolHelpItem[]; onClose: () => void }) {
+  const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    function keyDown(event: KeyboardEvent): void {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onCloseRef.current();
+    }
+    window.addEventListener("keydown", keyDown, true);
+    return () => window.removeEventListener("keydown", keyDown, true);
+  }, []);
+  return (
+    <div className="overlay-modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section className="overlay-modal tool-help" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <header className="overlay-modal-header">
+          <h2 id={titleId}>Tools</h2>
+          <button type="button" className="overlay-modal-close" aria-label="Close tool help" onClick={onClose}>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 4 12 12M16 4 4 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
+          </button>
+        </header>
+        <div className="tool-help-body">
+          <ul className="tool-help-list">
+            {items.map((item) => (
+              <li key={item.name}>
+                <span className="tool-help-icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
+                <span>
+                  <strong>{item.name}</strong>
+                  {item.description && <small>{item.description}</small>}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <section className="tool-help-keys">
+            <h3>Keyboard</h3>
+            <dl>
+              {KEYBOARD_HELP.map(([keys, action]) => (
+                <div key={keys}><dt><kbd>{keys}</kbd></dt><dd>{action}</dd></div>
+              ))}
+            </dl>
+          </section>
+        </div>
+      </section>
+    </div>
   );
 }
 

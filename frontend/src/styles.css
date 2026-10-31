@@ -2638,27 +2638,34 @@ code,
   font-size: 10px;
 }
 
-.cell-suggestion-options {
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 2px 6px;
+.cell-suggestion-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
 }
 
 .cell-suggestion-option {
-  display: contents;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 1px 4px;
+  margin: 0 -4px;
+  border-radius: 2px;
+}
+
+.cell-suggestion-option.is-active {
   color: var(--pt-text, #20252b);
+  font-weight: 600;
+  background: #e8eef7;
 }
 
-.cell-suggestion-option kbd {
-  padding: 0 4px;
-  text-align: center;
-  border: 1px solid #c9ced4;
-  border-radius: 3px;
+.cell-suggestion-key {
+  min-width: 10px;
+  margin-left: auto;
+  font-weight: 700;
 }
 
-.cell-suggestion-option.is-current kbd {
-  color: #fff;
-  background: #20252b;
-  border-color: #20252b;
+.cell-suggestion-hint {
+  font-size: 9px;
+  opacity: 0.8;
 }

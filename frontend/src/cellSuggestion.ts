@@ -8,14 +8,16 @@ import type { GroupPayload, OverlayViewStates, ProjectDetail, SelectedAnnotation
 const AMBIGUITY_MARGIN = 0.25;
 const MAX_OPTIONS = 3;
 
+export interface SuggestionOption {
+  cellType: string;
+  markers: Array<{ gene: string; count: number }>;
+}
+
 export interface CellSuggestion {
   cellId: string;
-  state: "suggested" | "ambiguous" | "insufficient_evidence";
-  cellType: string | null;
-  // Every type within the ambiguity margin of the best one, best first (at most three).
-  options: string[];
+  // Best first; several when they are within the ambiguity margin, none without clear evidence.
+  options: SuggestionOption[];
   transcriptCount: number | null;
-  markers: Array<{ gene: string; count: number }>;
   // The type the cell had when it was scored; a different type now means the annotator decided.
   scoredType: string | null;
 }
@@ -96,20 +98,19 @@ export function useCellSuggestion(
         setSuggestion(null);
         return;
       }
-      const best = result.suggestions[0]?.cell_type ?? null;
-      const evidence = result.marker_evidence.find((item) => item.cell_type === best);
       setSuggestion({
         cellId: cell.id,
-        state,
-        cellType: best,
         options: result.suggestions
           .filter((item) => result.suggestions[0].score - item.score < AMBIGUITY_MARGIN)
           .slice(0, MAX_OPTIONS)
-          .map((item) => item.cell_type),
+          .map((item) => ({
+            cellType: item.cell_type,
+            markers: (result.marker_evidence.find((evidence) => evidence.cell_type === item.cell_type)
+              ?.positive.detected_in_cell ?? [])
+              .map(({ gene, count }) => ({ gene, count }))
+              .sort((a, b) => b.count - a.count)
+          })),
         transcriptCount: result.transcript_count,
-        markers: (evidence?.positive.detected_in_cell ?? [])
-          .map(({ gene, count }) => ({ gene, count }))
-          .sort((a, b) => b.count - a.count),
         scoredType
       });
     }).catch(() => {
@@ -123,13 +124,9 @@ export function useCellSuggestion(
   return suggestion;
 }
 
-/** The suggestion still awaits a decision: confident, different from the current type, not overridden. */
-export function pendingSuggestion(
-  suggestion: CellSuggestion | null,
-  currentType: unknown
-): string | null {
-  if (suggestion?.state !== "suggested" || !suggestion.cellType) return null;
+/** The suggestion awaits a decision: the cell is not one of the options and was not retyped since scoring. */
+export function suggestionPending(suggestion: CellSuggestion | null, currentType: unknown): boolean {
+  if (!suggestion?.options.length) return false;
   const current = typeof currentType === "string" ? currentType : null;
-  if (current === suggestion.cellType || current !== suggestion.scoredType) return null;
-  return suggestion.cellType;
+  return current === suggestion.scoredType && !suggestion.options.some((option) => option.cellType === current);
 }

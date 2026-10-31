@@ -26,7 +26,7 @@ import {
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
-import { pendingSuggestion, useCellSuggestion } from "./cellSuggestion";
+import { suggestionPending, useCellSuggestion } from "./cellSuggestion";
 import { FloatingDepthControl, LayerDepthControl } from "./DepthControl";
 import { depthProject, loadDepthPreferences, depthUrl, depthLabel, type DepthPreferences, type DepthRange } from "./depth";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
@@ -827,7 +827,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
   );
   const cellSuggestion = useCellSuggestion(project, profileDocument, selection, overlayViewStates, suggestionsEnabled);
-  const suggestedCellType = pendingSuggestion(cellSuggestion, selection?.properties.cell_type);
+  const [activeSuggestion, setActiveSuggestion] = useState(0);
+  useEffect(() => setActiveSuggestion(0), [cellSuggestion]);
+  const suggestionOptions = cellSuggestion?.options ?? [];
+  const pendingSuggestion = suggestionPending(cellSuggestion, selection?.properties.cell_type);
+  const shownSuggestion = pendingSuggestion
+    ? activeSuggestion % Math.max(1, suggestionOptions.length)
+    : Math.max(0, suggestionOptions.findIndex((option) => option.cellType === selection?.properties.cell_type));
+  const suggestedCellType = pendingSuggestion ? suggestionOptions[shownSuggestion]?.cellType ?? null : null;
   const supportsTypeRegions = Boolean(profileDocument?.spec.fields.some(
     field => field.name === "annotation_kind" && field.choices?.includes("Type region")
   ));
@@ -1127,6 +1134,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         }
         return;
       }
+      // While a suggestion waits, Tab cycles its options instead of moving focus away from the map.
+      if (event.key === "Tab" && suggestedCellType && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        const count = suggestionOptions.length;
+        setActiveSuggestion((index) => (index + (event.shiftKey ? count - 1 : 1)) % count);
+        return;
+      }
       if (
         event.key === "Enter" &&
         suggestedCellType &&
@@ -1323,7 +1337,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, typeCommand, vertexDeleteMode]);
+  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexDeleteMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -2719,38 +2733,27 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               suggestionLabel={cellSuggestion && profileDocument ? {
                 groupId: profileDocument.spec.group_id,
                 featureId: cellSuggestion.cellId,
-                content: cellSuggestion.state === "suggested" && cellSuggestion.cellType ? (
-                  <>
-                    <span
-                      className="cell-suggestion-swatch"
-                      style={{ background: cellTypeColor(profileDocument.spec, cellSuggestion.cellType) }}
-                    />
-                    <span>
-                      <strong>{cellSuggestion.cellType}</strong>
-                      {suggestedCellType && <> <kbd>↵</kbd></>}
-                      <span className="cell-suggestion-markers">
-                        {cellSuggestion.markers.slice(0, 3).map(({ gene, count }) => `${gene} ${count}`).join(" · ")}
-                      </span>
-                    </span>
-                  </>
-                ) : cellSuggestion.state === "ambiguous" ? (
-                  <span className="cell-suggestion-options">
-                    {cellSuggestion.options.map((cellType) => {
-                      const index = cellTypeChoices(profileDocument.spec).indexOf(cellType);
-                      return (
-                        <span
-                          key={cellType}
-                          className={`cell-suggestion-option${selection?.properties.cell_type === cellType ? " is-current" : ""}`}
-                        >
-                          <span className="cell-suggestion-swatch" style={{ background: cellTypeColor(profileDocument.spec, cellType) }} />
-                          <span>{cellType}</span>
-                          <kbd>{DIRECT_TYPE_KEYS[index] ?? `t${index + 1}↵`}</kbd>
-                        </span>
-                      );
-                    })}
-                  </span>
-                ) : (
+                content: suggestionOptions.length === 0 ? (
                   <span>No clear markers ({cellSuggestion.transcriptCount ?? 0} transcripts)</span>
+                ) : (
+                  <span className="cell-suggestion-body">
+                    {suggestionOptions.map((option, index) => (
+                      <span
+                        key={option.cellType}
+                        className={`cell-suggestion-option${index === shownSuggestion ? " is-active" : ""}`}
+                      >
+                        <span className="cell-suggestion-swatch" style={{ background: cellTypeColor(profileDocument.spec, option.cellType) }} />
+                        <span>{option.cellType}</span>
+                        <span className="cell-suggestion-key">
+                          {pendingSuggestion ? index === shownSuggestion ? "↵" : "" : option.cellType === selection?.properties.cell_type ? "✓" : ""}
+                        </span>
+                      </span>
+                    ))}
+                    <span className="cell-suggestion-markers">
+                      {suggestionOptions[shownSuggestion]?.markers.slice(0, 3).map(({ gene, count }) => `${gene} ${count}`).join(" · ")}
+                    </span>
+                    {pendingSuggestion && suggestionOptions.length > 1 && <span className="cell-suggestion-hint">Tab for next</span>}
+                  </span>
                 )
               } : null}
               lockedGroupIds={documents

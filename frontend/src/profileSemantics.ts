@@ -70,11 +70,34 @@ export function fullyContains(container: Geometry | null, contained: Geometry | 
   }
 }
 
+const boundsCache = new WeakMap<object, [number, number, number, number]>();
+
+function boundsOf(polygons: polygonClipping.MultiPolygon): [number, number, number, number] {
+  const cached = boundsCache.get(polygons);
+  if (cached) return cached;
+  let [minX, minY, maxX, maxY] = [Infinity, Infinity, -Infinity, -Infinity];
+  for (const polygon of polygons) {
+    for (const [x, y] of polygon[0] ?? []) {
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x > maxX) maxX = x;
+      if (y > maxY) maxY = y;
+    }
+  }
+  const bounds: [number, number, number, number] = [minX, minY, maxX, maxY];
+  boundsCache.set(polygons, bounds);
+  return bounds;
+}
+
 export function nucleusCellOverlap(container: Geometry | null, nucleus: Geometry | null): number {
   const outer = clippingCoordinates(container);
   const inner = clippingCoordinates(nucleus);
   const nucleusArea = geometryArea(nucleus);
   if (!outer || !inner || !Number.isFinite(nucleusArea) || nucleusArea <= 0) return 0;
+  // Exact clipping is costly and nearly every cell-nucleus pair is far apart.
+  const [outerMinX, outerMinY, outerMaxX, outerMaxY] = boundsOf(outer);
+  const [innerMinX, innerMinY, innerMaxX, innerMaxY] = boundsOf(inner);
+  if (innerMinX > outerMaxX || innerMaxX < outerMinX || innerMinY > outerMaxY || innerMaxY < outerMinY) return 0;
   try {
     const intersection = polygonClipping.intersection(outer, inner);
     const overlapArea = intersection.reduce(

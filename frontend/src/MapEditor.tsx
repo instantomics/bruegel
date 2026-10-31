@@ -619,7 +619,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           : null;
         const containing = cells.flatMap((cell) => {
           const cellGeometry = cell.getGeometry();
-          if (!inner || !cellGeometry) return [];
+          if (!inner || !cellGeometry || !geometry || !intersects(cellGeometry.getExtent(), geometry.getExtent())) return [];
           const outer = geojsonFormat.writeGeometryObject(cellGeometry) as GeoJsonGeometry;
           const overlap = nucleusCellOverlap(outer, inner);
           return overlap >= MIN_NUCLEUS_CELL_OVERLAP ? [{ cell, overlap }] : [];
@@ -1774,14 +1774,15 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     map.addLayer(layer);
     const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
-    let animationFrame = 0;
-    function blink(timestamp: number): void {
-      layer.setOpacity(motionPreference.matches ? .75 : .15 + .85 * (.5 + .5 * Math.cos(timestamp / 900 * 2 * Math.PI)));
-      if (!motionPreference.matches) animationFrame = window.requestAnimationFrame(blink);
+    // Each opacity change redraws the whole map, so a slow pulse steps at about 12 frames per second.
+    let timer = 0;
+    function blink(): void {
+      layer.setOpacity(motionPreference.matches ? .75 : .15 + .85 * (.5 + .5 * Math.cos(performance.now() / 900 * 2 * Math.PI)));
+      if (!motionPreference.matches) timer = window.setTimeout(blink, 80);
     }
-    blink(0);
+    blink();
     return () => {
-      window.cancelAnimationFrame(animationFrame);
+      window.clearTimeout(timer);
       map.removeLayer(layer);
       layer.dispose();
       source.dispose();

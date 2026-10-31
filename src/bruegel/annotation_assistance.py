@@ -420,6 +420,17 @@ def register_annotation_assistance_routes(
 
     store = MarkerPanelStore(marker_panels_path(), {project.project_id for project in catalog})
     app.state.marker_panel_store = store
+    # Loaded transcript arrays are cached by identity, so their gene sets can be too.
+    observed_gene_cache: dict[int, tuple[np.ndarray, set[str]]] = {}
+
+    def observed_genes_of(genes: np.ndarray) -> set[str]:
+        cached = observed_gene_cache.get(id(genes))
+        if cached is None or cached[0] is not genes:
+            if len(observed_gene_cache) >= 8:
+                observed_gene_cache.clear()
+            cached = (genes, set(genes))
+            observed_gene_cache[id(genes)] = cached
+        return cached[1]
 
     @app.exception_handler(AnnotationAssistanceError)
     async def assistance_error_handler(
@@ -539,10 +550,11 @@ def register_annotation_assistance_routes(
                     )
             overlay_id = overlay.config.overlay_id
             xs, ys, genes = load_transcripts(overlay)
-            observed_genes = set(genes)
+            observed_genes = observed_genes_of(genes)
             depth = _resolve_depth(project, bool(overlay.config.depth_column), body.depth)
             if depth is not None:
                 xs, ys, genes = load_transcripts(overlay, _depth_filters(project, overlay, depth))
+            xs, ys, genes = _within_cell_bounds(body.geojson, xs, ys, genes)
 
         return analyze_annotations(
             project_id=project_id,
@@ -960,6 +972,34 @@ def _safe_polygon(
     ):
         return None, "invalid_geometry"
     return geometry, None
+
+
+def _within_cell_bounds(
+    geojson: dict[str, Any], xs: np.ndarray, ys: np.ndarray, genes: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Keep only transcripts that can fall inside a requested cell.
+
+    A single-cell request then scales with that cell, not with the whole dataset.
+    """
+
+    features = geojson.get("features") if isinstance(geojson, dict) else None
+    bounds = []
+    for feature in features if isinstance(features, list) else []:
+        properties = feature.get("properties") if isinstance(feature, dict) else None
+        if not isinstance(properties, dict) or properties.get("annotation_kind") != "Cell":
+            continue
+        try:
+            geometry = shape(feature["geometry"])
+        except (AttributeError, KeyError, ShapelyError, TypeError, ValueError):
+            continue
+        if not geometry.is_empty:
+            bounds.append(geometry.bounds)
+    if not bounds:
+        return xs[:0], ys[:0], genes[:0]
+    left, bottom = min(item[0] for item in bounds), min(item[1] for item in bounds)
+    right, top = max(item[2] for item in bounds), max(item[3] for item in bounds)
+    keep = (xs >= left) & (xs <= right) & (ys >= bottom) & (ys <= top)
+    return xs[keep], ys[keep], genes[keep]
 
 
 def _validate_transcripts(

@@ -1,4 +1,5 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import type { Feature as GeoJsonFeature, FeatureCollection, Geometry as GeoJsonGeometry } from "geojson";
 import Collection from "ol/Collection";
 import OlFeature, { type FeatureLike } from "ol/Feature";
@@ -7,6 +8,8 @@ import OlLineString from "ol/geom/LineString";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
 import OlPolygon from "ol/geom/Polygon";
 import OlMap from "ol/Map";
+import Overlay from "ol/Overlay";
+import { unByKey } from "ol/Observable";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
@@ -89,6 +92,8 @@ interface MapEditorProps {
   cellViewDensityMaximum: number;
   cellViewDensityRevision: string;
   pulsingOverlayGroups: Array<{ overlayId: string; groupId: string }>;
+  suggestionHighlight?: { groupId: string; featureId: string; color: string } | null;
+  suggestionLabel?: { groupId: string; featureId: string; content: ReactNode } | null;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
@@ -411,6 +416,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     cellViewDensityMaximum,
     cellViewDensityRevision,
     pulsingOverlayGroups,
+    suggestionHighlight,
+    suggestionLabel,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -1632,6 +1639,73 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
   }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
 
+  // OpenLayers moves the label element into its overlay container, so React renders into it by portal.
+  const [labelElement] = useState(() => {
+    const element = document.createElement("div");
+    element.className = "cell-suggestion";
+    element.setAttribute("role", "status");
+    return element;
+  });
+  useEffect(() => {
+    const map = mapRef.current;
+    const geometry = suggestionLabel
+      ? sourcesRef.current.get(suggestionLabel.groupId)?.getFeatureById(suggestionLabel.featureId)?.getGeometry()
+      : null;
+    if (!map || !geometry) return;
+    const overlay = new Overlay({ element: labelElement, positioning: "center-left", offset: [14, 0], stopEvent: false });
+    const place = () => {
+      const [minX, minY, maxX, maxY] = geometry.getExtent();
+      const right = map.getPixelFromCoordinate([maxX, (minY + maxY) / 2]);
+      // Flip to the left side when the label would run off the right edge of the view.
+      const flip = Boolean(right && right[0] + 14 + labelElement.offsetWidth > (map.getSize()?.[0] ?? Infinity));
+      overlay.setPositioning(flip ? "center-right" : "center-left");
+      overlay.setOffset([flip ? -14 : 14, 0]);
+      overlay.setPosition([flip ? minX : maxX, (minY + maxY) / 2]);
+    };
+    map.addOverlay(overlay);
+    // The label has no width until its first placement makes it visible.
+    place();
+    place();
+    const listeners = [geometry.on("change", place), map.on("moveend", place)];
+    return () => {
+      unByKey(listeners);
+      map.removeOverlay(overlay);
+    };
+  }, [suggestionLabel?.groupId, suggestionLabel?.featureId]);
+
+  useEffect(() => {
+    const map = mapRef.current;
+    const feature = suggestionHighlight
+      ? sourcesRef.current.get(suggestionHighlight.groupId)?.getFeatureById(suggestionHighlight.featureId)
+      : null;
+    const geometry = feature?.getGeometry();
+    if (!map || !suggestionHighlight || !geometry) return;
+    // Share the cell's geometry so the blink follows the outline while it is edited.
+    const source = new VectorSource({ features: [new OlFeature(geometry)], wrapX: false });
+    const layer = new VectorLayer({
+      source,
+      zIndex: 25,
+      style: new Style({
+        fill: new Fill({ color: `${suggestionHighlight.color}cc` }),
+        stroke: new Stroke({ color: suggestionHighlight.color, width: 5 })
+      })
+    });
+    map.addLayer(layer);
+    const motionPreference = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let animationFrame = 0;
+    function blink(timestamp: number): void {
+      layer.setOpacity(motionPreference.matches ? .75 : .15 + .85 * (.5 + .5 * Math.cos(timestamp / 900 * 2 * Math.PI)));
+      if (!motionPreference.matches) animationFrame = window.requestAnimationFrame(blink);
+    }
+    blink(0);
+    return () => {
+      window.cancelAnimationFrame(animationFrame);
+      map.removeLayer(layer);
+      layer.dispose();
+      source.dispose();
+    };
+  }, [suggestionHighlight?.groupId, suggestionHighlight?.featureId, suggestionHighlight?.color]);
+
   useEffect(() => {
     const pulsingLayers = new Map(pulsingOverlayGroups.flatMap(({ overlayId, groupId }) =>
       PULSE_RING_RADII.map((_, ringIndex) => [
@@ -2151,11 +2225,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   }, []);
 
   return (
-    <div
-      ref={targetRef}
-      className="map-target"
-      aria-label="Annotation image map"
-      tabIndex={0}
-    />
+    <>
+      <div
+        ref={targetRef}
+        className="map-target"
+        aria-label="Annotation image map"
+        tabIndex={0}
+      />
+      {suggestionLabel && createPortal(suggestionLabel.content, labelElement)}
+    </>
   );
 });

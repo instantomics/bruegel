@@ -26,6 +26,7 @@ import {
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
 import { AnnotationAssistance } from "./AnnotationAssistance";
+import { pendingSuggestion, useCellSuggestion } from "./cellSuggestion";
 import { FloatingDepthControl, LayerDepthControl } from "./DepthControl";
 import { depthProject, loadDepthPreferences, depthUrl, depthLabel, type DepthPreferences, type DepthRange } from "./depth";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
@@ -822,6 +823,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
     : undefined;
   const isProfile = Boolean(project?.annotation_profile && profileDocument);
+  const suggestionsEnabled = Boolean(
+    workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
+  );
+  const cellSuggestion = useCellSuggestion(project, profileDocument, selection, overlayViewStates, suggestionsEnabled);
+  const suggestedCellType = pendingSuggestion(cellSuggestion, selection?.properties.cell_type);
   const supportsTypeRegions = Boolean(profileDocument?.spec.fields.some(
     field => field.name === "annotation_kind" && field.choices?.includes("Type region")
   ));
@@ -1110,6 +1116,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         return;
       }
       if (
+        event.key === "Enter" &&
+        suggestedCellType &&
+        !splitNucleusMode &&
+        !event.ctrlKey &&
+        !event.metaKey &&
+        !event.altKey &&
+        !event.shiftKey
+      ) {
+        event.preventDefault();
+        mapEditorRef.current?.classifySelected(suggestedCellType);
+        return;
+      }
+      if (
         isProfile &&
         !event.ctrlKey &&
         !event.metaKey &&
@@ -1273,7 +1292,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, typeCommand, vertexDeleteMode]);
+  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, typeCommand, vertexDeleteMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection): void {
     const existing = documentsRef.current;
@@ -2662,6 +2681,32 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               cellViewDensityMaximum={cellViewDensityMaximum}
               cellViewDensityRevision={cellViewDensityRevision}
               pulsingOverlayGroups={workingMode === "annotation" ? pulsingTranscriptGroups : []}
+              suggestionHighlight={suggestedCellType && selection && profileDocument
+                ? { groupId: selection.groupId, featureId: selection.id, color: cellTypeColor(profileDocument.spec, suggestedCellType) }
+                : null}
+              suggestionLabel={cellSuggestion && profileDocument ? {
+                groupId: profileDocument.spec.group_id,
+                featureId: cellSuggestion.cellId,
+                content: cellSuggestion.state === "suggested" && cellSuggestion.cellType ? (
+                  <>
+                    <span
+                      className="cell-suggestion-swatch"
+                      style={{ background: cellTypeColor(profileDocument.spec, cellSuggestion.cellType) }}
+                    />
+                    <span>
+                      <strong>{cellSuggestion.cellType}</strong>
+                      {suggestedCellType && <> <kbd>↵</kbd></>}
+                      <span className="cell-suggestion-markers">
+                        {cellSuggestion.markers.slice(0, 3).map(({ gene, count }) => `${gene} ${count}`).join(" · ")}
+                      </span>
+                    </span>
+                  </>
+                ) : cellSuggestion.state === "ambiguous" ? (
+                  <span>{cellSuggestion.cellType} or {cellSuggestion.runnerUp}?</span>
+                ) : (
+                  <span>No clear markers ({cellSuggestion.transcriptCount ?? 0} transcripts)</span>
+                )
+              } : null}
               lockedGroupIds={documents
                 .filter((document) =>
                   document.status === "conflict" ||

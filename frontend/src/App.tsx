@@ -2741,6 +2741,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               suggestionHighlight={suggestedCellType && selection && profileDocument
                 ? { groupId: selection.groupId, featureId: selection.id, color: cellTypeColor(profileDocument.spec, suggestedCellType) }
                 : null}
+              onSuggestionPick={(cellType) => {
+                if (suggestionsEnabled) mapEditorRef.current?.classifySelected(cellType);
+              }}
               suggestionLabel={cellSuggestion && profileDocument ? {
                 groupId: profileDocument.spec.group_id,
                 featureId: cellSuggestion.cellId,
@@ -2749,8 +2752,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ) : (
                   <span className="cell-suggestion-body">
                     {suggestionOptions.map((option, index) => (
-                      <span
+                      <button
+                        type="button"
                         key={option.cellType}
+                        data-cell-type={option.cellType}
+                        title={`Set ${option.cellType}`}
                         className={`cell-suggestion-option${index === shownSuggestion ? " is-active" : ""}`}
                       >
                         <span className="cell-suggestion-swatch" style={{ background: cellTypeColor(profileDocument.spec, option.cellType) }} />
@@ -2758,7 +2764,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         <span className="cell-suggestion-key">
                           {pendingSuggestion ? index === shownSuggestion ? "↵" : "" : option.cellType === selection?.properties.cell_type ? "✓" : ""}
                         </span>
-                      </span>
+                      </button>
                     ))}
                     <span className="cell-suggestion-markers">
                       {suggestionOptions[shownSuggestion]?.markers.slice(0, 3).map(({ gene, count }) => `${gene} ${count}`).join(" · ")}

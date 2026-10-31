@@ -2610,7 +2610,6 @@ code,
   background: rgba(255, 255, 255, 0.92);
   border-radius: 3px;
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.35);
-  pointer-events: none;
 }
 
 .cell-suggestion:empty {
@@ -2648,9 +2647,20 @@ code,
   display: flex;
   align-items: center;
   gap: 6px;
+  min-height: 22px;
   padding: 1px 4px;
   margin: 0 -4px;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  background: none;
+  border: 0;
   border-radius: 2px;
+  cursor: pointer;
+}
+
+.cell-suggestion-option:hover {
+  background: #f0f3f7;
 }
 
 .cell-suggestion-option.is-active {

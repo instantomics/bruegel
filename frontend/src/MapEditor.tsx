@@ -94,6 +94,8 @@ interface MapEditorProps {
   pulsingOverlayGroups: Array<{ overlayId: string; groupId: string }>;
   suggestionHighlight?: { groupId: string; featureId: string; color: string } | null;
   suggestionLabel?: { groupId: string; featureId: string; content: ReactNode } | null;
+  // Called with the data-cell-type of a tapped or clicked element in the suggestion label.
+  onSuggestionPick?: (cellType: string) => void;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
@@ -418,6 +420,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     pulsingOverlayGroups,
     suggestionHighlight,
     suggestionLabel,
+    onSuggestionPick,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -472,6 +475,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   onOperationErrorRef.current = onOperationError;
   onSplitCompleteRef.current = onSplitComplete;
   onExpandToCompleteRef.current = onExpandToComplete;
+  const onSuggestionPickRef = useRef(onSuggestionPick);
+  onSuggestionPickRef.current = onSuggestionPick;
   vertexDeleteModeRef.current = vertexDeleteMode;
   bulkSelectModeRef.current = bulkSelectMode;
   profileDisplayModeRef.current = profileDisplayMode;
@@ -1644,6 +1649,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const element = document.createElement("div");
     element.className = "cell-suggestion";
     element.setAttribute("role", "status");
+    // The overlay stops events before they reach React's root listener, so picks are handled natively.
+    element.addEventListener("click", (event) => {
+      const cellType = (event.target as Element).closest<HTMLElement>("[data-cell-type]")?.dataset.cellType;
+      if (cellType) onSuggestionPickRef.current?.(cellType);
+    });
     return element;
   });
   useEffect(() => {
@@ -1652,7 +1662,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       ? sourcesRef.current.get(suggestionLabel.groupId)?.getFeatureById(suggestionLabel.featureId)?.getGeometry()
       : null;
     if (!map || !geometry) return;
-    const overlay = new Overlay({ element: labelElement, positioning: "center-left", offset: [14, 0], stopEvent: false });
+    const overlay = new Overlay({ element: labelElement, positioning: "center-left", offset: [14, 0], stopEvent: true });
     const place = () => {
       const [minX, minY, maxX, maxY] = geometry.getExtent();
       const right = map.getPixelFromCoordinate([maxX, (minY + maxY) / 2]);

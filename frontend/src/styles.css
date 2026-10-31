@@ -2573,14 +2573,18 @@ code,
 @media (max-width: 760px) {
   /* Narrow screens: icon-only tools that wrap; names stay as tooltips and accessible names. */
   .profile-workbench .map-toolbar {
+    min-height: 0;
+    padding: 4px;
     overflow-x: visible;
   }
 
   .profile-tools {
     flex: 1 1 100%;
+    width: 100%;
     min-width: 0;
-    flex-wrap: wrap;
-    gap: 4px;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(32px, 1fr));
+    gap: 1px;
   }
 
   .profile-tool-cluster,
@@ -2592,11 +2596,12 @@ code,
     display: none;
   }
 
-  .profile-tools .pt-button {
-    min-width: 38px;
+  .map-toolbar .profile-tools .pt-button {
+    min-width: 32px;
+    min-height: 34px;
     justify-content: center;
     gap: 0;
-    padding-inline: 8px;
+    padding: 4px;
     font-size: 0;
   }
 }

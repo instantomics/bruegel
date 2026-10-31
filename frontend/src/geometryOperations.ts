@@ -1,9 +1,31 @@
 import polygonClipping from "polygon-clipping";
 
+const SNAP_GRID = 1e-6;
+
+function snapped(polygons: polygonClipping.MultiPolygon): polygonClipping.MultiPolygon {
+  return polygons.map((polygon) => polygon.map((ring) => ring.map(
+    ([x, y]) => [Math.round(x / SNAP_GRID) * SNAP_GRID, Math.round(y / SNAP_GRID) * SNAP_GRID] as polygonClipping.Pair
+  )));
+}
+
+/**
+ * One boolean operation over all operands at once. polygon-clipping can fail to close a ring on
+ * nearly coincident edges of neighbouring cells; a retry on a fine grid gets past those cases.
+ */
+export function clipPolygons(
+  operation: "union" | "difference" | "intersection",
+  subject: polygonClipping.MultiPolygon,
+  ...operands: polygonClipping.MultiPolygon[]
+): polygonClipping.MultiPolygon {
+  try {
+    return polygonClipping[operation](subject, ...operands);
+  } catch {
+    return polygonClipping[operation](snapped(subject), ...operands.map(snapped));
+  }
+}
+
 function unionPolygons(items: polygonClipping.MultiPolygon[]): polygonClipping.MultiPolygon {
-  let result: polygonClipping.MultiPolygon = [];
-  for (const item of items) result = result.length === 0 ? item : polygonClipping.union(result, item);
-  return result;
+  return items.length === 0 ? [] : clipPolygons("union", items[0], ...items.slice(1));
 }
 
 export function combinePolygonCoordinates(
@@ -12,10 +34,7 @@ export function combinePolygonCoordinates(
   operation: "union" | "difference"
 ): polygonClipping.MultiPolygon {
   if (operands.length === 0) return [];
-  const combinedOperands = unionPolygons(operands);
-  return operation === "union"
-    ? polygonClipping.union(subject, combinedOperands)
-    : polygonClipping.difference(subject, combinedOperands);
+  return clipPolygons(operation, subject, ...operands);
 }
 
 function cutCorridor(coordinates: number[][], halfWidth: number): polygonClipping.MultiPolygon {
@@ -83,9 +102,9 @@ export function growPolygonCoordinates(
   ]]];
   const buffered = bufferedPolygon(subject, distance);
   const available = obstacles.length > 0
-    ? polygonClipping.difference(buffered, unionPolygons(obstacles))
+    ? clipPolygons("difference", buffered, ...obstacles)
     : buffered;
-  return polygonClipping.intersection(project, polygonClipping.union(subject, available));
+  return clipPolygons("intersection", project, clipPolygons("union", subject, available));
 }
 
 export function splitPolygonCoordinates(
@@ -97,7 +116,7 @@ export function splitPolygonCoordinates(
     .map((line) => cutCorridor(line, halfWidth))
     .filter((corridor) => corridor.length > 0);
   if (corridors.length === 0) return [];
-  const result = polygonClipping.difference(subject, unionPolygons(corridors));
+  const result = clipPolygons("difference", subject, ...corridors);
   return result.length > subject.length ? result : [];
 }
 
@@ -128,7 +147,7 @@ export function enclosedRegionAtPoint(
   const project: polygonClipping.MultiPolygon = [[[
     [xmin, ymin], [xmax, ymin], [xmax, ymax], [xmin, ymax], [xmin, ymin]
   ]]];
-  const available = polygonClipping.difference(project, unionPolygons(occupied));
+  const available = clipPolygons("difference", project, ...occupied);
   const region = available.find((polygon) => polygonContainsPoint(polygon, point));
   return region ?? null;
 }
@@ -141,6 +160,6 @@ export function expandPolygonToEnclosedRegion(
 ): polygonClipping.MultiPolygon | null {
   const region = enclosedRegionAtPoint(occupied, point, extent);
   if (!region) return null;
-  const expanded = polygonClipping.union(subject, region);
+  const expanded = clipPolygons("union", subject, [region]);
   return expanded.length <= subject.length ? expanded : null;
 }

@@ -25,6 +25,7 @@ import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
 import {
+  clipPolygons,
   combinePolygonCoordinates,
   enclosedRegionAtPoint,
   expandPolygonToEnclosedRegion,
@@ -1076,7 +1077,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         const coordinates = geometry ? polygonCoordinates(geometry) : null;
         if (!geometry || !coordinates || !intersects(subjectGeometry.getExtent(), geometry.getExtent())) return [];
         try {
-          return polygonClipping.intersection(subjectCoordinates, coordinates).length > 0 ? [coordinates] : [];
+          return clipPolygons("intersection", subjectCoordinates, coordinates).length > 0 ? [coordinates] : [];
         } catch {
           return [];
         }

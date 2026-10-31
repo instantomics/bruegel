@@ -353,6 +353,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [cellGenesOpen, setCellGenesOpen] = useState(false);
   const [assistanceOpen, setAssistanceOpen] = useState(false);
   const [headerOpen, setHeaderOpen] = useState(false);
+  // Phones show one side panel at a time as a bottom sheet; null keeps the map at full height.
+  const [mobilePanel, setMobilePanel] = useState<"layers" | "inspector" | "table" | null>(null);
   const [nucleusProposalState, setNucleusProposalState] = useState<{
     pending: boolean;
     message: string | null;
@@ -2126,7 +2128,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         </section>
       )}
 
-      <div className={`workbench-grid ${tableOpen ? "table-open" : "table-closed"}`}>
+      <div className={`workbench-grid ${tableOpen ? "table-open" : "table-closed"} mobile-panel-${mobilePanel ?? "none"}`}>
         <aside className="layers-panel panel">
           <PanelHeader
             title="Layers"
@@ -3103,6 +3105,23 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           />
         )}
       </div>
+      <nav className="mobile-panel-tabs" aria-label="Panels">
+        {([["layers", "Layers"], ["inspector", "Inspector"], ["table", "Annotations"]] as const).map(([panel, label]) => (
+          <button
+            key={panel}
+            type="button"
+            aria-pressed={mobilePanel === panel}
+            onClick={() => {
+              const next = mobilePanel === panel ? null : panel;
+              setMobilePanel(next);
+              if (next === "table") setTableOpen(true);
+            }}
+          >
+            {label}
+            <span aria-hidden="true">{mobilePanel === panel ? "▾" : "▴"}</span>
+          </button>
+        ))}
+      </nav>
       {profileDocument && (
         <AnnotationAssistance
           key={JSON.stringify(project.overlays.map(overlay => overlay.selected_depth))}

@@ -108,6 +108,8 @@ export interface MapEditorHandle {
   isModifyingGroup: (groupId: string) => boolean;
   undoLastSplitCut: () => void;
   applySplitCuts: () => void;
+  finishDrawing: () => void;
+  removeLastDrawPoint: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
   createCellFromFocusedNucleus: () => void;
   includeSelectedNuclei: () => void;
@@ -457,6 +459,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const bulkSelectModeRef = useRef(bulkSelectMode);
   const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
   const applySplitCutsRef = useRef<(() => void) | null>(null);
+  const activeDrawRef = useRef<Draw | null>(null);
+  // Set by a touch long-press so the tap it ends with adds to the selection instead of replacing it.
+  const longPressRef = useRef(false);
   const profileDisplayModeRef = useRef(profileDisplayMode);
   const profileLineWeightRef = useRef(profileLineWeight);
   const emphasizedGroupIdRef = useRef(emphasizedGroupId);
@@ -859,6 +864,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     },
     applySplitCuts() {
       applySplitCutsRef.current?.();
+    },
+    finishDrawing() {
+      activeDrawRef.current?.finishDrawing();
+    },
+    removeLastDrawPoint() {
+      activeDrawRef.current?.removeLastPoint();
     },
     combineSelectedCells(operation) {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
@@ -1466,9 +1477,39 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
       hitTolerance: coarsePointer ? 14 : 7,
-      toggleCondition: (event) => shiftKeyOnly(event) || bulkSelectModeRef.current,
+      toggleCondition: (event) => shiftKeyOnly(event) || bulkSelectModeRef.current || longPressRef.current,
       style: profileGroupId ? profileSelectStyle() : undefined
     });
+    let longPressTimer = 0;
+    let pressStart: [number, number] | null = null;
+    const startLongPress = (event: PointerEvent) => {
+      longPressRef.current = false;
+      window.clearTimeout(longPressTimer);
+      const drawing = map.getInteractions().getArray().some((interaction) => interaction instanceof Draw && interaction.getActive());
+      if (event.pointerType !== "touch" || !select.getActive() || drawing) return;
+      pressStart = [event.clientX, event.clientY];
+      longPressTimer = window.setTimeout(() => {
+        longPressRef.current = true;
+        navigator.vibrate?.(15);
+      }, 450);
+    };
+    const moveLongPress = (event: PointerEvent) => {
+      if (pressStart && Math.hypot(event.clientX - pressStart[0], event.clientY - pressStart[1]) > 8) {
+        window.clearTimeout(longPressTimer);
+        pressStart = null;
+      }
+    };
+    const endLongPress = () => {
+      window.clearTimeout(longPressTimer);
+      pressStart = null;
+    };
+    const viewport = map.getViewport();
+    viewport.addEventListener("pointerdown", startLongPress);
+    viewport.addEventListener("pointermove", moveLongPress);
+    viewport.addEventListener("pointerup", endLongPress);
+    viewport.addEventListener("pointercancel", endLongPress);
+    const preventTouchMenu = (event: Event) => event.preventDefault();
+    viewport.addEventListener("contextmenu", preventTouchMenu);
     const modifyStyle = new Style({
       image: new CircleStyle({
         radius: coarsePointer ? 9 : 6,
@@ -1556,6 +1597,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       clearPointerState();
       map.getViewport().removeEventListener("mouseleave", clearPointerState);
       map.getViewport().removeEventListener("webglcontextrestored", restoreRendering, true);
+      window.clearTimeout(longPressTimer);
+      viewport.removeEventListener("pointerdown", startLongPress);
+      viewport.removeEventListener("pointermove", moveLongPress);
+      viewport.removeEventListener("pointerup", endLongPress);
+      viewport.removeEventListener("pointercancel", endLongPress);
+      viewport.removeEventListener("contextmenu", preventTouchMenu);
       focusedFeatureRef.current = null;
       emitSelection();
       map.setTarget(undefined);
@@ -1670,12 +1717,32 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const overlay = new Overlay({ element: labelElement, positioning: "center-left", offset: [14, 0], stopEvent: true });
     const place = () => {
       const [minX, minY, maxX, maxY] = geometry.getExtent();
-      const right = map.getPixelFromCoordinate([maxX, (minY + maxY) / 2]);
-      // Flip to the left side when the label would run off the right edge of the view.
-      const flip = Boolean(right && right[0] + 14 + labelElement.offsetWidth > (map.getSize()?.[0] ?? Infinity));
-      overlay.setPositioning(flip ? "center-right" : "center-left");
-      overlay.setOffset([flip ? -14 : 14, 0]);
-      overlay.setPosition([flip ? minX : maxX, (minY + maxY) / 2]);
+      const [width, height] = [labelElement.offsetWidth, labelElement.offsetHeight];
+      const viewWidth = map.getSize()?.[0] ?? Infinity;
+      const middleY = (minY + maxY) / 2;
+      const right = map.getPixelFromCoordinate([maxX, middleY]);
+      const left = map.getPixelFromCoordinate([minX, middleY]);
+      // Beside the cell when there is room, otherwise above it, otherwise below it.
+      const [topY, bottomY] = [maxY, minY]
+        .map((y) => [y, map.getPixelFromCoordinate([minX, y])?.[1] ?? 0] as const)
+        .sort((a, b) => a[1] - b[1]);
+      if (!right || right[0] + 14 + width <= viewWidth) {
+        overlay.setPositioning("center-left");
+        overlay.setOffset([14, 0]);
+        overlay.setPosition([maxX, middleY]);
+      } else if (left && left[0] - 14 - width >= 0) {
+        overlay.setPositioning("center-right");
+        overlay.setOffset([-14, 0]);
+        overlay.setPosition([minX, middleY]);
+      } else if (topY[1] - 12 - height >= 0) {
+        overlay.setPositioning("bottom-center");
+        overlay.setOffset([0, -12]);
+        overlay.setPosition([(minX + maxX) / 2, topY[0]]);
+      } else {
+        overlay.setPositioning("top-center");
+        overlay.setOffset([0, 12]);
+        overlay.setPosition([(minX + maxX) / 2, bottomY[0]]);
+      }
     };
     map.addOverlay(overlay);
     // The label has no width until its first placement makes it visible.
@@ -1904,7 +1971,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     map.addInteraction(draw);
     map.addInteraction(snap);
+    activeDrawRef.current = draw;
     return () => {
+      if (activeDrawRef.current === draw) activeDrawRef.current = null;
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };
@@ -1983,7 +2052,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     map.addInteraction(draw);
     map.addInteraction(snap);
+    activeDrawRef.current = draw;
     return () => {
+      if (activeDrawRef.current === draw) activeDrawRef.current = null;
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };

@@ -1515,16 +1515,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }
 
   function selectNextUntypedCell(document: GroupDocument): void {
-    const ids = document.payload.geojson.features.flatMap((feature) => {
-      const properties = feature.properties ?? {};
-      if (
-        !["Cell", "Type region"].includes(String(properties.annotation_kind)) ||
-        properties.cell_type ||
-        (Array.isArray(properties.cell_type_candidates) && properties.cell_type_candidates.length > 0)
-      ) return [];
-      const identifier = properties.instance_id ?? feature.id;
-      return identifier === null || identifier === undefined ? [] : [String(identifier)];
-    });
+    const ids = untypedCellIds(document);
     if (ids.length === 0) return;
     const selectedIds = new Set(
       selections
@@ -1819,6 +1810,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     item.groupId === profileDocument?.spec.group_id &&
     item.properties.annotation_kind === "Nucleus"
   ).length;
+  const untypedCount = profileDocument ? untypedCellIds(profileDocument).length : 0;
   const canEditProfile = Boolean(
     workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
   );
@@ -2839,6 +2831,35 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))}
               loading={depthLoading || appliedDepth !== depthPreferences}
             />}
+            {(drawMode === "polygon" || polygonOperation) && !splitNucleusMode && (
+              <div className="map-fab-group touch-only">
+                <button
+                  type="button"
+                  className="map-fab"
+                  aria-label="Remove the last point"
+                  title="Remove the last point"
+                  onClick={() => mapEditorRef.current?.removeLastDrawPoint()}
+                ><ToolIcon name="undo" /></button>
+                <button
+                  type="button"
+                  className="map-fab primary"
+                  aria-label="Finish the shape"
+                  title="Finish the shape"
+                  onClick={() => mapEditorRef.current?.finishDrawing()}
+                ><ToolIcon name="apply" /></button>
+              </div>
+            )}
+            {canEditProfile && untypedCount > 0 && !drawMode && !polygonOperation && !splitNucleusMode &&
+              !lassoMode && !fillEmptyRegionType && !expandToGapMode && !vertexDeleteMode && (
+              <div className="map-fab-group">
+                <button
+                  type="button"
+                  className="map-fab map-fab-pill"
+                  title="Select the next cell without a type"
+                  onClick={() => selectNextUntypedCell(profileDocument!)}
+                ><ToolIcon name="next" />{untypedCount} untyped</button>
+              </div>
+            )}
             {splitNucleusMode && (
               <div className="map-fab-group">
                 <button
@@ -3584,7 +3605,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3619,6 +3640,7 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     intersect: "M8 4a6 6 0 1 0 0 12A6 6 0 1 0 8 4Zm4 0a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z",
     apply: "M4 10.5 8 14.5 16 5.5",
     genes: "M3 16.5h14M5 14V9m3.5 5V4m3.5 10V7m3.5 7v-3",
+    next: "M3 10h12m-4.5-4.5L15 10l-4.5 4.5M17 4v12",
     help: "M10 2.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15ZM7.7 7.8a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.5M10 14.2v.3"
   } as const;
   return (
@@ -3626,6 +3648,20 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
       <path d={paths[name]} fill={name === "select" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
   );
+}
+
+/** Cells and type regions that have neither a primary type nor candidate types. */
+function untypedCellIds(document: GroupDocument): string[] {
+  return document.payload.geojson.features.flatMap((feature) => {
+    const properties = feature.properties ?? {};
+    if (
+      !["Cell", "Type region"].includes(String(properties.annotation_kind)) ||
+      properties.cell_type ||
+      (Array.isArray(properties.cell_type_candidates) && properties.cell_type_candidates.length > 0)
+    ) return [];
+    const identifier = properties.instance_id ?? feature.id;
+    return identifier === null || identifier === undefined ? [] : [String(identifier)];
+  });
 }
 
 interface ToolHelpItem {

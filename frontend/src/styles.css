@@ -2570,6 +2570,37 @@ code,
   }
 }
 
+@media (max-width: 760px) {
+  /* Narrow screens: icon-only tools that wrap; names stay as tooltips and accessible names. */
+  .profile-workbench .map-toolbar {
+    overflow-x: visible;
+  }
+
+  .profile-tools {
+    flex: 1 1 100%;
+    min-width: 0;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+
+  .profile-tool-cluster,
+  .profile-tool-actions {
+    display: contents;
+  }
+
+  .profile-tool-label {
+    display: none;
+  }
+
+  .profile-tools .pt-button {
+    min-width: 38px;
+    justify-content: center;
+    gap: 0;
+    padding-inline: 8px;
+    font-size: 0;
+  }
+}
+
 @media (pointer: coarse) {
   .map-toolbar .pt-button {
     min-height: 40px;

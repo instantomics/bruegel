@@ -2445,7 +2445,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         setPolygonOperation(null); setSplitNucleusMode(false); setFillEmptyRegionType(null); setVertexDeleteMode(false);
                         setOperationError(null);
                       }}
-                    ><ToolIcon name="expand" />Fill</Button>
+                    ><ToolIcon name="grow-to" />Fill</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
                       title="Select at least two cells; merge them while the focused cell keeps its identity and type"
@@ -2505,25 +2505,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area to add to it"
                       onClick={() => toggleProfilePolygonOperation("union")}
-                    ><ToolIcon name="union" />Add</Button>
+                    ><ToolIcon name="add" />Add</Button>
                     <Button
                       active={polygonOperation === "intersection"}
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area whose overlap should be kept"
                       onClick={() => toggleProfilePolygonOperation("intersection")}
-                    ><ToolIcon name="trim" />Intersect</Button>
+                    ><ToolIcon name="intersect" />Intersect</Button>
                     <Button
                       active={polygonOperation === "difference"}
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area to cut out of it"
                       onClick={() => toggleProfilePolygonOperation("difference")}
-                    ><ToolIcon name="subtract" />Cut</Button>
+                    ><ToolIcon name="cut" />Cut</Button>
                     <Button
                       active={vertexDeleteMode}
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then click a vertex to remove it"
                       onClick={toggleProfileVertexDelete}
-                    >Delete vertex</Button>
+                    ><ToolIcon name="vertex" />Delete vertex</Button>
                   </div>
                 </div>
 
@@ -2539,7 +2539,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.deleteSelected();
                       }}
-                    >Delete</Button>
+                    ><ToolIcon name="delete" />Delete</Button>
                     <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
                       <ToolIcon name="undo" />Undo
                     </Button>
@@ -3505,7 +3505,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3531,7 +3531,13 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
     split: "M5 3c5 1 5 13 10 14M3 10h14",
     undo: "M8 5 3.5 9 8 13M4 9h7c3 0 5 1.5 5 5",
-    redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5"
+    redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5",
+    vertex: "M2 15 8 6l9 3M6.5 4h3v3h-3Zm6 7 4 4m0-4-4 4",
+    delete: "M4 5.5h12M8 5.5V3.5h4v2m-6.5 0 1 11h7l1-11M8.5 8.5v5m3-5v5",
+    "grow-to": "M2.5 10h9m-3-3 3 3-3 3M14 3.5h3.5v13H14",
+    add: "M3.5 3.5h13v13h-13Zm6.5 3v7m-3.5-3.5h7",
+    cut: "M3.5 3.5h13v13h-13Zm3 6.5h7",
+    intersect: "M8 4a6 6 0 1 0 0 12A6 6 0 1 0 8 4Zm4 0a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z"
   } as const;
   return (
     <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">

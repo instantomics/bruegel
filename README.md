@@ -256,3 +256,9 @@ image `(x, y)` coordinates. `Annotation` and `PolygonAnnotation` remain aliases
 for source code constructing neutral annotation objects. Existing strict
 `QuPathAnnotation`, `read_qupath_geojson`, and rasterization APIs remain
 available unchanged.
+
+To send an annotator through specific areas, link a project with
+`?regions=x0,y0,x1,y1:label;x0,y0,x1,y1:label`. Boxes are in the same
+full-resolution image pixels as the annotations (y pointing down), labels are
+optional and URL-encoded. The page outlines every box, zooms to the first, and
+steps through them with its region control or the `[` and `]` keys.

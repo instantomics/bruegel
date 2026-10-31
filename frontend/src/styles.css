@@ -1701,6 +1701,54 @@ code,
   }
 }
 
+.review-regions {
+  position: absolute;
+  left: 9px;
+  bottom: 44px;
+  z-index: 6;
+  max-width: min(420px, calc(100% - 140px));
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  background: rgba(255, 255, 255, 0.95);
+  border: 1px solid #e2c84a;
+  border-radius: 22px;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+.review-regions button {
+  width: 34px;
+  height: 34px;
+  flex: 0 0 auto;
+  color: var(--pt-text, #20252b);
+  font: inherit;
+  font-size: 20px;
+  line-height: 1;
+  background: none;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.review-regions button:hover {
+  background: #f3efd8;
+}
+
+.review-regions > span {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: 11px;
+}
+
+.review-regions small {
+  overflow: hidden;
+  color: var(--pt-text-muted, #68717d);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .map-fab-group {
   position: absolute;
   right: 14px;

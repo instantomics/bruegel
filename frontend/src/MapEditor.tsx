@@ -97,6 +97,9 @@ interface MapEditorProps {
   suggestionLabel?: { groupId: string; featureId: string; content: ReactNode } | null;
   // Called with the data-cell-type of a tapped or clicked element in the suggestion label.
   onSuggestionPick?: (cellType: string) => void;
+  // Field-pixel boxes [x0, y0, x1, y1] to review; the view follows the active one.
+  reviewRegions?: Array<[number, number, number, number]>;
+  activeReviewRegion?: number;
   onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
@@ -425,6 +428,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     suggestionHighlight,
     suggestionLabel,
     onSuggestionPick,
+    reviewRegions,
+    activeReviewRegion,
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
@@ -1698,6 +1703,39 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
   }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
+
+  const reviewKey = JSON.stringify(reviewRegions ?? []);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !reviewRegions?.length) return;
+    // Field pixels have y pointing down; the map's y points up.
+    const features = reviewRegions.map(([x0, y0, x1, y1], index) => {
+      const feature = new OlFeature(new OlPolygon([[[x0, -y0], [x1, -y0], [x1, -y1], [x0, -y1], [x0, -y0]]]));
+      feature.set("active", index === activeReviewRegion);
+      return feature;
+    });
+    const source = new VectorSource({ features, wrapX: false });
+    const activeStyle = new Style({ stroke: new Stroke({ color: "#ffd400", width: 3, lineDash: [10, 6] }) });
+    const otherStyle = new Style({ stroke: new Stroke({ color: "rgba(255, 212, 0, 0.55)", width: 1.5, lineDash: [6, 6] }) });
+    const layer = new VectorLayer({ source, zIndex: 40, style: (feature) => feature.get("active") ? activeStyle : otherStyle });
+    map.addLayer(layer);
+    return () => {
+      map.removeLayer(layer);
+      layer.dispose();
+      source.dispose();
+    };
+  }, [reviewKey, activeReviewRegion]);
+
+  useEffect(() => {
+    const region = activeReviewRegion === undefined ? undefined : reviewRegions?.[activeReviewRegion];
+    if (!region) return;
+    const [x0, y0, x1, y1] = region;
+    mapRef.current?.getView().fit([x0, -y1, x1, -y0], {
+      padding: [80, 80, 80, 80],
+      duration: 250,
+      maxZoom: usefulMaxZoom(project)
+    });
+  }, [reviewKey, activeReviewRegion]);
 
   // OpenLayers moves the label element into its overlay container, so React renders into it by portal.
   const [labelElement] = useState(() => {

@@ -354,6 +354,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [assistanceOpen, setAssistanceOpen] = useState(false);
   const [headerOpen, setHeaderOpen] = useState(false);
   const [toolHelp, setToolHelp] = useState<ToolHelpItem[] | null>(null);
+  const [reviewRegions] = useState(() => parseReviewRegions(new URLSearchParams(window.location.search).get("regions")));
+  const [reviewIndex, setReviewIndex] = useState(0);
   // Phones show one side panel at a time as a bottom sheet; null keeps the map at full height.
   const [mobilePanel, setMobilePanel] = useState<"layers" | "inspector" | "table" | null>(null);
   const [nucleusProposalState, setNucleusProposalState] = useState<{
@@ -1195,6 +1197,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       if (isProfile && key === "t" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         setTypeCommand({ candidate: event.shiftKey, digits: "" });
+        return;
+      }
+      if ((event.key === "[" || event.key === "]") && reviewRegions.length > 0 && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        const step = event.key === "]" ? 1 : reviewRegions.length - 1;
+        setReviewIndex((index) => (index + step) % reviewRegions.length);
         return;
       }
       if (isProfile && key === "/") {
@@ -2775,6 +2783,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               suggestionHighlight={suggestedCellType && selection && profileDocument
                 ? { groupId: selection.groupId, featureId: selection.id, color: cellTypeColor(profileDocument.spec, suggestedCellType) }
                 : null}
+              reviewRegions={reviewRegions.map((region) => region.extent)}
+              activeReviewRegion={reviewRegions.length ? reviewIndex : undefined}
               onSuggestionPick={(cellType) => {
                 if (suggestionsEnabled) mapEditorRef.current?.classifySelected(cellType);
               }}
@@ -2856,6 +2866,26 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   title="Select the next cell without a type"
                   onClick={() => selectNextUntypedCell(profileDocument!)}
                 ><ToolIcon name="next" />{untypedCount} untyped</button>
+              </div>
+            )}
+            {reviewRegions.length > 0 && (
+              <div className="review-regions" role="group" aria-label="Regions to review">
+                <button
+                  type="button"
+                  aria-label="Previous region"
+                  title="Previous region ([)"
+                  onClick={() => setReviewIndex((reviewIndex + reviewRegions.length - 1) % reviewRegions.length)}
+                >‹</button>
+                <span>
+                  <strong>{reviewIndex + 1} / {reviewRegions.length}</strong>
+                  {reviewRegions[reviewIndex].label && <small>{reviewRegions[reviewIndex].label}</small>}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Next region"
+                  title="Next region (])"
+                  onClick={() => setReviewIndex((reviewIndex + 1) % reviewRegions.length)}
+                >›</button>
               </div>
             )}
             {splitNucleusMode && (
@@ -3649,6 +3679,23 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
   );
 }
 
+/**
+ * Regions linked through ?regions=x0,y0,x1,y1:label;x0,y0,x1,y1:label in field pixels.
+ * The label is optional; malformed entries are skipped.
+ */
+function parseReviewRegions(value: string | null): Array<{ extent: [number, number, number, number]; label: string }> {
+  return (value ?? "").split(";").flatMap((item) => {
+    const [box, ...label] = item.split(":");
+    const numbers = box.split(",").map((part) => Number(part.trim()));
+    if (numbers.length !== 4 || numbers.some((number) => !Number.isFinite(number))) return [];
+    const [x0, y0, x1, y1] = numbers;
+    return [{
+      extent: [Math.min(x0, x1), Math.min(y0, y1), Math.max(x0, x1), Math.max(y0, y1)],
+      label: label.join(":").trim()
+    }];
+  });
+}
+
 /** Cells and type regions that have neither a primary type nor candidate types. */
 function untypedCellIds(document: GroupDocument): string[] {
   return document.payload.geojson.features.flatMap((feature) => {
@@ -3677,6 +3724,7 @@ const KEYBOARD_HELP: Array<[string, string]> = [
   ["/", "Search cell types"],
   ["L", "Zoom to the selection"],
   ["Esc", "Cancel the active tool, or clear the selection"],
+  ["[ / ]", "Previous or next linked review region"],
   ["Ctrl/Command+Z", "Undo; add Shift to redo"]
 ];
 

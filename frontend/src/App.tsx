@@ -4253,12 +4253,12 @@ function ProfileInspector({
           <output>{drawing.trimWidth ? `${drawing.trimWidth} px` : "Off"}</output>
         </label>
         <label className="profile-drawing-control">
-          <span>Smooth outline within</span>
+          <span>Simplify outline within</span>
           <input
             type="range"
-            aria-label="Smooth outline within, in screen pixels"
+            aria-label="Simplify outline within, in screen pixels"
             min="0"
-            max="4"
+            max="8"
             step="0.5"
             value={drawing.smoothing}
             onChange={(event) => onDrawing({ ...drawing, smoothing: Number(event.target.value) })}

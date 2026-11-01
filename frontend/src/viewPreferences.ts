@@ -328,8 +328,8 @@ export interface DrawingPreferences {
   smoothing: number;
 }
 
-const DRAWING_PREFERENCES_KEY = "bruegel.ui.drawing.v1";
-export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, trimWidth: 4, smoothing: 1 };
+const DRAWING_PREFERENCES_KEY = "bruegel.ui.drawing.v2";
+export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, trimWidth: 4, smoothing: 3 };
 
 function screenDistance(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 20 ? value : fallback;

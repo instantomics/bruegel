@@ -298,6 +298,6 @@ export function cleanDrawnOutline(
   if (!polygon || !(trimWidth > 0)) return polygon;
   const trimmed = largestPolygon(openPolygon(polygon, trimWidth / 2));
   if (!trimmed) return polygon;
-  // The arcs of the opening add many vertices; a quarter of the radius keeps its shape.
-  return simplifyPolygon(trimmed, trimWidth / 8) ?? trimmed;
+  // The opening rounds corners into arcs of many vertices; simplify those away again.
+  return simplifyPolygon(trimmed, Math.max(smoothing, trimWidth / 8)) ?? trimmed;
 }

@@ -3068,3 +3068,15 @@ code,
   color: var(--pt-text-muted, #68717d);
   font-size: 10px;
 }
+
+.message-id {
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  font-family: var(--pt-font-mono, ui-monospace, monospace);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}

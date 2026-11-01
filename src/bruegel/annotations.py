@@ -135,27 +135,26 @@ def normalize_polygon_annotations(
     changed_indices: set[int] = set()
     polygon_groups: dict[object, list[int]] = {}
     for index, feature in enumerate(payload["features"]):
+        context = _feature_context(feature, index)
         if not isinstance(feature, Mapping) or feature.get("type") != "Feature":
-            raise ValueError(f"GeoJSON feature {index} is not a Feature")
+            raise ValueError(f"{context} is not a Feature")
         geometry_payload = feature.get("geometry")
         if not isinstance(geometry_payload, Mapping):
-            raise TypeError(f"GeoJSON feature {index} has no geometry object")
+            raise TypeError(f"{context} has no geometry object")
         try:
             geometry = shape(geometry_payload)
         except (AttributeError, KeyError, TypeError, ValueError, ShapelyError) as error:
-            raise ValueError(f"GeoJSON feature {index} has invalid geometry") from error
+            raise ValueError(f"{context} has invalid geometry") from error
         if not isinstance(geometry, (Polygon, MultiPolygon)):
             features.append(dict(feature))
             continue
-        _validate_geometry(geometry, f"GeoJSON feature {index}", geometry_types=("polygon",))
+        _validate_geometry(geometry, context, geometry_types=("polygon",))
         clipped = geometry if clipping_box.covers(geometry) else geometry.intersection(clipping_box)
         polygons = _polygon_parts(clipped)
         if not polygons:
-            raise ValueError(f"GeoJSON feature {index} lies outside the normalization extent")
+            raise ValueError(f"{context} lies outside the normalization extent")
         normalized = max(polygons, key=lambda polygon: (polygon.area, polygon.wkb))
-        _validate_geometry(
-            normalized, f"Normalized GeoJSON feature {index}", geometry_types=("polygon",)
-        )
+        _validate_geometry(normalized, f"Normalized {context}", geometry_types=("polygon",))
         if not isinstance(geometry, Polygon) or not geometry.equals(normalized):
             changed_indices.add(index)
         features.append({**feature, "geometry": mapping(normalized)})
@@ -166,6 +165,7 @@ def normalize_polygon_annotations(
 
     for indices in polygon_groups.values():
         occupied: list[Polygon] = []
+        occupied_ids: list[str] = []
         for index in sorted(
             indices,
             key=lambda item: (
@@ -178,19 +178,27 @@ def normalize_polygon_annotations(
                 overlap = union_all(occupied)
                 if polygon.intersection(overlap).area > 1e-9:
                     polygons = _polygon_parts(polygon.difference(overlap))
+                    context = _feature_context(features[index], index)
                     if not polygons:
+                        covering = [
+                            identifier
+                            for other, identifier in zip(occupied, occupied_ids, strict=True)
+                            if other.intersection(polygon).area > 1e-9
+                        ]
                         raise ValueError(
-                            f"GeoJSON feature {index} is fully covered by a larger same-kind polygon"
+                            f"{context} is fully covered by larger same-kind polygons: "
+                            + ", ".join(covering)
                         )
                     polygon = max(polygons, key=lambda item: (item.area, item.wkb))
                     _validate_geometry(
                         polygon,
-                        f"Overlap-normalized GeoJSON feature {index}",
+                        f"Overlap-normalized {context}",
                         geometry_types=("polygon",),
                     )
                     features[index] = {**features[index], "geometry": mapping(polygon)}
                     changed_indices.add(index)
             occupied.append(polygon)
+            occupied_ids.append(_feature_identifier(features[index], index))
 
     return PolygonNormalizationResult(
         geojson={**payload, "features": features},
@@ -209,6 +217,15 @@ def _polygon_parts(geometry: Any) -> list[Polygon]:
         for polygon in ([part] if isinstance(part, Polygon) else list(getattr(part, "geoms", ())))
         if isinstance(polygon, Polygon) and polygon.area > 0
     ]
+
+
+def _feature_context(feature: Any, index: int) -> str:
+    """Name a feature in messages by its ID, which annotators can find, not its file position."""
+    if isinstance(feature, Mapping):
+        identifier = _feature_identifier(feature, index)
+        if identifier != f"feature-{index}":
+            return f"GeoJSON feature {identifier}"
+    return f"GeoJSON feature at position {index}"
 
 
 def _feature_identifier(feature: Mapping[str, Any], index: int) -> str:
@@ -261,34 +278,31 @@ def validate_annotations_geojson(
     annotations = []
     seen_ids: set[str] = set()
     for index, feature in enumerate(features):
+        context = _feature_context(feature, index)
         if not isinstance(feature, Mapping) or feature.get("type") != "Feature":
-            raise ValueError(f"GeoJSON feature {index} is not a Feature")
+            raise ValueError(f"{context} is not a Feature")
         raw_properties = feature.get("properties", {})
         if not isinstance(raw_properties, Mapping):
-            raise ValueError(f"GeoJSON feature {index} properties must be an object")
+            raise ValueError(f"{context} properties must be an object")
         properties = _flatten_compatible_properties(raw_properties)
         instance_id = properties.pop("instance_id", feature.get("id", None))
         if not isinstance(instance_id, str) or not instance_id.strip():
-            raise ValueError(f"GeoJSON feature {index} has no non-empty instance_id")
+            raise ValueError(f"{context} has no non-empty instance_id")
         if instance_id in seen_ids:
             raise ValueError(f"Duplicate annotation instance_id: {instance_id}")
         seen_ids.add(instance_id)
 
         geometry_payload = feature.get("geometry")
         if not isinstance(geometry_payload, Mapping):
-            raise ValueError(f"GeoJSON feature {index} has no geometry object")
+            raise ValueError(f"{context} has no geometry object")
         geometry = shape(geometry_payload)
-        _validate_geometry(
-            geometry,
-            f"GeoJSON feature {index}",
-            geometry_types=allowed_geometry_types,
-        )
+        _validate_geometry(geometry, context, geometry_types=allowed_geometry_types)
         _validate_properties(
             properties,
             schema,
             fixed,
             require_complete=require_complete,
-            context=f"GeoJSON feature {index}",
+            context=context,
         )
         annotations.append(VectorAnnotation(geometry, instance_id, properties))
     return tuple(annotations)

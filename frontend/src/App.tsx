@@ -1522,6 +1522,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
 
+  function documentContaining(id: string): GroupDocument | undefined {
+    return documents?.find((item) => item.payload.geojson.features.some(
+      (feature) => String(feature.properties?.instance_id ?? feature.id) === id
+    ));
+  }
+
+  function showAnnotation(id: string): void {
+    const document = documentContaining(id);
+    if (!document) return;
+    cancelActiveTool();
+    setActiveGroupId(document.spec.group_id);
+    mapEditorRef.current?.selectFeature(document.spec.group_id, id);
+  }
+
   function selectNextUntypedCell(document: GroupDocument): void {
     const ids = untypedCellIds(document);
     if (ids.length === 0) return;
@@ -2114,7 +2128,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             <div className="issue conflict" key={document.spec.group_id}>
               <div>
                 <strong>Revision conflict in {document.spec.label}</strong>
-                <span>{document.error}</span>
+                <span><MessageWithIds text={document.error ?? ""} onShow={showAnnotation} isKnown={(id) => Boolean(documentContaining(id))} /></span>
               </div>
               <div className="issue-actions">
                 <Button onClick={() => useServerVersion(document)}>Discard mine; use server</Button>
@@ -2126,7 +2140,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             <div className="issue error" key={document.spec.group_id}>
               <div>
                 <strong>Could not save {document.spec.label}</strong>
-                <span>{document.error}</span>
+                <span><MessageWithIds text={document.error ?? ""} onShow={showAnnotation} isKnown={(id) => Boolean(documentContaining(id))} /></span>
               </div>
               <Button onClick={() => setDocuments((items) => items?.map((item) => item.spec.group_id === document.spec.group_id ? { ...item, status: "dirty" } : item) ?? null)}>
                 Retry save
@@ -2758,7 +2772,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </>
             )}
           </div>
-          {operationError && <div className="operation-error" role="alert">{operationError}</div>}
+          {operationError && <div className="operation-error" role="alert"><MessageWithIds text={operationError} onShow={showAnnotation} isKnown={(id) => Boolean(documentContaining(id))} /></div>}
           <div className="map-frame">
             <MapEditor
               onDepthLoadingChange={setDepthLoading}
@@ -3129,7 +3143,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   )}
                   {normalizationState?.groupId === activeDocument.spec.group_id && (
                     <div className={normalizationState.error ? "normalize-message error-text" : "normalize-message"} role="status">
-                      {normalizationState.message}
+                      <MessageWithIds text={normalizationState.message} onShow={showAnnotation} isKnown={(id) => Boolean(documentContaining(id))} />
                     </div>
                   )}
                 </div>
@@ -3685,6 +3699,23 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
       <path d={paths[name]} fill={name === "select" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
     </svg>
+  );
+}
+
+/** Messages name annotations by ID; each ID of an existing annotation becomes a button that shows it. */
+function MessageWithIds({ text, onShow, isKnown }: {
+  text: string;
+  onShow: (id: string) => void;
+  isKnown: (id: string) => boolean;
+}) {
+  return (
+    <>
+      {text.split(/(annotation-[0-9A-Za-z]+)/g).map((part, index) => index % 2 === 1 && isKnown(part) ? (
+        <button key={index} type="button" className="message-id" title="Show this annotation" onClick={() => onShow(part)}>
+          {part}
+        </button>
+      ) : part)}
+    </>
   );
 }
 

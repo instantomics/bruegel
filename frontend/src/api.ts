@@ -1,4 +1,4 @@
-import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
+import type { Feature, FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 import type {
   AnnotationRegion,
   CellTranscriptDensityResponse,
@@ -322,6 +322,33 @@ export async function putGroup(
   const payload = await readResponse<Pick<GroupPayload, "group_id" | "revision" | "geojson" | "diagnostics">>(response);
   const etag = response.headers.get("ETag")?.replace(/^W\//, "").replace(/^"|"$/g, "");
   return { ...payload, revision: payload.revision ?? etag ?? revision };
+}
+
+export interface GroupChangesResult {
+  group_id: string;
+  revision: string;
+  changed: Feature<Geometry, GeoJsonProperties>[];
+  deleted: string[];
+  diagnostics: GroupPayload["diagnostics"];
+}
+
+export async function patchGroup(
+  url: string,
+  revision: string,
+  csrfToken: string,
+  changes: { upsert: Feature<Geometry, GeoJsonProperties>[]; delete: string[] }
+): Promise<GroupChangesResult> {
+  const response = await fetch(url, {
+    method: "PATCH",
+    headers: {
+      Accept: "application/json",
+      "Content-Type": "application/json",
+      "If-Match": revision,
+      "X-Bruegel-CSRF": csrfToken
+    },
+    body: JSON.stringify(changes)
+  });
+  return readResponse<GroupChangesResult>(response);
 }
 
 export async function acceptNucleusProposals(

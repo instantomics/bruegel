@@ -14,6 +14,7 @@ import {
   getTypeAreaComparison,
   importGeneratedInitial,
   normalizeGroupPolygons,
+  patchGroup,
   putGroup,
   restartServer,
   searchExpressionFeatures,
@@ -52,6 +53,7 @@ import {
   type RasterStack
 } from "./rasterStacks";
 import { savedGroupNeedsRehydration } from "./saveSemantics";
+import { applyGroupChanges, groupChanges, ServerCopies } from "./groupChanges";
 import { robustDensityMaximum } from "./cellViewSemantics";
 import {
   loadProfileViewPreferences,
@@ -386,6 +388,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const cellTypeSearchRef = useRef<HTMLInputElement>(null);
   const historiesRef = useRef<Record<string, GroupHistory>>({});
   const savingGroupIdsRef = useRef(new Set<string>());
+  const serverCopiesRef = useRef(new ServerCopies());
   documentsRef.current = documents;
   const selection = project?.annotation_profile
     ? selections.find((item) => item.focused) ?? (selections.length === 1 ? selections[0] : null)
@@ -748,13 +751,26 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ) ?? null
     );
     try {
-      const result = await putGroup(
-        current.spec.url,
-        current.payload.revision,
-        project.csrf_token,
-        current.payload.geojson
-      );
+      // Send only the shapes that differ from the server copy this revision names.
+      const base = serverCopiesRef.current.get(groupId, current.payload.revision);
+      const result = base
+        ? await patchGroup(
+            current.spec.url,
+            current.payload.revision,
+            project.csrf_token,
+            groupChanges(base, current.payload.geojson)
+          ).then((changes) => ({
+            ...changes,
+            geojson: applyGroupChanges(base, changes.changed, changes.deleted)
+          }))
+        : await putGroup(
+            current.spec.url,
+            current.payload.revision,
+            project.csrf_token,
+            current.payload.geojson
+          );
       const revision = result.revision;
+      serverCopiesRef.current.remember(groupId, revision, result.geojson);
       const latest = documentsRef.current?.find((item) => item.spec.group_id === groupId);
       if (
         latest && savedGroupNeedsRehydration(
@@ -794,12 +810,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       }
     } finally {
       savingGroupIdsRef.current.delete(groupId);
-      window.setTimeout(() => {
-        const pending = documentsRef.current?.find((item) => item.spec.group_id === groupId);
-        if (pending?.status === "dirty") void saveGroup(groupId);
-      }, 0);
     }
   }
+
+  useEffect(() => {
+    for (const document of documents ?? []) {
+      if (document.status === "clean") {
+        serverCopiesRef.current.remember(document.spec.group_id, document.payload.revision, document.payload.geojson);
+      }
+      if (document.conflict) {
+        serverCopiesRef.current.remember(document.spec.group_id, document.conflict.revision, document.conflict.geojson);
+      }
+    }
+  }, [documents]);
 
   useEffect(() => {
     if (!documents) return;

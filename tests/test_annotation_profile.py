@@ -816,3 +816,57 @@ def test_noop_proposal_acceptance_does_not_create_a_draft(tmp_path: Path):
     assert response.json()["added"] == 0
     assert not (root / "output/profile/draft.geojson").exists()
     assert client.get(url).json()["origin"] == "empty"
+
+
+def test_change_saves_apply_by_id_and_return_every_feature_the_server_changed(tmp_path: Path):
+    _write_profile_project(tmp_path)
+    client = TestClient(create_annotation_app([tmp_path]))
+    url = "/api/v1/annotations/profile/groups/annotations"
+    csrf = client.get("/api/v1/annotations/profile").json()["csrf_token"]
+    annotations = [
+        _annotation("cell", "Cell", _polygon(0, 0, 10, 10), cell_type="Alpha"),
+        _annotation("nucleus", "Nucleus", _polygon(3, 3, 6, 6), cell_type="Alpha"),
+        _annotation("other", "Cell", _polygon(11, 11, 15, 15), cell_type="Alpha"),
+    ]
+    saved = client.put(
+        url,
+        json={
+            "geojson": {"type": "FeatureCollection", "features": [_feature(a) for a in annotations]}
+        },
+        headers={"If-Match": client.get(url).json()["revision"], "X-Bruegel-CSRF": csrf},
+    ).json()
+    cell = next(item for item in saved["geojson"]["features"] if item["id"] == "cell")
+    retyped = {**cell, "properties": {**cell["properties"], "cell_type": "Beta"}}
+
+    changed = client.patch(
+        url,
+        json={"upsert": [retyped], "delete": ["other"]},
+        headers={"If-Match": saved["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert changed.status_code == 200
+    body = changed.json()
+    # The paired nucleus follows its cell's new type, so the reply includes it.
+    assert [item["id"] for item in body["changed"]] == ["cell", "nucleus"]
+    assert body["changed"][1]["properties"]["cell_type"] == "Beta"
+    assert body["deleted"] == ["other"]
+    # A fresh server reading the file agrees on the revision the save reported.
+    assert (
+        TestClient(create_annotation_app([tmp_path])).get(url).json()["revision"]
+        == body["revision"]
+    )
+
+    stale = client.patch(
+        url,
+        json={"upsert": [retyped]},
+        headers={"If-Match": saved["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert stale.status_code == 412
+    invalid = client.patch(
+        url,
+        json={
+            "upsert": [{**cell, "properties": {**cell["properties"], "annotation_kind": "Bogus"}}]
+        },
+        headers={"If-Match": body["revision"], "X-Bruegel-CSRF": csrf},
+    )
+    assert invalid.status_code == 422
+    assert "'cell'" in invalid.json()["error"]["message"]

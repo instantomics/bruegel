@@ -12,7 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
@@ -340,6 +340,11 @@ class GroupPutRequest(ApiModel):
     geojson: dict[str, Any]
 
 
+class GroupChangesRequest(ApiModel):
+    upsert: list[dict[str, Any]] = Field(default_factory=list)
+    delete: list[Annotated[str, Field(min_length=1)]] = Field(default_factory=list)
+
+
 class AnnotationDiagnostic(ApiModel):
     code: Literal["multiple_containing_cells"]
     nucleus_id: str
@@ -363,6 +368,16 @@ class GroupWriteResponse(ApiModel):
     group_id: str
     revision: str
     geojson: dict[str, Any]
+    diagnostics: list[AnnotationDiagnostic]
+
+
+class GroupChangesResponse(ApiModel):
+    """The saved revision and every feature it added, changed or removed, sorted by ID."""
+
+    group_id: str
+    revision: str
+    changed: list[dict[str, Any]]
+    deleted: list[str]
     diagnostics: list[AnnotationDiagnostic]
 
 
@@ -444,6 +459,10 @@ class _ExpressionCache:
 class FilesystemGroupStore:
     """Bruegel-owned, optimistic and project-locked GeoJSON persistence."""
 
+    def __init__(self) -> None:
+        # Normalized group files, reused while the file and its group config are unchanged.
+        self._normalized_files: dict[Path, tuple[tuple[int, ...], Any, _CurrentGroup]] = {}
+
     def current(self, project: AnnotationProject, group: ResolvedVectorGroup) -> _CurrentGroup:
         for origin, path in (
             ("draft", group.draft_path),
@@ -453,14 +472,20 @@ class FilesystemGroupStore:
             if path is not None:
                 _assert_runtime_path(project, path)
             if path is not None and path.is_file():
+                stamp = _file_stamp(path)
+                cached = self._normalized_files.get(path)
+                if cached is not None and cached[0] == stamp and cached[1] == group:
+                    return replace(cached[2], origin=origin)
                 payload = _read_json_object(path)
                 normalized = self._normalize(project, group, payload, require_complete=False)
-                return _CurrentGroup(
+                current = _CurrentGroup(
                     normalized.payload,
                     origin,
                     canonical_revision(normalized.payload),
                     normalized.diagnostics,
                 )
+                self._normalized_files[path] = (stamp, group, current)
+                return current
         normalized = self._normalize(project, group, EMPTY_GEOJSON, require_complete=False)
         return _CurrentGroup(
             normalized.payload,
@@ -485,21 +510,88 @@ class FilesystemGroupStore:
         with self._project_lock(project):
             current = self.current(project, group)
             self._check_revision(group, expected_revision, current.revision)
-            try:
-                normalized = self._normalize(project, group, payload, require_complete=False)
-                _assert_runtime_path(project, group.draft_path)
-                write_annotations_geojson(
-                    normalized.annotations,
-                    group.draft_path,
-                    fields=group.fields,
-                    fixed_properties=group.config.fixed_properties,
-                    require_complete=False,
-                    geometry_types=group.config.geometry_types,
+            return self._write_draft(project, group, payload)
+
+    def apply_changes(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        upsert: list[dict[str, Any]],
+        delete: list[str],
+        expected_revision: str,
+    ) -> tuple[_CurrentGroup, list[dict[str, Any]], list[str]]:
+        """Save added, changed and removed features by ID; return the resulting feature delta."""
+
+        if not group.config.editable or group.draft_path is None:
+            raise BackendError(
+                "annotation_group_read_only",
+                f"Annotation group {group.config.group_id!r} is read-only.",
+                status_code=409,
+            )
+        with self._project_lock(project):
+            current = self.current(project, group)
+            self._check_revision(group, expected_revision, current.revision)
+            features = {feature["id"]: feature for feature in current.payload["features"]}
+            previous = dict(features)
+            unknown = [identifier for identifier in delete if identifier not in features]
+            if unknown:
+                raise BackendError(
+                    "annotation_invalid",
+                    f"Cannot remove unknown annotations: {', '.join(map(repr, unknown))}",
+                    status_code=422,
                 )
-            except (TypeError, ValueError, OSError) as error:
-                raise BackendError("annotation_invalid", str(error), status_code=422) from error
-            saved = self.current(project, group)
-            return _CurrentGroup(saved.payload, "draft", saved.revision, saved.diagnostics)
+            for identifier in delete:
+                del features[identifier]
+            for index, feature in enumerate(upsert):
+                properties = feature.get("properties")
+                identifier = feature.get("id")
+                if identifier is None and isinstance(properties, dict):
+                    identifier = properties.get("instance_id")
+                if not isinstance(identifier, str) or not identifier.strip():
+                    raise BackendError(
+                        "annotation_invalid",
+                        f"Changed feature {index} has no non-empty instance_id",
+                        status_code=422,
+                    )
+                features[identifier] = feature
+            saved = self._write_draft(
+                project, group, {**current.payload, "features": list(features.values())}
+            )
+            changed = [
+                feature
+                for feature in saved.payload["features"]
+                if previous.get(feature["id"]) != feature
+            ]
+            kept = {feature["id"] for feature in saved.payload["features"]}
+            removed = [identifier for identifier in previous if identifier not in kept]
+            return saved, changed, removed
+
+    def _write_draft(
+        self, project: AnnotationProject, group: ResolvedVectorGroup, payload: dict[str, Any]
+    ) -> _CurrentGroup:
+        assert group.draft_path is not None
+        try:
+            normalized = self._normalize(project, group, payload, require_complete=False)
+            _assert_runtime_path(project, group.draft_path)
+            write_annotations_geojson(
+                normalized.annotations,
+                group.draft_path,
+                fields=group.fields,
+                fixed_properties=group.config.fixed_properties,
+                require_complete=False,
+                geometry_types=group.config.geometry_types,
+            )
+        except (TypeError, ValueError, OSError) as error:
+            raise BackendError("annotation_invalid", str(error), status_code=422) from error
+        # Normalizing is idempotent, so the written file reads back as this payload.
+        saved = _CurrentGroup(
+            normalized.payload,
+            "draft",
+            canonical_revision(normalized.payload),
+            normalized.diagnostics,
+        )
+        self._normalized_files[group.draft_path] = (_file_stamp(group.draft_path), group, saved)
+        return saved
 
     def normalize_polygons(
         self,
@@ -995,6 +1087,11 @@ class FilesystemGroupStore:
             os.close(descriptor)
 
 
+def _file_stamp(path: Path) -> tuple[int, ...]:
+    status = path.stat()
+    return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
+
+
 def canonical_revision(payload: dict[str, Any]) -> str:
     canonical = json.dumps(
         payload,
@@ -1299,6 +1396,33 @@ def create_annotation_app(
             group_id=group_id,
             revision=saved.revision,
             geojson=saved.payload,
+            diagnostics=_diagnostic_descriptors(saved.diagnostics),
+        )
+        return JSONResponse(
+            payload.model_dump(mode="json"),
+            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
+        )
+
+    @app.patch(
+        "/api/v1/annotations/{project_id}/groups/{group_id}",
+        response_model=GroupChangesResponse,
+    )
+    def patch_group(
+        project_id: str,
+        group_id: str,
+        body: GroupChangesRequest,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        project = _project(catalog, project_id)
+        group = _group(project, group_id)
+        saved, changed, deleted = store.apply_changes(
+            project, group, body.upsert, body.delete, _expected_revision(if_match)
+        )
+        payload = GroupChangesResponse(
+            group_id=group_id,
+            revision=saved.revision,
+            changed=changed,
+            deleted=deleted,
             diagnostics=_diagnostic_descriptors(saved.diagnostics),
         )
         return JSONResponse(

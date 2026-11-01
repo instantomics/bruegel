@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Literal
 
+from shapely import STRtree
 from shapely.geometry import MultiPolygon, Polygon
 
 from .annotations import VectorAnnotation
@@ -60,6 +61,8 @@ def reconcile_cell_nucleus_annotations(
     items = tuple(annotations)
     _validate_unique_polygon_annotations(items)
     cells = tuple(item for item in items if item.properties.get("annotation_kind") == "Cell")
+    # Only cells whose bounding boxes touch a nucleus can overlap it.
+    cell_index = STRtree([cell.geometry for cell in cells])
     reconciled: list[VectorAnnotation] = []
     diagnostics: list[CellNucleusDiagnostic] = []
 
@@ -71,7 +74,10 @@ def reconcile_cell_nucleus_annotations(
             properties["empty_region_type"] = None
         elif kind == "Nucleus":
             properties["empty_region_type"] = None
-            overlaps = tuple((_nucleus_cell_overlap(cell, annotation), cell) for cell in cells)
+            overlaps = tuple(
+                (_nucleus_cell_overlap(cells[index], annotation), cells[index])
+                for index in cell_index.query(annotation.geometry)
+            )
             containing = sorted(
                 (item for item in overlaps if item[0] >= _MIN_NUCLEUS_CELL_OVERLAP),
                 key=lambda item: (-item[0], item[1].geometry.area, item[1].instance_id),

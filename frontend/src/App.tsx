@@ -2537,6 +2537,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       }}
                     ><ToolIcon name="split" />Split</Button>
                     <Button
+                      disabled={!(canEditProfile && selectedEditableNucleus && selection?.groupId === profileDocument?.spec.group_id)}
+                      title="Select one nucleus that lies across several cells; cut it along the cell boundaries so each cell gets its own piece as its nucleus"
+                      onClick={() => {
+                        cancelActiveTool();
+                        mapEditorRef.current?.splitFocusedNucleusByCells();
+                      }}
+                    ><ToolIcon name="split" />By cells</Button>
+                    <Button
                       active={polygonOperation === "union"}
                       disabled={!selectedEditablePolygon}
                       title="Select one editable polygon, then draw an area to add to it"

@@ -115,6 +115,7 @@ export interface MapEditorHandle {
   finishDrawing: () => void;
   removeLastDrawPoint: () => void;
   combineSelectedCells: (operation: "union" | "difference") => void;
+  splitFocusedNucleusByCells: () => void;
   createCellFromFocusedNucleus: () => void;
   includeSelectedNuclei: () => void;
   expandFocusedCell: () => void;
@@ -930,6 +931,65 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       } catch (error) {
         onOperationErrorRef.current(
           error instanceof Error ? error.message : "The selected cell operation failed."
+        );
+      }
+    },
+    splitFocusedNucleusByCells() {
+      if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
+      const groupId = profileGroupId;
+      const source = sourcesRef.current.get(groupId);
+      const nucleus = focusedFeatureRef.current;
+      const geometry = nucleus?.getGeometry();
+      const nucleusCoordinates = geometry ? polygonCoordinates(geometry) : null;
+      if (
+        !source ||
+        !nucleus ||
+        !geometry ||
+        !nucleusCoordinates ||
+        nucleus.get("_bruegel_group") !== groupId ||
+        nucleus.get("annotation_kind") !== "Nucleus"
+      ) {
+        onOperationErrorRef.current("Focus an editable nucleus that lies across several cells.");
+        return;
+      }
+      try {
+        // One piece per overlapping cell; any part outside every cell belongs to no cell and is dropped.
+        const pieces = source.getFeatures().flatMap((cell) => {
+          const cellGeometry = cell.getGeometry();
+          if (
+            cell.get("annotation_kind") !== "Cell" ||
+            !cellGeometry ||
+            !intersects(cellGeometry.getExtent(), geometry.getExtent())
+          ) return [];
+          const cellCoordinates = polygonCoordinates(cellGeometry);
+          const piece = cellCoordinates ? clipPolygons("intersection", nucleusCoordinates, cellCoordinates) : [];
+          return piece.length > 0 ? [piece] : [];
+        });
+        if (pieces.length < 2) {
+          onOperationErrorRef.current("This nucleus does not lie across two or more cells.");
+          return;
+        }
+        const properties = normalizeProperties(nucleus);
+        source.removeFeature(nucleus);
+        const replacements = pieces.map((piece) => {
+          const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
+          const replacement = new OlFeature<Geometry>({
+            geometry: piece.length === 1
+              ? new OlPolygon(piece[0] as number[][][])
+              : new OlMultiPolygon(piece as number[][][][])
+          });
+          replacement.setProperties({ ...structuredClone(properties), instance_id: identifier });
+          replacement.setId(identifier);
+          replacement.set("_bruegel_group", groupId, true);
+          return replacement;
+        });
+        source.addFeatures(replacements);
+        emitGroup(groupId);
+        setSelectedFeatures(replacements, replacements[0]);
+        onOperationErrorRef.current(null);
+      } catch (error) {
+        onOperationErrorRef.current(
+          error instanceof Error ? error.message : "The nucleus could not be split by cells."
         );
       }
     },

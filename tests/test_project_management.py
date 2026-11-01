@@ -91,13 +91,13 @@ def test_typed_assignment_validation(
             "assignments": {"sample": {"labels": {"kind": value}}},
         }
     )
-    store = ProjectMetadataStore(tmp_path / "metadata.json", {"sample"})
+    store = ProjectMetadataStore(tmp_path / "metadata.json", lambda: {"sample"})
     with pytest.raises(ValueError, match=message):
         store.replace(payload, store.current("token").revision, "token")
 
 
 def test_definition_and_project_references_are_validated(tmp_path: Path) -> None:
-    store = ProjectMetadataStore(tmp_path / "metadata.json", {"sample"})
+    store = ProjectMetadataStore(tmp_path / "metadata.json", lambda: {"sample"})
     revision = store.current("token").revision
 
     unknown_collection = _payload(
@@ -121,7 +121,7 @@ def test_definition_and_project_references_are_validated(tmp_path: Path) -> None
 
 def test_dormant_project_metadata_survives_subset_updates(tmp_path: Path) -> None:
     path = tmp_path / "metadata.json"
-    full_store = ProjectMetadataStore(path, {"a", "b"})
+    full_store = ProjectMetadataStore(path, lambda: {"a", "b"})
     initial = full_store.current("token")
     first = ProjectManagementPutRequest.model_validate(
         _payload(
@@ -139,7 +139,7 @@ def test_dormant_project_metadata_survives_subset_updates(tmp_path: Path) -> Non
     )
     full_store.replace(first, initial.revision, "token")
 
-    subset_store = ProjectMetadataStore(path, {"a"})
+    subset_store = ProjectMetadataStore(path, lambda: {"a"})
     subset = subset_store.current("token")
     assert subset.assignments["b"].labels == {"status": "Blocked", "reviewed": True}
     update_data = subset.model_dump(exclude={"revision", "csrf_token"})
@@ -156,7 +156,7 @@ def test_dormant_project_metadata_survives_subset_updates(tmp_path: Path) -> Non
             ProjectManagementPutRequest.model_validate(unknown_data), updated.revision, "token"
         )
 
-    restored = ProjectMetadataStore(path, {"a", "b"}).current("token")
+    restored = ProjectMetadataStore(path, lambda: {"a", "b"}).current("token")
     assert restored.assignments["a"].labels["score"] == 3.5
     assert restored.assignments["b"].labels == {"status": "Blocked", "reviewed": True}
 

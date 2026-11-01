@@ -304,7 +304,7 @@ def test_transcript_limit_is_checked_before_converting_large_string_input(
 
 def test_marker_store_persists_atomically_and_rejects_stale_revisions(tmp_path: Path) -> None:
     path = tmp_path / "config" / "marker_panels.json"
-    store = MarkerPanelStore(path, {"sample"})
+    store = MarkerPanelStore(path, lambda: {"sample"})
     initial = store.current("csrf")
     update = MarkerPanelLibraryUpdate(
         panels=[MarkerPanel(id="panel", name="Panel")], assignments={"sample": "panel"}
@@ -312,7 +312,7 @@ def test_marker_store_persists_atomically_and_rejects_stale_revisions(tmp_path: 
     saved = store.replace(update, initial.revision, "csrf")
 
     assert path.is_file()
-    assert MarkerPanelStore(path, {"sample"}).current("other").panels == update.panels
+    assert MarkerPanelStore(path, lambda: {"sample"}).current("other").panels == update.panels
     with pytest.raises(AnnotationAssistanceError) as caught:
         store.replace(MarkerPanelLibraryUpdate(), initial.revision, "csrf")
     assert caught.value.status_code == 412
@@ -322,7 +322,7 @@ def test_marker_store_persists_atomically_and_rejects_stale_revisions(tmp_path: 
 def test_dormant_marker_assignment_survives_subset_updates(tmp_path: Path) -> None:
     path = tmp_path / "marker_panels.json"
     panel = MarkerPanel(id="base", name="Base")
-    full_store = MarkerPanelStore(path, {"a", "b"})
+    full_store = MarkerPanelStore(path, lambda: {"a", "b"})
     initial = full_store.current("csrf")
     full_store.replace(
         MarkerPanelLibraryUpdate(
@@ -333,7 +333,7 @@ def test_dormant_marker_assignment_survives_subset_updates(tmp_path: Path) -> No
         "csrf",
     )
 
-    subset_store = MarkerPanelStore(path, {"a"})
+    subset_store = MarkerPanelStore(path, lambda: {"a"})
     subset = subset_store.current("csrf")
     assert subset.assignments == {"a": "base", "b": "base"}
     alternative = MarkerPanel(id="alternative", name="Alternative")
@@ -357,7 +357,7 @@ def test_dormant_marker_assignment_survives_subset_updates(tmp_path: Path) -> No
             "csrf",
         )
 
-    restored = MarkerPanelStore(path, {"a", "b"}).current("csrf")
+    restored = MarkerPanelStore(path, lambda: {"a", "b"}).current("csrf")
     assert restored.assignments == {"a": "alternative", "b": "base"}
 
 
@@ -514,7 +514,8 @@ def test_routes_replace_library_and_analyze_current_unsaved_geojson(
         "entries": [{"cell_type": "Beta", "positive_genes": ["A"]}],
     }
     request = {
-        "group_id": "annotations", "geojson": document,
+        "group_id": "annotations",
+        "geojson": document,
         "current_view_panel": inline_panel,
     }
     current = client.post("/api/v1/annotations/sample/assistance", json=request)
@@ -523,7 +524,10 @@ def test_routes_replace_library_and_analyze_current_unsaved_geojson(
     assert current.json()["provenance"]["panel_source"] == "current_view"
     revision = current.json()["panel_revision"]
     assert revision != before_library["revision"]
-    assert client.post("/api/v1/annotations/sample/assistance", json=request).json()["panel_revision"] == revision
+    assert (
+        client.post("/api/v1/annotations/sample/assistance", json=request).json()["panel_revision"]
+        == revision
+    )
     inline_panel["entries"][0]["positive_genes"] = ["B"]
     changed = client.post("/api/v1/annotations/sample/assistance", json=request)
     assert changed.json()["panel_revision"] != revision

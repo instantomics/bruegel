@@ -473,21 +473,49 @@ class AnnotationProject:
 
 
 class ProjectCatalog:
-    def __init__(self, projects: list[AnnotationProject]) -> None:
-        self._projects = {project.project_id: project for project in projects}
+    """Projects by ID; a catalog with discovery roots follows later manifest changes."""
+
+    def __init__(self, projects: list[AnnotationProject], roots: list[str | Path] = ()) -> None:
+        self._roots = list(roots)
+        self._set(projects)
+
+    def _set(self, projects: list[AnnotationProject]) -> None:
+        stamps = {
+            project.manifest_path: _manifest_stamp(project.manifest_path) for project in projects
+        }
+        self._state = ({project.project_id: project for project in projects}, stamps)
+
+    def refresh(self) -> None:
+        """Rediscover manifests under the roots, picking up added, changed and removed projects."""
+        if self._roots:
+            self._set(_discover_projects(self._roots))
 
     def __iter__(self):
-        return iter(self._projects.values())
+        return iter(self._state[0].values())
 
     def __len__(self) -> int:
-        return len(self._projects)
+        return len(self._state[0])
 
     def get(self, project_id: str) -> AnnotationProject:
-        try:
-            project = self._projects[project_id]
-        except KeyError as error:
-            raise KeyError(project_id) from error
+        projects, stamps = self._state
+        project = projects.get(project_id)
+        if self._roots and (
+            project is None
+            or _manifest_stamp(project.manifest_path) != stamps[project.manifest_path]
+        ):
+            self.refresh()
+            project = self._state[0].get(project_id)
+        if project is None:
+            raise KeyError(project_id)
         return with_imported_groups(project)
+
+
+def _manifest_stamp(path: Path) -> tuple[int, int] | None:
+    try:
+        status = path.stat()
+    except FileNotFoundError:
+        return None
+    return status.st_mtime_ns, status.st_size
 
 
 def with_imported_groups(project: AnnotationProject) -> AnnotationProject:
@@ -513,6 +541,24 @@ def with_imported_groups(project: AnnotationProject) -> AnnotationProject:
 def discover_annotation_projects(roots: list[str | Path]) -> ProjectCatalog:
     """Recursively discover and fully validate Bruegel v1 manifests."""
 
+    return ProjectCatalog(_discover_projects(roots), roots)
+
+
+def _manifest_paths(root: Path) -> list[Path]:
+    """`bruegel.toml` files below root, skipping hidden, cache and package directories."""
+    found = []
+    for directory, subdirectories, files in os.walk(root):
+        subdirectories[:] = [
+            name
+            for name in subdirectories
+            if not name.startswith(".") and name not in {"node_modules", "__pycache__"}
+        ]
+        if "bruegel.toml" in files:
+            found.append(Path(directory) / "bruegel.toml")
+    return found
+
+
+def _discover_projects(roots: list[str | Path]) -> list[AnnotationProject]:
     if not roots:
         raise ManifestError("at least one discovery root is required")
     manifests: list[Path] = []
@@ -524,7 +570,7 @@ def discover_annotation_projects(roots: list[str | Path]) -> ProjectCatalog:
             raise ManifestError(f"discovery root must not be a symlink: {root}")
         resolved_root = root.resolve()
         _reject_symlink_path(resolved_root.parent, resolved_root, "discovery root")
-        manifests.extend(sorted(resolved_root.rglob("bruegel.toml")))
+        manifests.extend(_manifest_paths(resolved_root))
 
     projects: list[AnnotationProject] = []
     seen_ids: dict[str, Path] = {}
@@ -551,7 +597,7 @@ def discover_annotation_projects(roots: list[str | Path]) -> ProjectCatalog:
             seen_ids[config.project_id] = manifest_path
             seen_outputs[project.output_path] = config.project_id
             projects.append(project)
-    return ProjectCatalog(projects)
+    return projects
 
 
 def load_manifest(path: str | Path) -> BruegelManifest:

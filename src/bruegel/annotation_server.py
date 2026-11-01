@@ -43,6 +43,7 @@ from .annotation_profiles import (
 from .annotation_projects import (
     AnnotationProject,
     ComparisonConfig,
+    ManifestError,
     ProjectCatalog,
     ResolvedExpression,
     ResolvedOverlay,
@@ -1217,6 +1218,10 @@ def create_annotation_app(
     async def backend_error_handler(_request: Request, error: BackendError):
         return _error_response(error)
 
+    @app.exception_handler(ManifestError)
+    async def manifest_error_handler(_request: Request, error: ManifestError):
+        return _error_response(BackendError("manifest_invalid", str(error), status_code=500))
+
     @app.exception_handler(RequestValidationError)
     async def request_validation_handler(_request: Request, error: RequestValidationError):
         return _error_response(
@@ -1320,6 +1325,7 @@ def create_annotation_app(
 
     @app.get("/api/v1/annotations", response_model=DashboardResponse)
     def dashboard() -> DashboardResponse:
+        catalog.refresh()
         rows = [
             ProjectSummary(
                 project_id=project.project_id,
@@ -1445,7 +1451,9 @@ def create_annotation_app(
         prediction = store.current(project, group)
         try:
             if view == "areas":
-                result = compare_type_areas(reference.payload, prediction.payload, config.type_mapping)
+                result = compare_type_areas(
+                    reference.payload, prediction.payload, config.type_mapping
+                )
             else:
                 result = compare_typings(reference.payload, prediction.payload, config.type_mapping)
         except ValueError as error:

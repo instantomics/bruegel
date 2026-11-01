@@ -6,7 +6,7 @@ import json
 import math
 import os
 import secrets
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -269,9 +269,14 @@ def marker_panels_path() -> Path:
 class MarkerPanelStore:
     """Locked, optimistic persistence for the shared marker-panel library."""
 
-    def __init__(self, path: Path, project_ids: set[str]) -> None:
+    def __init__(self, path: Path, project_ids: Callable[[], Iterable[str]]) -> None:
         self.path = path
-        self.project_ids = frozenset(project_ids)
+        self._project_ids = project_ids
+
+    @property
+    def project_ids(self) -> frozenset[str]:
+        """The projects currently served, which can change while the server runs."""
+        return frozenset(self._project_ids())
 
     def current(self, csrf_token: str) -> MarkerPanelLibrary:
         payload = self._read()
@@ -418,7 +423,9 @@ def register_annotation_assistance_routes(
         _resolve_depth,
     )
 
-    store = MarkerPanelStore(marker_panels_path(), {project.project_id for project in catalog})
+    store = MarkerPanelStore(
+        marker_panels_path(), lambda: {project.project_id for project in catalog}
+    )
     app.state.marker_panel_store = store
     # Loaded transcript arrays are cached by identity, so their gene sets can be too.
     observed_gene_cache: dict[int, tuple[np.ndarray, set[str]]] = {}

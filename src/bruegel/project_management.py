@@ -6,7 +6,7 @@ import json
 import math
 import os
 import secrets
-from collections.abc import Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -123,9 +123,14 @@ def project_metadata_path() -> Path:
 class ProjectMetadataStore:
     """A locked, optimistic store for shared dashboard metadata."""
 
-    def __init__(self, path: Path, project_ids: set[str]) -> None:
+    def __init__(self, path: Path, project_ids: Callable[[], Iterable[str]]) -> None:
         self.path = path
-        self.project_ids = frozenset(project_ids)
+        self._project_ids = project_ids
+
+    @property
+    def project_ids(self) -> frozenset[str]:
+        """The projects currently served, which can change while the server runs."""
+        return frozenset(self._project_ids())
 
     def current(self, csrf_token: str) -> ProjectManagementResponse:
         payload = self._read()
@@ -284,7 +289,7 @@ def register_project_management_routes(app: FastAPI, catalog: Any) -> None:
     """Register shared project-metadata routes on an annotation application."""
 
     store = ProjectMetadataStore(
-        project_metadata_path(), {project.project_id for project in catalog}
+        project_metadata_path(), lambda: {project.project_id for project in catalog}
     )
     app.state.project_metadata_store = store
 

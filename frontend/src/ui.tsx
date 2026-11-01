@@ -60,3 +60,12 @@ export function Notice({
     </div>
   );
 }
+
+export function Loading({ label, fullPage = false }: { label: string; fullPage?: boolean }) {
+  return (
+    <div className={`loading ${fullPage ? "full-page" : ""}`} role="status">
+      <span className="loading-rule" />
+      <strong>{label}</strong>
+    </div>
+  );
+}

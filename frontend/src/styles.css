@@ -2088,6 +2088,46 @@ code,
   font-size: 8px;
 }
 
+.annotation-table-scroll tbody tr.focused {
+  background: #d6e8ff;
+}
+
+.annotation-table-scroll tbody tr.nucleus-row td:nth-child(2) {
+  padding-left: 30px;
+}
+
+.annotation-table-scroll tbody tr.nucleus-row td:nth-child(2)::before {
+  content: "└ ";
+  color: var(--pt-text-muted, #68717d);
+}
+
+.annotation-table-scroll tbody tr.context {
+  color: var(--pt-text-muted, #68717d);
+}
+
+.annotation-table-expander {
+  min-width: 30px;
+  margin-right: 5px;
+  padding: 1px 4px;
+  color: var(--pt-text-muted, #68717d);
+  background: none;
+  border: 1px solid var(--pt-border, #d9dde2);
+  border-radius: 3px;
+  font: inherit;
+  cursor: pointer;
+}
+
+.annotation-table-expander:hover,
+.annotation-table-expander:focus-visible { color: var(--pt-text, #20252b); background: var(--pt-accent-subtle, #eaf2fb); }
+
+.annotation-table-count {
+  margin: 0;
+  padding: 3px 10px;
+  color: var(--pt-text-muted, #68717d);
+  border-bottom: 1px solid var(--pt-border, #d9dde2);
+  font-size: 9px;
+}
+
 .annotation-table-empty {
   padding: 20px !important;
   color: var(--pt-text-muted, #68717d);
@@ -2857,6 +2897,17 @@ code,
     border: 0;
     border-top: 1px solid var(--pt-border-strong, #b8c0c9);
     box-shadow: 0 -3px 10px rgba(0, 0, 0, 0.12);
+  }
+
+  /* The table body, not the whole panel, scrolls so only its visible rows are rendered. */
+  .workbench-grid.mobile-panel-table > .annotation-table-panel {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .annotation-table-expander {
+    min-height: 28px;
   }
 
   .mobile-panel-tabs {

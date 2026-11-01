@@ -64,7 +64,9 @@ from .typing_comparison import compare_type_areas, compare_typings
 EMPTY_GEOJSON: dict[str, Any] = {"type": "FeatureCollection", "features": []}
 MAX_REQUEST_BYTES = 12 * 1024 * 1024
 TILE_SIZE = 512
-RASTER_RENDERER_VERSION = "jpeg-raster-v2"
+RASTER_RENDERER_VERSION = "jpeg-raster-v3"
+# Full-resolution colour (4:4:4) keeps thin coloured lines and nucleus edges crisp.
+RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
 _OVERLAY_RENDERER_VERSION = 3
@@ -1616,7 +1618,7 @@ def create_annotation_app(
             {
                 "renderer": RASTER_RENDERER_VERSION,
                 "tile_size": TILE_SIZE,
-                "quality": 88,
+                "quality": RASTER_JPEG_QUALITY,
                 "channels": raster.config.channels,
                 "tile": [z, x, y],
                 "depth": depth.model_dump() if depth else None,
@@ -1661,7 +1663,7 @@ def create_annotation_app(
             {
                 "renderer": RASTER_RENDERER_VERSION,
                 "tile_size": TILE_SIZE,
-                "quality": 88,
+                "quality": RASTER_JPEG_QUALITY,
                 "channels": raster.config.channels,
                 "tile": [z, x, y],
                 "depth": depth.model_dump() if depth else None,
@@ -2360,7 +2362,7 @@ def _describe_project(
                 {
                     "renderer": RASTER_RENDERER_VERSION,
                     "tile_size": TILE_SIZE,
-                    "quality": 88,
+                    "quality": RASTER_JPEG_QUALITY,
                     "channels": channels,
                 },
             )[:16]
@@ -3058,7 +3060,9 @@ def _read_raster_tile(
     canvas = np.full((TILE_SIZE, TILE_SIZE, 3), 255, dtype=np.uint8)
     canvas[: pixels.shape[0], : pixels.shape[1]] = pixels
     output = io.BytesIO()
-    Image.fromarray(canvas, mode="RGB").save(output, format="JPEG", quality=88, optimize=True)
+    Image.fromarray(canvas, mode="RGB").save(
+        output, format="JPEG", quality=RASTER_JPEG_QUALITY, subsampling=0, optimize=True
+    )
     return output.getvalue()
 
 

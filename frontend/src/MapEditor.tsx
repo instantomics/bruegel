@@ -885,7 +885,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         feature.get("_bruegel_group") === profileGroupId
       ))];
       const selectedCells = selected.filter((feature) => feature.get("annotation_kind") === "Cell");
-      // Standalone nuclei take part like cells; nuclei that belong to a cell stay with it.
+      // The cell also grows over selected standalone nuclei, which stay nuclei and become its own.
       const standaloneNuclei = selected.filter((feature) =>
         feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id")
       );
@@ -920,7 +920,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             : new OlMultiPolygon(result as number[][][][])
         );
         if (operation === "union") {
-          for (const operand of operands) source.removeFeature(operand);
+          for (const operand of operands) {
+            if (operand.get("annotation_kind") === "Cell") source.removeFeature(operand);
+          }
         }
         focusedFeatureRef.current = subject;
         onOperationErrorRef.current(null);

@@ -2484,7 +2484,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="grow-to" />Fill</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
-                      title="Select a cell with other cells or standalone nuclei; merge them into the focused (or first selected) cell, which keeps its identity and type"
+                      title="Select a cell with other cells or standalone nuclei; the focused (or first selected) cell absorbs the other cells, keeping its identity and type, and grows over the nuclei, which become its nuclei"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("union");

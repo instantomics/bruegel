@@ -301,3 +301,25 @@ export function cleanDrawnOutline(
   // The opening rounds corners into arcs of many vertices; simplify those away again.
   return simplifyPolygon(trimmed, Math.max(smoothing, trimWidth / 8)) ?? trimmed;
 }
+
+/**
+ * How strongly each vertex of a closed ring (first vertex repeated at the end) follows a dragged
+ * vertex: 1 at the dragged vertex, falling smoothly to 0 at `radius` measured along the outline, so
+ * the far side of a thin or bent shape stays put however close it lies in a straight line.
+ */
+export function ringPullWeights(ring: number[][], dragged: number, radius: number): number[] {
+  const count = ring.length - 1;
+  const along = [0];
+  for (let index = 1; index <= count; index += 1) {
+    along.push(along[index - 1] + Math.hypot(ring[index][0] - ring[index - 1][0], ring[index][1] - ring[index - 1][1]));
+  }
+  const perimeter = along[count];
+  const origin = along[dragged % count];
+  const weights = along.slice(0, count).map((position) => {
+    const forward = Math.abs(position - origin);
+    const distance = Math.min(forward, perimeter - forward);
+    return distance >= radius ? 0 : (1 + Math.cos(Math.PI * distance / radius)) / 2;
+  });
+  weights.push(weights[0]);
+  return weights;
+}

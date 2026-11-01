@@ -58,6 +58,7 @@ saveOverlayViewStates,
 loadViewerPreferences,
 saveViewerPreferences,
 loadDrawingPreferences,
+MAX_VERTEX_PULL,
 saveDrawingPreferences,
 type DrawingPreferences,
 type WorkingMode,
@@ -1801,7 +1802,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         : vertexMode === "delete"
           ? "Click a vertex on the focused polygon to remove it."
         : vertexMode
-          ? "Click a shape to show its vertices; drag a vertex to move it, drag an edge to add one, Alt-click a vertex to remove it."
+          ? "Click a shape to show its vertices; drag a vertex to move it with its neighbours inside the circle, drag an edge to add one, Alt-click a vertex to remove it."
           : lassoMode
             ? "Draw around complete cells to select them together."
             : bulkSelectMode
@@ -2692,6 +2693,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               expandToGapMode={expandToGapMode}
               polygonOperation={polygonOperation}
               vertexMode={vertexMode}
+              vertexPull={drawingPreferences.vertexPull}
               bulkSelectMode={bulkSelectMode}
               profileGroupId={project.annotation_profile?.group_id ?? null}
               profileDisplayMode={profileDisplayMode}
@@ -2833,6 +2835,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               <div className="vertex-help tool-guidance" role="status">
                 <span>{toolHint}</span>
                 <div>
+                  {vertexMode === "edit" && (
+                    <label className="vertex-pull-control" title="Vertices this far along the outline follow a dragged vertex; 0 moves it alone">
+                      <span>Pull</span>
+                      <input
+                        type="range"
+                        aria-label="Pull radius, in screen pixels"
+                        min="0"
+                        max={MAX_VERTEX_PULL}
+                        step="5"
+                        value={drawingPreferences.vertexPull}
+                        onChange={(event) => setDrawingPreferences((current) => ({ ...current, vertexPull: Number(event.target.value) }))}
+                      />
+                      <output>{drawingPreferences.vertexPull ? `${drawingPreferences.vertexPull} px` : "Off"}</output>
+                    </label>
+                  )}
                   <Button onClick={cancelActiveTool}>Cancel <kbd>Esc</kbd></Button>
                 </div>
               </div>

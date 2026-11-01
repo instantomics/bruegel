@@ -1546,6 +1546,22 @@ code,
   flex: 0 0 auto;
 }
 
+.vertex-pull-control {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+}
+
+.vertex-pull-control input {
+  width: 90px;
+}
+
+.vertex-pull-control output {
+  min-width: 40px;
+  font-variant-numeric: tabular-nums;
+}
+
 .map-frame {
   position: relative;
   min-height: 420px;

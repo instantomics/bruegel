@@ -6,6 +6,7 @@ import {
   enclosedRegionAtPoint,
   expandPolygonToEnclosedRegion,
   growPolygonCoordinates,
+  ringPullWeights,
   splitPolygonCoordinates
 } from "./geometryOperations";
 
@@ -178,5 +179,20 @@ describe("drawn outline clean-up", () => {
   it("keeps an outline that is thinner than the trim width everywhere", () => {
     const ring = [[0, 0], [10, 0], [10, 0.5], [0, 0.5], [0, 0]];
     expect(bounds(cleanDrawnOutline(ring, 1, 0))).toEqual([0, 0, 10, 0.5]);
+  });
+});
+
+describe("vertex pull", () => {
+  it("measures the pull along the outline, wrapping past the ring's closing vertex", () => {
+    // A thin 10 x 1 bar: vertex 5 is reached backwards over the closing vertex; vertex 4 lies
+    // within the radius in a straight line but not along the outline.
+    const bar = [[0, 0], [5, 0], [10, 0], [10, 1], [5, 1], [0, 1], [0, 0]];
+    const weights = ringPullWeights(bar, 0, 6);
+    expect(weights[0]).toBe(1);
+    expect(weights[6]).toBe(1);
+    expect(weights[1]).toBeGreaterThan(0);
+    expect(weights[5]).toBeGreaterThan(weights[1]);
+    expect(weights[2]).toBe(0);
+    expect(weights[4]).toBe(0);
   });
 });

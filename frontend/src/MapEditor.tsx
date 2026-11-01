@@ -7,6 +7,7 @@ import GeoJSON from "ol/format/GeoJSON";
 import OlLineString from "ol/geom/LineString";
 import OlMultiPoint from "ol/geom/MultiPoint";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
+import OlPoint from "ol/geom/Point";
 import OlPolygon from "ol/geom/Polygon";
 import OlMap from "ol/Map";
 import Overlay from "ol/Overlay";
@@ -16,6 +17,8 @@ import { getUid } from "ol/util";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions,Draw,Modify,Select,Snap } from "ol/interaction";
+import PointerInteraction from "ol/interaction/Pointer";
+import { closestOnSegment,type Coordinate } from "ol/coordinate";
 import { altKeyOnly,pointerMove,primaryAction,shiftKeyOnly,singleClick } from "ol/events/condition";
 import { createEmpty,extend,intersects,type Extent } from "ol/extent";
 import VectorLayer from "ol/layer/Vector";
@@ -35,6 +38,7 @@ enclosedRegionAtPoint,
 expandPolygonToEnclosedRegion,
 growPolygonCoordinates,
 largestPolygon,
+ringPullWeights,
 splitPolygonCoordinates
 } from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
@@ -89,6 +93,8 @@ interface MapEditorProps {
   expandToGapMode: boolean;
   polygonOperation: PolygonOperation | null;
   vertexMode: "edit" | "delete" | null;
+  // Screen pixels along the outline over which a dragged vertex pulls its neighbours.
+  vertexPull: number;
   bulkSelectMode: boolean;
   lockedGroupIds: string[];
   profileGroupId: string | null;
@@ -452,6 +458,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     expandToGapMode,
     polygonOperation,
     vertexMode,
+    vertexPull,
     bulkSelectMode,
     lockedGroupIds,
     profileGroupId,
@@ -505,6 +512,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onSplitCompleteRef = useRef(onSplitComplete);
   const onExpandToCompleteRef = useRef(onExpandToComplete);
   const vertexModeRef = useRef(vertexMode);
+  const vertexPullRef = useRef(vertexPull);
   const modifyRef = useRef<Modify | null>(null);
   const vertexLayerRef = useRef<VectorLayer<VectorSource<VectorFeature>> | null>(null);
   const bulkSelectModeRef = useRef(bulkSelectMode);
@@ -536,6 +544,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onSuggestionPickRef = useRef(onSuggestionPick);
   onSuggestionPickRef.current = onSuggestionPick;
   vertexModeRef.current = vertexMode;
+  vertexPullRef.current = vertexPull;
   bulkSelectModeRef.current = bulkSelectMode;
   profileDisplayModeRef.current = profileDisplayMode;
   profileLineWeightRef.current = profileLineWeight;
@@ -886,7 +895,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     modifyRef.current?.setActive(vertexMode !== null);
     vertexLayerRef.current?.setVisible(vertexMode !== null);
     vertexLayerRef.current?.changed();
-  }, [vertexMode]);
+  }, [vertexMode, vertexPull]);
 
   function emitSelection(): void {
     const features = selectedFeatures();
@@ -1786,7 +1795,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         ? geometry.getCoordinates().flat()
         : geometry instanceof OlMultiPolygon ? geometry.getCoordinates().flat(2) : null;
       if (!vertices) {
-        handleSource.clear();
+        if (handleSource.hasFeature(handleFeature)) handleSource.removeFeature(handleFeature);
         return;
       }
       handleFeature.setGeometry(new OlMultiPoint(vertices));
@@ -1803,9 +1812,30 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       modifyFeaturesRef.current.on("remove", followHandleTarget)
     ];
     followHandleTarget();
+    // The reach of a vertex drag, centred on the pointer.
+    const pullCursor = new OlFeature<Geometry>();
+    const pullCursorStyles = new globalThis.Map<number, Style>();
+    const pullCursorStyle = () => {
+      const radius = vertexPullRef.current;
+      if (vertexModeRef.current !== "edit" || radius <= 0) return undefined;
+      let style = pullCursorStyles.get(radius);
+      if (!style) {
+        style = new Style({
+          image: new CircleStyle({
+            radius,
+            fill: new Fill({ color: "rgba(232,137,34,.06)" }),
+            stroke: new Stroke({ color: "rgba(232,137,34,.7)", width: 1.5, lineDash: [4, 4] })
+          })
+        });
+        pullCursorStyles.set(radius, style);
+      }
+      return style;
+    };
     const vertexLayer = new VectorLayer({
       source: handleSource,
-      style: () => (vertexModeRef.current === "delete" ? deleteHandleStyle : moveHandleStyle),
+      style: (feature) => feature === pullCursor
+        ? pullCursorStyle()
+        : vertexModeRef.current === "delete" ? deleteHandleStyle : moveHandleStyle,
       visible: vertexModeRef.current !== null,
       zIndex: 40,
       // Its own canvas: it is drawn above WebGL overlays, whose canvas a 2D layer cannot share.
@@ -1843,9 +1873,119 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         emitGroup(groupId, true);
       }
     });
+    // With a pull radius, dragging a vertex (or an edge, which first adds one there) also moves the
+    // vertices of the same ring within that distance along the outline, each by a falling share of
+    // the pointer's movement. Without one, or to delete a vertex, Modify handles the pointer.
+    let pull: {
+      feature: VectorFeature;
+      groupId: string;
+      polygons: Coordinate[][][];
+      polygonIndex: number;
+      ringIndex: number;
+      weights: number[];
+      start: Coordinate;
+      changed: boolean;
+    } | null = null;
+    const moveCursor = (coordinate: Coordinate | null) => {
+      if (!coordinate) {
+        if (handleSource.hasFeature(pullCursor)) handleSource.removeFeature(pullCursor);
+        return;
+      }
+      pullCursor.setGeometry(new OlPoint(coordinate));
+      if (!handleSource.hasFeature(pullCursor)) handleSource.addFeature(pullCursor);
+    };
+    const pullDrag = new PointerInteraction({
+      handleDownEvent: (event) => {
+        const feature = modifyFeaturesRef.current.item(0);
+        const groupId = String(feature?.get("_bruegel_group") ?? "");
+        const radius = vertexPullRef.current;
+        if (
+          !feature || vertexModeRef.current !== "edit" || radius <= 0 ||
+          !groupIsEditable(groupId) || !primaryAction(event) || altKeyOnly(event)
+        ) return false;
+        const geometry = feature.getGeometry();
+        const polygons = geometry instanceof OlPolygon
+          ? [geometry.getCoordinates()]
+          : geometry instanceof OlMultiPolygon ? geometry.getCoordinates() : null;
+        if (!polygons) return false;
+        const tolerance = coarsePointer ? 22 : 10;
+        const pixelDistance = (coordinate: Coordinate) => {
+          const [x, y] = map.getPixelFromCoordinate(coordinate);
+          return Math.hypot(x - event.pixel[0], y - event.pixel[1]);
+        };
+        // The nearest vertex within reach, else the nearest edge, as Modify chooses.
+        type Hit = { polygonIndex: number; ringIndex: number; index: number; distance: number; point?: Coordinate };
+        let vertex: Hit | null = null;
+        let edge: Hit | null = null;
+        for (const [polygonIndex, rings] of polygons.entries()) {
+          for (const [ringIndex, ring] of rings.entries()) {
+            for (let index = 0; index < ring.length - 1; index += 1) {
+              const distance = pixelDistance(ring[index]);
+              if (distance <= tolerance && (!vertex || distance < vertex.distance)) {
+                vertex = { polygonIndex, ringIndex, index, distance };
+              }
+              const point = closestOnSegment(event.coordinate, [ring[index], ring[index + 1]]);
+              const edgeDistance = pixelDistance(point);
+              if (edgeDistance <= tolerance && (!edge || edgeDistance < edge.distance)) {
+                edge = { polygonIndex, ringIndex, index, distance: edgeDistance, point };
+              }
+            }
+          }
+        }
+        const target = vertex ?? edge;
+        if (!target) return false;
+        const ring = polygons[target.polygonIndex][target.ringIndex];
+        let dragged = target.index;
+        if (!vertex && target.point) {
+          dragged += 1;
+          ring.splice(dragged, 0, target.point);
+        }
+        const resolution = map.getView().getResolution() ?? 1;
+        pull = {
+          feature,
+          groupId,
+          polygons,
+          polygonIndex: target.polygonIndex,
+          ringIndex: target.ringIndex,
+          weights: ringPullWeights(ring, dragged, radius * resolution),
+          start: ring[dragged],
+          changed: false
+        };
+        modifyingGroupIdsRef.current.add(groupId);
+        // Modify would otherwise keep showing its hover marker where the drag began.
+        modify.setActive(false);
+        return true;
+      },
+      handleDragEvent: (event) => {
+        if (!pull) return;
+        moveCursor(event.coordinate);
+        const dx = event.coordinate[0] - pull.start[0];
+        const dy = event.coordinate[1] - pull.start[1];
+        const { polygonIndex, ringIndex, weights } = pull;
+        const polygons = pull.polygons.map((rings, polygon) => polygon !== polygonIndex ? rings : rings.map(
+          (ring, index) => index !== ringIndex ? ring : ring.map(([x, y], vertex) => [x + weights[vertex] * dx, y + weights[vertex] * dy])
+        ));
+        const geometry = pull.feature.getGeometry();
+        if (geometry instanceof OlPolygon) geometry.setCoordinates(polygons[0]);
+        else if (geometry instanceof OlMultiPolygon) geometry.setCoordinates(polygons);
+        pull.changed = true;
+      },
+      handleUpEvent: () => {
+        if (pull) {
+          const { groupId, changed } = pull;
+          pull = null;
+          modify.setActive(vertexModeRef.current !== null);
+          modifyingGroupIdsRef.current.delete(groupId);
+          if (changed) emitGroup(groupId, true);
+        }
+        return false;
+      },
+      handleMoveEvent: (event) => moveCursor(vertexModeRef.current === "edit" ? event.coordinate : null)
+    });
     map.addInteraction(hover);
     map.addInteraction(select);
     map.addInteraction(modify);
+    map.addInteraction(pullDrag);
     map.addLayer(vertexLayer);
     modifyRef.current = modify;
     vertexLayerRef.current = vertexLayer;
@@ -1854,6 +1994,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       onCoordinateChangeRef.current(`x ${x.toFixed(1)}  y ${(-y).toFixed(1)}`);
     });
     const clearPointerState = () => {
+      moveCursor(null);
       for (const feature of hover.getFeatures().getArray()) {
         feature.unset("_bruegel_hover", true);
         feature.changed();

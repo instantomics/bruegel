@@ -328,13 +328,16 @@ export interface DrawingPreferences {
   // Screen pixels at the zoom an outline is drawn; 0 turns the step off.
   trimWidth: number;
   smoothing: number;
+  // Screen pixels along the outline over which a dragged vertex pulls its neighbours; 0 moves it alone.
+  vertexPull: number;
 }
 
 const DRAWING_PREFERENCES_KEY = "bruegel.ui.drawing.v2";
-export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, autoTrim: true, trimWidth: 4, smoothing: 3 };
+export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, autoTrim: true, trimWidth: 4, smoothing: 3, vertexPull: 40 };
+export const MAX_VERTEX_PULL = 200;
 
-function screenDistance(value: unknown, fallback: number): number {
-  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 20 ? value : fallback;
+function screenDistance(value: unknown, fallback: number, maximum = 20): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= maximum ? value : fallback;
 }
 
 export function loadDrawingPreferences(): DrawingPreferences {
@@ -344,7 +347,8 @@ export function loadDrawingPreferences(): DrawingPreferences {
       freehand: typeof parsed.freehand === "boolean" ? parsed.freehand : DEFAULT_DRAWING_PREFERENCES.freehand,
       autoTrim: typeof parsed.autoTrim === "boolean" ? parsed.autoTrim : DEFAULT_DRAWING_PREFERENCES.autoTrim,
       trimWidth: screenDistance(parsed.trimWidth, DEFAULT_DRAWING_PREFERENCES.trimWidth),
-      smoothing: screenDistance(parsed.smoothing, DEFAULT_DRAWING_PREFERENCES.smoothing)
+      smoothing: screenDistance(parsed.smoothing, DEFAULT_DRAWING_PREFERENCES.smoothing),
+      vertexPull: screenDistance(parsed.vertexPull, DEFAULT_DRAWING_PREFERENCES.vertexPull, MAX_VERTEX_PULL)
     };
   } catch { return DEFAULT_DRAWING_PREFERENCES; }
 }

@@ -1830,7 +1830,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         ? selection.properties.parent_cell_id
         : null
     : null;
-  const canCombineSelectedCells = Boolean(canEditProfile && selectedProfileCellIds.size >= 2);
+  const selectedStandaloneNucleusCount = selections.filter((item) =>
+    item.groupId === profileDocument?.spec.group_id &&
+    item.properties.annotation_kind === "Nucleus" &&
+    !item.properties.parent_cell_id
+  ).length;
+  const canCombineSelectedCells = Boolean(
+    canEditProfile &&
+    selectedProfileCellIds.size >= 1 &&
+    selectedProfileCellIds.size + selectedStandaloneNucleusCount >= 2
+  );
   const canIncludeSelectedNuclei = Boolean(
     canEditProfile &&
     onlySelectedProfileCellId &&
@@ -2461,7 +2470,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="grow-to" />Fill</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
-                      title="Select at least two cells; merge them into the focused (or first selected) cell, which keeps its identity and type"
+                      title="Select a cell with other cells or standalone nuclei; merge them into the focused (or first selected) cell, which keeps its identity and type"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("union");
@@ -2469,7 +2478,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     ><ToolIcon name="union" />Merge</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
-                      title="Select at least two cells; subtract every other selected cell from the focused (or first selected) cell"
+                      title="Select a cell with other cells or standalone nuclei; subtract them from the focused (or first selected) cell"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.combineSelectedCells("difference");

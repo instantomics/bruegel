@@ -881,32 +881,37 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
       const source = sourcesRef.current.get(profileGroupId);
       if (!source) return;
-      const selectedCells = [...new Set(selectedFeatures().filter((feature) =>
-        feature.get("_bruegel_group") === profileGroupId && feature.get("annotation_kind") === "Cell"
+      const selected = [...new Set(selectedFeatures().filter((feature) =>
+        feature.get("_bruegel_group") === profileGroupId
       ))];
+      const selectedCells = selected.filter((feature) => feature.get("annotation_kind") === "Cell");
+      // Standalone nuclei take part like cells; nuclei that belong to a cell stay with it.
+      const standaloneNuclei = selected.filter((feature) =>
+        feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id")
+      );
       // The focused cell keeps its identity and type; without one, the first selected cell does.
       const focused = focusedProfileCell();
       const subject = focused && selectedCells.includes(focused) ? focused : selectedCells[0];
-      if (!subject || selectedCells.length < 2) {
-        onOperationErrorRef.current("Select at least two cells.");
+      const operands = [...selectedCells, ...standaloneNuclei].filter((feature) => feature !== subject);
+      if (!subject || operands.length === 0) {
+        onOperationErrorRef.current("Select a cell and at least one other cell or standalone nucleus.");
         return;
       }
       const subjectGeometry = subject.getGeometry();
       const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
-      const operands = selectedCells.filter((feature) => feature !== subject);
       const operandCoordinates = operands.flatMap((feature) => {
         const geometry = feature.getGeometry();
         const coordinates = geometry ? polygonCoordinates(geometry) : null;
         return coordinates ? [coordinates] : [];
       });
       if (!subjectCoordinates || operandCoordinates.length !== operands.length) {
-        onOperationErrorRef.current("All selected cells must have polygon geometry.");
+        onOperationErrorRef.current("All selected cells and nuclei must have polygon geometry.");
         return;
       }
       try {
         const result = combinePolygonCoordinates(subjectCoordinates, operandCoordinates, operation);
         if (result.length === 0) {
-          onOperationErrorRef.current("Subtracting those cells would remove the focused cell completely.");
+          onOperationErrorRef.current("Subtracting those shapes would remove the focused cell completely.");
           return;
         }
         subject.setGeometry(

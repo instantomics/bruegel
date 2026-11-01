@@ -323,13 +323,15 @@ export function saveViewerPreferences(projectId: string, preferences: ViewerPref
 // Shared across projects: how an annotator draws is a habit, not a property of the data.
 export interface DrawingPreferences {
   freehand: boolean;
+  // Cut a newly drawn cell, nucleus or empty region back where it overlaps existing ones.
+  autoTrim: boolean;
   // Screen pixels at the zoom an outline is drawn; 0 turns the step off.
   trimWidth: number;
   smoothing: number;
 }
 
 const DRAWING_PREFERENCES_KEY = "bruegel.ui.drawing.v2";
-export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, trimWidth: 4, smoothing: 3 };
+export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, autoTrim: true, trimWidth: 4, smoothing: 3 };
 
 function screenDistance(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 20 ? value : fallback;
@@ -340,6 +342,7 @@ export function loadDrawingPreferences(): DrawingPreferences {
     const parsed = JSON.parse(window.localStorage.getItem(DRAWING_PREFERENCES_KEY) ?? "{}");
     return {
       freehand: typeof parsed.freehand === "boolean" ? parsed.freehand : DEFAULT_DRAWING_PREFERENCES.freehand,
+      autoTrim: typeof parsed.autoTrim === "boolean" ? parsed.autoTrim : DEFAULT_DRAWING_PREFERENCES.autoTrim,
       trimWidth: screenDistance(parsed.trimWidth, DEFAULT_DRAWING_PREFERENCES.trimWidth),
       smoothing: screenDistance(parsed.smoothing, DEFAULT_DRAWING_PREFERENCES.smoothing)
     };

@@ -31,6 +31,7 @@ import {
   enclosedRegionAtPoint,
   expandPolygonToEnclosedRegion,
   growPolygonCoordinates,
+  largestPolygon,
   splitPolygonCoordinates
 } from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
@@ -154,6 +155,7 @@ export interface MapEditorHandle {
 }
 
 type VectorFeature = OlFeature<Geometry>;
+const PROFILE_BOUNDARY_KINDS = new Set(["Cell", "Nucleus", "Empty"]);
 type BruegelVectorLayer = VectorLayer<VectorSource<VectorFeature>>;
 
 const geojsonFormat = new GeoJSON();
@@ -604,6 +606,51 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     selection.extend(profileUnitFeatures(features));
     focusedFeatureRef.current = focused && selection.getArray().includes(focused) ? focused : null;
     emitSelection();
+  }
+
+  // Coordinates of the editable cells, nuclei and empty regions in `source` that overlap the subject.
+  function overlappingBoundaries(
+    source: VectorSource,
+    subject: VectorFeature,
+    subjectCoordinates: polygonClipping.MultiPolygon,
+    counts: (feature: VectorFeature) => boolean
+  ): polygonClipping.MultiPolygon[] {
+    const extent = subject.getGeometry()?.getExtent();
+    if (!extent) return [];
+    return source.getFeaturesInExtent(extent).flatMap((feature) => {
+      if (feature === subject || !PROFILE_BOUNDARY_KINDS.has(String(feature.get("annotation_kind"))) || !counts(feature)) return [];
+      const geometry = feature.getGeometry();
+      const coordinates = geometry ? polygonCoordinates(geometry) : null;
+      if (!geometry || !coordinates || !intersects(extent, geometry.getExtent())) return [];
+      try {
+        return clipPolygons("intersection", subjectCoordinates, coordinates).length > 0 ? [coordinates] : [];
+      } catch {
+        return [];
+      }
+    });
+  }
+
+  // A new outline gives way to what is already annotated. A new cell keeps unpaired nuclei it encloses, and a
+  // new nucleus may sit inside a cell; pieces cut off from the main body are dropped.
+  function trimNewBoundary(source: VectorSource, feature: VectorFeature): void {
+    const kind = String(feature.get("annotation_kind"));
+    const geometry = feature.getGeometry();
+    const coordinates = geometry ? polygonCoordinates(geometry) : null;
+    if (!PROFILE_BOUNDARY_KINDS.has(kind) || !coordinates) return;
+    const overlaps = overlappingBoundaries(source, feature, coordinates, (other) => {
+      const otherKind = String(other.get("annotation_kind"));
+      if (kind === "Cell") return otherKind !== "Nucleus" || Boolean(other.get("parent_cell_id"));
+      if (kind === "Nucleus") return otherKind !== "Cell";
+      return true;
+    });
+    if (overlaps.length === 0) return;
+    try {
+      const pieces = combinePolygonCoordinates(coordinates, overlaps, "difference");
+      const largest = largestPolygon(pieces);
+      if (largest) feature.setGeometry(new OlPolygon(largest));
+    } catch {
+      // An outline the clipping library cannot resolve is kept as drawn; Trim (X) reports why.
+    }
   }
 
   function reconcileProfileSource(groupId: string): void {
@@ -1148,21 +1195,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const subjectId = featureIdentifier(subject);
       const subjectKind = String(subject.get("annotation_kind"));
       const parentCellId = String(subject.get("parent_cell_id") ?? "");
-      const overlaps = source.getFeatures().flatMap((feature) => {
-        if (feature === subject || !["Cell", "Nucleus", "Empty"].includes(String(feature.get("annotation_kind")))) return [];
-        if (
-          (subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) ||
-          (subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
-        ) return [];
-        const geometry = feature.getGeometry();
-        const coordinates = geometry ? polygonCoordinates(geometry) : null;
-        if (!geometry || !coordinates || !intersects(subjectGeometry.getExtent(), geometry.getExtent())) return [];
-        try {
-          return clipPolygons("intersection", subjectCoordinates, coordinates).length > 0 ? [coordinates] : [];
-        } catch {
-          return [];
-        }
-      });
+      const overlaps = overlappingBoundaries(source, subject, subjectCoordinates, (feature) =>
+        !(subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) &&
+        !(subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
+      );
       if (overlaps.length === 0) {
         onOperationErrorRef.current("This boundary does not overlap another editable cell, nucleus, or empty region.");
         return;
@@ -2093,6 +2129,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       });
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
+      if (profileOutline && profileDrawingRef.current.autoTrim) trimNewBoundary(source, event.feature);
       queueMicrotask(() => {
         setSelectedFeatures([event.feature], event.feature);
         emitGroup(groupId);

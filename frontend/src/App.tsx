@@ -1279,6 +1279,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }));
         return;
       }
+      if (isProfile && key === "a" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }));
+        return;
+      }
       if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         setLassoMode(true);
@@ -2506,6 +2511,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       aria-keyshortcuts="H"
                       onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
                     ><ToolIcon name="freehand" />Freehand</Button>
+                    <Button
+                      active={drawingPreferences.autoTrim}
+                      aria-pressed={drawingPreferences.autoTrim}
+                      title="Cut each new outline back where it overlaps existing cells, nuclei or empty regions (A)"
+                      aria-keyshortcuts="A"
+                      onClick={() => setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }))}
+                    ><ToolIcon name="autotrim" />Auto-trim</Button>
                   </div>
                 </div>
 
@@ -2960,9 +2972,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <button
                   type="button"
                   className="map-fab map-fab-pill"
-                  title="Select the next cell without a type"
+                  title="Select the next cell that is untyped or Uncertain"
                   onClick={() => selectNextUntypedCell(profileDocument!)}
-                ><ToolIcon name="next" />{untypedCount} untyped</button>
+                ><ToolIcon name="next" />{untypedCount} to type</button>
               </div>
             )}
             {reviewRegions.length > 0 && (
@@ -3733,7 +3745,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "freehand" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "freehand" | "pulse" | "trim" | "autotrim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3756,6 +3768,7 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
     pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
     trim: "M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5",
+    autotrim: "M3 4h11v11H3Zm7 6h7v7h-7ZM14 2l1 2 2 1-2 1-1 2-1-2-2-1 2-1Z",
     union: "M3 5h9v9H3Zm5 1h9v9H8Z",
     subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
     split: "M5 3c5 1 5 13 10 14M3 10h14",
@@ -3814,14 +3827,17 @@ function parseReviewRegions(value: string | null): Array<{ extent: [number, numb
 }
 
 /** Cells and type regions that have neither a primary type nor candidate types. */
+// New cells start as Uncertain, so Uncertain without candidates still awaits a decision.
+function needsType(properties: Record<string, AnnotationValue>): boolean {
+  return ["Cell", "Type region"].includes(String(properties.annotation_kind)) &&
+    (!properties.cell_type || properties.cell_type === "Uncertain") &&
+    (!Array.isArray(properties.cell_type_candidates) || properties.cell_type_candidates.length === 0);
+}
+
 function untypedCellIds(document: GroupDocument): string[] {
   return document.payload.geojson.features.flatMap((feature) => {
     const properties = feature.properties ?? {};
-    if (
-      !["Cell", "Type region"].includes(String(properties.annotation_kind)) ||
-      properties.cell_type ||
-      (Array.isArray(properties.cell_type_candidates) && properties.cell_type_candidates.length > 0)
-    ) return [];
+    if (!needsType(properties)) return [];
     const identifier = properties.instance_id ?? feature.id;
     return identifier === null || identifier === undefined ? [] : [String(identifier)];
   });
@@ -4017,12 +4033,7 @@ function ProfileInspector({
       ? item.properties.cell_type_candidates.filter((value): value is string => typeof value === "string")
       : []
   ));
-  const incompleteCells = document.payload.geojson.features.filter((feature) => {
-    const item = feature.properties ?? {};
-    return ["Cell", "Type region"].includes(String(item.annotation_kind)) &&
-      !item.cell_type &&
-      (!Array.isArray(item.cell_type_candidates) || item.cell_type_candidates.length === 0);
-  });
+  const incompleteCells = document.payload.geojson.features.filter((feature) => needsType(feature.properties ?? {}));
   const selectedIds = new Set(profileSelections.map((item) => item.id));
   const diagnostics = document.payload.diagnostics.filter((item) =>
     selectedIds.size === 0 || selectedIds.has(item.nucleus_id) || item.containing_cell_ids.some((id) => selectedIds.has(id))
@@ -4205,8 +4216,8 @@ function ProfileInspector({
           <div>
             <dt>Completeness</dt>
             <dd className={incompleteCells.length ? "warning-text" : ""}>
-              {incompleteCells.length ? `${incompleteCells.length} annotations need a type` : "All typed annotations complete"}
-              {incompleteCells.length > 0 && <button type="button" className="next-incomplete" onClick={onNextUntyped}>Next untyped</button>}
+              {incompleteCells.length ? `${incompleteCells.length} annotations still need a type (untyped or Uncertain)` : "All annotations typed"}
+              {incompleteCells.length > 0 && <button type="button" className="next-incomplete" onClick={onNextUntyped}>Next to type</button>}
             </dd>
           </div>
         </dl>

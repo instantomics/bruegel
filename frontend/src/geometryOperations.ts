@@ -176,7 +176,7 @@ function polygonArea(polygon: polygonClipping.Polygon): number {
   return polygon.reduce((total, ring, index) => total + (index === 0 ? 1 : -1) * ringArea(ring), 0);
 }
 
-function largestPolygon(polygons: polygonClipping.MultiPolygon): polygonClipping.Polygon | null {
+export function largestPolygon(polygons: polygonClipping.MultiPolygon): polygonClipping.Polygon | null {
   let best: polygonClipping.Polygon | null = null;
   for (const polygon of polygons) {
     if (!best || polygonArea(polygon) > polygonArea(best)) best = polygon;

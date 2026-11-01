@@ -1,13 +1,11 @@
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
-import scanpy as sc
 import pathlib
 
 import anywidget
+import matplotlib as mpl
+import numpy as np
+import scanpy as sc
 import traitlets
-from traittypes import Array
+
 
 class SpatialWidget(anywidget.AnyWidget):
     _esm = pathlib.Path(__file__).parent / "index.js"

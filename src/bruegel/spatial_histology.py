@@ -162,7 +162,7 @@ def detect_hne_vein_regions(
     sampled_coordinates[:, 1] = np.clip(
         sampled_coordinates[:, 1], 0, lumen_pixels.shape[0] - 1
     )
-    patch_size = max(1, int(round(bin_size_um / analysis_mpp)))
+    patch_size = max(1, round(bin_size_um / analysis_mpp))
     if patch_size % 2 == 0:
         patch_size += 1
     x = sampled_coordinates[:, 0]

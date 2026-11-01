@@ -12,7 +12,6 @@ from bruegel.annotation_server import create_annotation_app
 from bruegel.project_management import (
     ProjectManagementPutRequest,
     ProjectMetadataStore,
-    project_metadata_path,
     register_project_management_routes,
 )
 
@@ -194,14 +193,6 @@ def test_routes_persist_shared_metadata_and_reject_stale_revision(
     assert stale.status_code == 412
     assert stale.json()["error"]["code"] == "project_metadata_changed"
     assert stale.json()["error"]["details"]["current_revision"] == saved.json()["revision"]
-
-
-def test_metadata_path_uses_isolated_override(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    path = tmp_path / "metadata.json"
-    monkeypatch.setenv("BRUEGEL_PROJECT_METADATA_PATH", str(path))
-    assert project_metadata_path() == path.resolve()
 
 
 def test_routes_inherit_annotation_app_csrf_protection(

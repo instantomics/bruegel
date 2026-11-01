@@ -697,8 +697,8 @@ def _validate_field_value(
     value: Any,
     value_type: type,
     choices: Sequence[Any],
-    minimum: int | float | None,
-    maximum: int | float | None,
+    minimum: float | None,
+    maximum: float | None,
     *,
     multiple: bool = False,
 ) -> None:
@@ -732,8 +732,8 @@ def _validate_field_value(
 def _validate_field_bounds(
     name: str,
     value_type: type,
-    minimum: int | float | None,
-    maximum: int | float | None,
+    minimum: float | None,
+    maximum: float | None,
 ) -> None:
     for bound_name, bound in (("minimum", minimum), ("maximum", maximum)):
         if bound is None:

@@ -14,7 +14,6 @@ from numcodecs import Blosc
 
 from .acquisition import file_md5
 
-
 PYRAMID_MARKER = ".complete.json"
 PYRAMID_SCHEMA_VERSION = 2
 

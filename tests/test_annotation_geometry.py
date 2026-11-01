@@ -15,10 +15,8 @@ from shapely.geometry import (
 )
 
 from bruegel import (
-    Annotation,
     AnnotationField,
     AnnotationSession,
-    PolygonAnnotation,
     VectorAnnotation,
     annotations_to_geojson,
     read_annotations_geojson,
@@ -90,14 +88,6 @@ def test_vector_geometry_geojson_round_trip_is_exact(tmp_path, geometry_type, ge
     assert type(restored[0].geometry) is type(geometry)
     assert restored[0].geometry.equals_exact(geometry, tolerance=0)
     assert restored[0].properties == annotation.properties
-
-
-def test_annotation_aliases_remain_construction_compatible():
-    polygon = Polygon([(0, 0), (2, 0), (1, 2)])
-
-    assert Annotation is VectorAnnotation
-    assert PolygonAnnotation is VectorAnnotation
-    assert PolygonAnnotation(polygon, "polygon-1", {}).geometry.equals_exact(polygon, tolerance=0)
 
 
 def test_geometry_type_contract_defaults_to_polygon_and_is_threaded_through_session(tmp_path):

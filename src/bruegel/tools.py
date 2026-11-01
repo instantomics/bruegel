@@ -1,8 +1,9 @@
-import scanpy as sc
-import pandas as pd
 import numpy as np
+import pandas as pd
+import scanpy as sc
 
-def get_spatial_gene_sum(adata: sc.AnnData, genes: list, layer: str = None) -> pd.Series:
+
+def get_spatial_gene_sum(adata: sc.AnnData, genes: list, layer: str | None = None) -> pd.Series:
     """
     Calculates the sum of counts for a list of genes for each observation (bin).
 
@@ -31,18 +32,14 @@ def get_spatial_gene_sum(adata: sc.AnnData, genes: list, layer: str = None) -> p
         for gene in genes:
             if gene in symbol_to_var:
                 var_names_to_use.append(symbol_to_var[gene])
-            elif gene in adata.var.index:
-                var_names_to_use.append(gene)
-            elif gene in adata.obs.columns:
+            elif gene in adata.var.index or gene in adata.obs.columns:
                 var_names_to_use.append(gene)
             else:
                 genes_not_found.append(gene)
     else:
         # Fallback to checking var.index directly
         for gene in genes:
-            if gene in adata.var.index:
-                var_names_to_use.append(gene)
-            elif gene in adata.obs.columns:
+            if gene in adata.var.index or gene in adata.obs.columns:
                 var_names_to_use.append(gene)
             else:
                 genes_not_found.append(gene)
@@ -61,7 +58,7 @@ def get_spatial_gene_sum(adata: sc.AnnData, genes: list, layer: str = None) -> p
     return pd.Series(summed_counts, index=adata.obs.index)
 
 
-def get_spatial_count_matrix(adata: sc.AnnData, genes: list, layer: str = None) -> np.ndarray:
+def get_spatial_count_matrix(adata: sc.AnnData, genes: list, layer: str | None = None) -> np.ndarray:
     """
     Creates a 2D spatial matrix of summed gene counts.
 
@@ -117,7 +114,7 @@ def get_spatial_count_matrix(adata: sc.AnnData, genes: list, layer: str = None) 
     return matrix
 
 
-def get_spatial_mask_from_polygons(adata: sc.AnnData, polygons: list, image_id: str = 'fullres', spot_to_pixel: str = None) -> np.ndarray:
+def get_spatial_mask_from_polygons(adata: sc.AnnData, polygons: list, image_id: str = 'fullres', spot_to_pixel: str | None = None) -> np.ndarray:
     """
     Creates a boolean 2D spatial matrix indicating which bins are inside a list of polygons.
     This function uses a rasterization approach for performance.
@@ -205,7 +202,7 @@ def get_spatial_mask_from_polygons(adata: sc.AnnData, polygons: list, image_id: 
     return mask_matrix
 
 
-def get_micrometer_coords_from_matrix_idx(adata: sc.AnnData, y_idx: int, x_idx: int, image_id: str = 'fullres', spot_to_pixel: str = None) -> tuple:
+def get_micrometer_coords_from_matrix_idx(adata: sc.AnnData, y_idx: int, x_idx: int, image_id: str = 'fullres', spot_to_pixel: str | None = None) -> tuple:
     """
     Converts a matrix index (row, col) back to micrometer coordinates.
     This function uses a linear model to infer coordinates, so it works even

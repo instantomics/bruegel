@@ -10,7 +10,6 @@ import numpy as np
 import pandas as pd
 from scipy import sparse
 
-
 SUPPORTED_BIN_SIZES_UM = (2, 8, 16)
 POSITION_COLUMNS = (
     "barcode",
@@ -101,15 +100,15 @@ def collapse_gene_symbols(
     grouped_types: dict[str, list[str]] = defaultdict(list)
     inverse = np.empty(len(symbols), dtype=np.int64)
     feature_types = features.get("feature_type", pd.Series("Gene Expression", index=features.index))
-    for index, (symbol, feature_id, feature_type) in enumerate(
+    for index, (symbol, feature_id, row_type) in enumerate(
         zip(symbols, features["ensembl_id"].astype(str), feature_types.astype(str), strict=True)
     ):
         if not symbol.strip():
             raise ValueError("10x feature symbols must be non-empty")
         inverse[index] = symbol_index.setdefault(symbol, len(symbol_index))
         grouped_ids[symbol].append(feature_id)
-        if feature_type not in grouped_types[symbol]:
-            grouped_types[symbol].append(feature_type)
+        if row_type not in grouped_types[symbol]:
+            grouped_types[symbol].append(row_type)
 
     projection = sparse.csr_matrix(
         (

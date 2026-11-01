@@ -128,13 +128,6 @@
   font-weight: 500;
 }
 
-.aa-entry textarea {
-  min-height: 92px;
-  resize: vertical;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.75rem;
-}
-
 .aa-field input:focus,
 .aa-field select:focus,
 .aa-thresholds input:focus,
@@ -155,31 +148,6 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 7px;
-}
-
-.aa-assignment-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 9px;
-  color: #53646d;
-  background: #fff;
-  border: 1px solid #c9d3d8;
-  border-radius: 6px;
-  font-size: 0.74rem;
-}
-
-.aa-seed-tools {
-  display: grid;
-  gap: 8px;
-  padding-top: 11px;
-  border-top: 1px solid #c9d3d8;
-}
-
-.aa-seed-picker select {
-  min-width: 130px;
-  flex: 1;
 }
 
 .aa-method-note {
@@ -398,102 +366,6 @@
   background: #f1f5f6;
   border: 1px dashed #b9c7cc;
   border-radius: 7px;
-}
-
-.aa-editor-backdrop {
-  z-index: 1250;
-  background: rgb(9 20 26 / 78%);
-}
-
-.aa-panel-editor {
-  display: flex;
-  flex-direction: column;
-  width: min(980px, 94vw);
-  max-height: 90vh;
-  overflow: hidden;
-  background: #f8fafb;
-  border: 1px solid #adbec6;
-  border-radius: 10px;
-  box-shadow: 0 26px 70px rgb(0 0 0 / 38%);
-}
-
-.aa-panel-editor > header,
-.aa-panel-editor > footer {
-  flex: 0 0 auto;
-  padding: 14px 18px;
-  background: #e8eff1;
-}
-
-.aa-panel-editor > header {
-  border-bottom: 1px solid #cad5da;
-}
-
-.aa-panel-editor > footer {
-  color: #617179;
-  border-top: 1px solid #cad5da;
-  font-size: 0.75rem;
-}
-
-.aa-editor-body {
-  display: grid;
-  gap: 16px;
-  min-height: 0;
-  padding: 18px;
-  overflow: auto;
-}
-
-.aa-panel-identity,
-.aa-thresholds,
-.aa-entry > div {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.aa-thresholds {
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  padding: 12px;
-  border: 1px solid #c7d3d8;
-  border-radius: 6px;
-}
-
-.aa-thresholds legend {
-  padding: 0 5px;
-  color: #344d57;
-  font-size: 0.78rem;
-  font-weight: 800;
-}
-
-.aa-entry-heading {
-  display: flex;
-  align-items: end;
-  justify-content: space-between;
-  gap: 16px;
-}
-
-.aa-entry-heading select {
-  max-width: 260px;
-}
-
-.aa-entry-list {
-  display: grid;
-  gap: 10px;
-}
-
-.aa-entry {
-  padding: 12px;
-  background: #fff;
-  border: 1px solid #cbd7db;
-  border-radius: 7px;
-}
-
-.aa-entry > header {
-  justify-content: flex-start;
-  margin-bottom: 10px;
-}
-
-.aa-entry > header .pt-button {
-  margin-left: auto;
 }
 
 @media (max-width: 900px) {

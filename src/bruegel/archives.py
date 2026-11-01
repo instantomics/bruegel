@@ -8,7 +8,6 @@ from pathlib import Path, PurePosixPath
 
 from .acquisition import file_md5
 
-
 EXTRACTION_POLICY = "regular-files-directories-and-declared-hardlinks-v2"
 
 

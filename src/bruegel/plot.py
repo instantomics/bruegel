@@ -1,10 +1,11 @@
+import pathlib
+
 import matplotlib as mpl
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import scanpy as sc
-import pathlib
 import polyptich as pp
+import scanpy as sc
 
 rectangle = mpl.path.Path(np.array([[-1, -1], [1, -1], [1, 1], [-1, 1], [-1, -1]]))
 circle = mpl.path.Path.unit_circle()
@@ -155,8 +156,6 @@ def read_tiff_slide(image_tif, extents, microns_per_pixel, axsize, desired_dpi=3
 
     if isinstance(image_tif, (pathlib.Path, str)):
         image_tif = tiffslide.TiffSlide(image_tif)
-    else:
-        image_tif = image_tif
 
     # calculate expected dpi based on axis sizes and extents
     size_pixels = np.diff(extents)[:, 0] / microns_per_pixel
@@ -501,8 +500,6 @@ def plot_spatial(
             norm = mpl.colors.Normalize()
         elif isinstance(norm, tuple):
             norm = mpl.colors.Normalize(*norm)
-        else:
-            norm = norm
 
         # remove spots with 0 value
         if remove_zeros:
@@ -674,7 +671,6 @@ def plot_spatial_multiple(
     # This part is a simplified version of the image plotting logic in plot_spatial
     ax.set_aspect("equal")
     if show_image and alpha_image > 0:
-        axsize = ax.get_window_extent().transformed(fig.dpi_scale_trans.inverted()).size
         # Simplified image reading logic. Assumes read_tiff_slide or similar is available and correct.
         # This avoids calling the full plot_spatial.
         img = None
@@ -863,7 +859,7 @@ def plot_spatial_legend(ax_legends, legends_info):
     for legend_info in legends_info:
         if legend_info["type"] == "colorbar":
             ax_legend = ax_legends.add_right(pp.grid.Panel((0.2, 1.5)))
-            cbar = mpl.colorbar.ColorbarBase(
+            mpl.colorbar.ColorbarBase(
                 ax_legend,
                 cmap=legend_info["cmap"],
                 norm=legend_info["norm"],
@@ -906,6 +902,7 @@ def plot_spatial_rgb(
     spot_to_pixel=None,
     layer=None,
     step_grid=None,
+    scalebar=False,
 ):
     """
     Parameters
@@ -1203,7 +1200,7 @@ def plot_spatial_rgb(
         
         ax.plot([x_start, x_end], [y_pos, y_pos], color='black', linewidth=4)
         ax.text((x_start + x_end) / 2, y_pos + 0.02 * (extents[1, 1] - extents[1, 0]), label, ha='center', va='bottom', color='black', fontsize=10)
-    elif show_scale:
+    else:
         width_um = extents[0, 1] - extents[0, 0]
         if width_um > 1000: size, label = 1000, "1000 µm"
         elif width_um > 100: size, label = 100, "100 µm"

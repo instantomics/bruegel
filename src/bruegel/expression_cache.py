@@ -10,7 +10,6 @@ from typing import Any, Literal
 
 import numpy as np
 
-
 _CACHE_SCHEMA_VERSION = 2
 
 

@@ -687,18 +687,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
-    const timer = window.setTimeout(
-      () => {
-        saveOverlayViewStates(project.project_id, alignedAnnotationOverlayStates);
-        saveOverlayViewStates(project.project_id, explorationOverlayStates, "exploration");
-      },
-      250
-    );
-    return () => window.clearTimeout(timer);
-  }, [overlayPreferencesReady, alignedAnnotationOverlayStates, explorationOverlayStates, project]);
-
-  useEffect(() => {
-    if (!project || !overlayPreferencesReady) return;
     saveViewerPreferences(project.project_id, { mode: workingMode, view: displayView, segmentationGroupId });
   }, [project, overlayPreferencesReady, workingMode, displayView, segmentationGroupId]);
 
@@ -868,6 +856,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     csrfToken: project?.csrf_token ?? "",
     enabled: Boolean(project && panelOverlay && overlayPreferencesReady && !descriptor)
   });
+  // Groups that follow a panel live in the panel file; the browser keeps only the rest.
+  const panelOverlayId = panelSync.activePanel ? panelOverlay?.overlay_id : undefined;
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    const timer = window.setTimeout(
+      () => {
+        const annotationStates = { ...alignedAnnotationOverlayStates };
+        if (panelOverlayId) delete annotationStates[panelOverlayId];
+        saveOverlayViewStates(project.project_id, annotationStates);
+        saveOverlayViewStates(project.project_id, explorationOverlayStates, "exploration");
+      },
+      250
+    );
+    return () => window.clearTimeout(timer);
+  }, [overlayPreferencesReady, alignedAnnotationOverlayStates, explorationOverlayStates, project, panelOverlayId]);
   // Marker evidence comes from the active panel, or from the sidebar groups named after cell types.
   const markerPanel = useMemo(() => {
     if (panelSync.activePanel) return markerPanelFrom(panelSync.activePanel, profileCellTypes);

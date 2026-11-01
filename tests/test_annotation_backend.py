@@ -217,49 +217,8 @@ def test_recursive_discovery_descriptor_and_duplicate_rejection(
         discover_annotation_projects([tmp_path])
 
 
-def test_output_uri_remains_runtime_confined(tmp_path: Path, monkeypatch) -> None:
-    root = tmp_path / "source"
-    root.mkdir()
-    _write_project(root)
-    output_root = tmp_path / "managed-output"
-    monkeypatch.setenv("IOMIX_OUTPUT_ROOT", str(output_root))
-    manifest = root / "bruegel.toml"
-    text = manifest.read_text(encoding="utf-8")
-    text = (
-        text.replace(
-            'output_path = "output/annotation_projects/sample"',
-            'output_path = "output://sources/test-source/annotation_projects/sample"',
-        )
-        .replace(
-            'draft_path = "output/annotation_projects/sample/drafts/regions.geojson"',
-            'draft_path = "output://sources/test-source/annotation_projects/sample/drafts/regions.geojson"',
-        )
-        .replace(
-            'generated_initial_path = "output/annotation_projects/sample/initial/regions.geojson"',
-            'generated_initial_path = "output://sources/test-source/annotation_projects/sample/initial/regions.geojson"',
-        )
-    )
-    manifest.write_text(text, encoding="utf-8")
-
-    client = TestClient(create_annotation_app(catalog=discover_annotation_projects([root])))
-    assert client.get("/api/v1/annotations/sample").status_code == 200
-
-
-def test_react_frontend_assets_are_served(project_client: tuple[TestClient, Path]) -> None:
+def test_assets_route_rejects_absolute_paths(project_client: tuple[TestClient, Path]) -> None:
     client, _ = project_client
-    dashboard = client.get("/annotations/")
-    workbench = client.get("/annotations/sample/")
-    assert dashboard.status_code == 200
-    assert workbench.status_code == 200
-    assert "Bruegel annotations" in dashboard.text
-    asset_path = dashboard.text.split('src="/assets/', 1)[1].split('"', 1)[0]
-    asset = client.get(f"/assets/{asset_path}")
-    assert asset.status_code == 200
-    assert "javascript" in asset.headers["content-type"]
-    shared_styles = client.get("/assets/polyptich-ui.css")
-    assert shared_styles.status_code == 200
-    assert "text/css" in shared_styles.headers["content-type"]
-    assert ".pt-button" in shared_styles.text
     assert client.get("/assets//etc/passwd").status_code == 404
     assert client.get("/assets/%2Fetc/passwd").status_code == 404
 

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -17,6 +17,7 @@ from shapely.geometry import MultiPolygon, Polygon, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 
+from .annotation_zones import ZoneIndex
 from .depth import DepthRange
 
 ALGORITHM_ID = "bruegel-marker-evidence-v1"
@@ -109,6 +110,8 @@ class AnnotationAssistanceRequest(_StrictModel):
     overlay_id: str | None = Field(default=None, min_length=1, max_length=200)
     # The annotator's active panel; without one, cells are only checked for geometry and types.
     panel: MarkerPanel | None = None
+    # Panels that replace it for cells lying in these zones of the project's saved zone group.
+    zone_panels: dict[str, MarkerPanel] = Field(default_factory=dict, max_length=100)
 
 
 class AutomaticFlag(_StrictModel):
@@ -158,6 +161,9 @@ class RankedSuggestion(_StrictModel):
 
 class CellAssistanceResult(_StrictModel):
     annotation_id: str
+    # The zone the cell lies in and the panel it was scored against.
+    zone: str | None = None
+    panel_id: str | None = None
     current_cell_type: str | None
     current_candidates: list[str]
     transcript_count: int | None
@@ -242,6 +248,7 @@ def register_annotation_assistance_routes(
     app: FastAPI,
     catalog: Any,
     load_transcripts: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray]],
+    load_zones: Callable[[Any], ZoneIndex | None] = lambda _project: None,
 ) -> None:
     """Register the read-only automatic analysis route."""
 
@@ -305,9 +312,30 @@ def register_annotation_assistance_routes(
             )
         vocabulary = [str(value) for value in cell_type_field.choices]
         panel = body.panel
-        source: Literal["request", "none"] = "request" if panel is not None else "none"
+        zones = load_zones(project) if body.zone_panels else None
+        if zones is not None:
+            unknown = sorted(set(body.zone_panels).difference(zones.vocabulary))
+            if unknown:
+                raise AnnotationAssistanceError(
+                    "annotation_assistance_zone_invalid",
+                    f"Unknown zones for this project: {unknown}",
+                    status_code=422,
+                )
+        zone_panels = body.zone_panels if zones is not None else {}
+        source: Literal["request", "none"] = (
+            "request" if panel is not None or zone_panels else "none"
+        )
         panel_revision = hashlib.sha256(
-            json.dumps(panel.model_dump(mode="json") if panel else None, sort_keys=True).encode()
+            json.dumps(
+                {
+                    "panel": panel.model_dump(mode="json") if panel else None,
+                    "zone_panels": {
+                        zone: item.model_dump(mode="json") for zone, item in zone_panels.items()
+                    },
+                    "zones": zones.revision if zone_panels and zones else None,
+                },
+                sort_keys=True,
+            ).encode()
         ).hexdigest()
 
         overlay_id: str | None = None
@@ -316,7 +344,7 @@ def register_annotation_assistance_routes(
         xs = np.empty(0, dtype=np.float64)
         ys = np.empty(0, dtype=np.float64)
         genes = np.empty(0, dtype=object)
-        if panel is not None:
+        if panel is not None or zone_panels:
             transcript_overlays = [
                 item for item in project.overlays if item.config.semantic_type == "transcripts"
             ]
@@ -359,6 +387,8 @@ def register_annotation_assistance_routes(
             genes=genes,
             depth=depth,
             dataset_observed_genes=observed_genes,
+            zones=zones,
+            zone_panels=zone_panels,
         )
 
 
@@ -378,8 +408,13 @@ def analyze_annotations(
     genes: np.ndarray,
     depth: DepthRange | None = None,
     dataset_observed_genes: set[str] | None = None,
+    zones: ZoneIndex | None = None,
+    zone_panels: Mapping[str, MarkerPanel] | None = None,
 ) -> AnnotationAssistanceResponse:
-    """Analyze an in-memory annotation document without modifying it."""
+    """Analyze an in-memory annotation document without modifying it.
+
+    A cell lying in a zone with a zone panel is scored against that panel instead of `panel`.
+    """
 
     if len(cell_type_vocabulary) != len(set(cell_type_vocabulary)) or not all(
         isinstance(value, str) and value for value in cell_type_vocabulary
@@ -390,19 +425,39 @@ def analyze_annotations(
             status_code=422,
         )
     cells, nuclei, feature_count = _parse_annotations(geojson, set(cell_type_vocabulary))
-    xs, ys, genes = _validate_transcripts(xs, ys, genes, panel is not None)
+    zone_panels = zone_panels or {}
+    cell_zones = {
+        cell.identifier: zones.zone_of_cell(cell.geometry) if zones and zone_panels else None
+        for cell in cells
+        if cell.geometry is not None
+    }
+    cell_panels = {
+        identifier: zone_panels.get(zone, panel) if zone is not None else panel
+        for identifier, zone in cell_zones.items()
+    }
+    used_panels = list(
+        {id(item): item for item in cell_panels.values() if item is not None}.values()
+    )
+    xs, ys, genes = _validate_transcripts(xs, ys, genes, panel is not None or bool(zone_panels))
     supported = set(cell_type_vocabulary)
-    supported_entries = (
-        [entry for entry in panel.entries if entry.cell_type in supported] if panel else []
+    supported_entries = {
+        id(item): [entry for entry in item.entries if entry.cell_type in supported]
+        for item in [*([panel] if panel else []), *zone_panels.values()]
+    }
+    unsupported = list(
+        dict.fromkeys(
+            entry.cell_type
+            for item in ([panel] if panel and not used_panels else used_panels)
+            for entry in item.entries
+            if entry.cell_type not in supported
+        )
     )
-    unsupported = (
-        [entry.cell_type for entry in panel.entries if entry.cell_type not in supported]
-        if panel
-        else []
-    )
-    evaluation_count = len(cells) * len(supported_entries)
-    evidence_value_count = len(cells) * sum(
-        len(entry.positive_genes) + len(entry.negative_genes) for entry in supported_entries
+    scored = [item for item in cell_panels.values() if item is not None]
+    evaluation_count = sum(len(supported_entries[id(item)]) for item in scored)
+    evidence_value_count = sum(
+        len(entry.positive_genes) + len(entry.negative_genes)
+        for item in scored
+        for entry in supported_entries[id(item)]
     )
     if (
         evaluation_count > MAX_CELL_TYPE_EVALUATIONS
@@ -478,10 +533,13 @@ def analyze_annotations(
             )
             continue
 
-        if panel is None:
+        zone = cell_zones[cell.identifier]
+        cell_panel = cell_panels[cell.identifier]
+        if cell_panel is None:
             results.append(
                 CellAssistanceResult(
                     annotation_id=cell.identifier,
+                    zone=zone,
                     current_cell_type=cell.cell_type,
                     current_candidates=cell.candidates,
                     transcript_count=None,
@@ -512,23 +570,23 @@ def analyze_annotations(
         unique, gene_counts = np.unique(cell_genes, return_counts=True)
         counts = {gene: int(count) for gene, count in zip(unique, gene_counts, strict=True)}
 
-        if total < panel.minimum_cell_transcripts:
+        if total < cell_panel.minimum_cell_transcripts:
             flags.append(
                 AutomaticFlag(
                     code="low_signal",
                     message=(
                         f"Cell has {total} transcripts; the panel minimum is "
-                        f"{panel.minimum_cell_transcripts}."
+                        f"{cell_panel.minimum_cell_transcripts}."
                     ),
                     details={
                         "transcript_count": total,
-                        "minimum_cell_transcripts": panel.minimum_cell_transcripts,
+                        "minimum_cell_transcripts": cell_panel.minimum_cell_transcripts,
                     },
                 )
             )
         evidence = [
-            _type_evidence(entry, counts, dataset_observed_genes, total, panel)
-            for entry in supported_entries
+            _type_evidence(entry, counts, dataset_observed_genes, total, cell_panel)
+            for entry in supported_entries[id(cell_panel)]
         ]
         ranked_evidence = sorted(
             (item for item in evidence if item.eligible and item.score is not None),
@@ -556,19 +614,19 @@ def analyze_annotations(
                         "net marker-score requirements."
                     ),
                     details={
-                        "minimum_cell_transcripts": panel.minimum_cell_transcripts,
-                        "minimum_positive_genes": panel.minimum_positive_genes,
+                        "minimum_cell_transcripts": cell_panel.minimum_cell_transcripts,
+                        "minimum_positive_genes": cell_panel.minimum_positive_genes,
                         "requires_positive_net_score": True,
                     },
                 )
             )
-        elif gap is not None and gap < panel.ambiguity_margin:
+        elif gap is not None and gap < cell_panel.ambiguity_margin:
             state = "ambiguous"
             flags.append(
                 AutomaticFlag(
                     code="ambiguous_marker_evidence",
                     message="The top marker-evidence scores are closer than the panel margin.",
-                    details={"score_gap": gap, "ambiguity_margin": panel.ambiguity_margin},
+                    details={"score_gap": gap, "ambiguity_margin": cell_panel.ambiguity_margin},
                 )
             )
         else:
@@ -581,7 +639,7 @@ def analyze_annotations(
                 and assigned_evidence is not None
                 and assigned_evidence.positive.dataset_observed_markers
                 and assigned_evidence.score is not None
-                and suggestions[0].score - assigned_evidence.score >= panel.ambiguity_margin
+                and suggestions[0].score - assigned_evidence.score >= cell_panel.ambiguity_margin
             ):
                 flags.append(
                     AutomaticFlag(
@@ -593,6 +651,8 @@ def analyze_annotations(
         results.append(
             CellAssistanceResult(
                 annotation_id=cell.identifier,
+                zone=zone,
+                panel_id=cell_panel.id,
                 current_cell_type=cell.cell_type,
                 current_candidates=cell.candidates,
                 transcript_count=total,

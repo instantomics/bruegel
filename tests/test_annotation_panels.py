@@ -23,7 +23,7 @@ def _client(tmp_path: Path) -> tuple[TestClient, Path, Path]:
                 project_id=project_id,
                 root=root,
                 manifest_path=root / "bruegel.toml",
-                config=SimpleNamespace(title=project_id),
+                config=SimpleNamespace(title=project_id, annotation_profile=None),
             )
         )
     app = FastAPI()
@@ -72,3 +72,32 @@ def test_panels_live_next_to_sources_and_reject_stale_edits(tmp_path: Path) -> N
     duplicate = client.get("/api/v1/panels")
     assert duplicate.status_code == 422
     assert duplicate.json()["error"]["code"] == "panel_duplicate"
+
+
+def test_a_zone_follows_at_most_one_panel_per_project(tmp_path: Path) -> None:
+    client, kidney, _ = _client(tmp_path)
+
+    def put(panel_id: str, projects: list[str], zones: list[str]) -> object:
+        panel = {"name": panel_id, "projects": projects, "zones": zones, "groups": []}
+        return client.put(f"/api/v1/panels/{panel_id}", json={"panel": panel, "source": "kidney"})
+
+    assert put("glomerulus", ["kidney-field"], ["Glomerulus"]).status_code == 200
+    assert 'zones = ["Glomerulus"]' in (kidney / "bruegel_panels/glomerulus.toml").read_text()
+    rejected = put("tubules", ["kidney-field"], ["Tubule", "Glomerulus"])
+    assert rejected.status_code == 422
+    assert rejected.json()["error"]["code"] == "panel_zone_conflict"
+    # The same zone name may follow another panel in a project the first panel does not serve.
+    assert put("liver-zones", ["liver-field"], ["Glomerulus"]).status_code == 200
+
+    # A conflict written by hand blocks the project's panels and is listed for repair.
+    (kidney / "bruegel_panels/tubules.toml").write_text(
+        'name = "Tubules"\nprojects = ["kidney-field"]\nzones = ["Glomerulus"]\n', encoding="utf-8"
+    )
+    blocked = client.get("/api/v1/annotations/kidney-field/panels")
+    assert blocked.status_code == 422
+    assert blocked.json()["error"]["code"] == "panel_zone_conflict"
+    library = client.get("/api/v1/panels").json()
+    assert library["zone_conflicts"] == [
+        {"project_id": "kidney-field", "zone": "Glomerulus", "panel_ids": ["glomerulus", "tubules"]}
+    ]
+    assert client.get("/api/v1/annotations/liver-field/panels").status_code == 200

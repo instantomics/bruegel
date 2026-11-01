@@ -50,7 +50,9 @@ from .annotation_projects import (
     ResolvedOverlay,
     ResolvedVectorGroup,
     discover_annotation_projects,
+    zone_choices,
 )
+from .annotation_zones import ZoneIndex, build_zone_index
 from .annotations import (
     VectorAnnotation,
     annotations_to_geojson,
@@ -81,6 +83,9 @@ _TRANSCRIPT_OVERLAY_CACHE_SIZE = 4
 _FEATURE_CACHE_SIZE = 32
 _RENDERED_TILE_CACHE_BYTES = 64 * 1024 * 1024
 _MAX_SELECTED_CATEGORIES = 128
+_MAX_STYLE_CATEGORIES = 512
+_CATEGORY_STYLE_CACHE_SIZE = 256
+_ZONE_CACHE_SIZE = 16
 _MAX_NUCLEUS_PROPOSAL_SELECTION = 10_000
 _NUCLEUS_PROPOSAL_OVERLAP_FRACTION = 0.5
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -169,6 +174,8 @@ class OverlayDescriptor(ApiModel):
     category_scaling_required: bool = False
     category_search_url: str | None = None
     category_tile_url: str | None = None
+    # POST a per-zone colour style here and fetch category tiles with ?style=<digest>.
+    category_style_url: str | None = None
     transcript_enrichment_url: str | None = None
     cell_density_url: str | None = None
 
@@ -183,6 +190,27 @@ class OverlayCategorySearchResponse(ApiModel):
     overlay_id: str
     query: str
     categories: list[OverlayCategory]
+
+
+class CategoryStyleEntry(ApiModel):
+    gene: str
+    color: str
+    size: float
+
+
+class CategoryStyleRequest(ApiModel):
+    """Gene colours outside every zone (fallback) and inside each named zone."""
+
+    fallback: list[CategoryStyleEntry] = Field(
+        default_factory=list, max_length=_MAX_SELECTED_CATEGORIES
+    )
+    zones: dict[
+        str, Annotated[list[CategoryStyleEntry], Field(max_length=_MAX_SELECTED_CATEGORIES)]
+    ] = Field(default_factory=dict, max_length=100)
+
+
+class CategoryStyleResponse(ApiModel):
+    style: str
 
 
 class AnnotationRegion(ApiModel):
@@ -313,6 +341,7 @@ class AnnotationProfileDescriptor(ApiModel):
     type: Literal["cell_nucleus"]
     group_id: str
     nucleus_proposal_group_id: str | None = None
+    zone_group_id: str | None = None
     accept_nucleus_proposals_url: str | None = None
 
 
@@ -1134,6 +1163,27 @@ def create_annotation_app(
         tuple[str, int], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
     ] = OrderedDict()
     rendered_tiles = TileCache(_RENDERED_TILE_CACHE_BYTES)
+    # Registered per-zone transcript styles by content digest; clients re-register after a restart.
+    category_styles: OrderedDict[str, _CategoryStyle] = OrderedDict()
+    zone_index_cache: OrderedDict[tuple[str, str], ZoneIndex] = OrderedDict()
+    zone_assignment_cache: OrderedDict[tuple[Any, ...], np.ndarray] = OrderedDict()
+
+    def current_zones(project: AnnotationProject) -> ZoneIndex | None:
+        """The project's saved zones, indexed once per revision."""
+        profile = project.config.annotation_profile
+        if profile is None or profile.zone_group_id is None:
+            return None
+        current = store.current(project, _group(project, profile.zone_group_id))
+        key = (project.project_id, current.revision)
+        index = zone_index_cache.get(key)
+        if index is None:
+            index = build_zone_index(current.payload, zone_choices(project), current.revision)
+            zone_index_cache[key] = index
+            if len(zone_index_cache) > _ZONE_CACHE_SIZE:
+                zone_index_cache.popitem(last=False)
+        else:
+            zone_index_cache.move_to_end(key)
+        return index
 
     app = FastAPI(title="Bruegel annotations", version="1")
     app.add_middleware(
@@ -1836,26 +1886,28 @@ def create_annotation_app(
         x: int,
         y: int,
         request: Request,
-        genes: list[str],
-        colors: list[str],
-        sizes: list[float],
+        style: _CategoryStyle,
         effect: Literal["dot", "ring"],
         ring_radius: float,
     ) -> Response:
         overlay = _categorical_overlay(project, overlay_id)
         depth = _request_depth(project, bool(overlay.config.depth_column), request)
         depth_filters = _depth_filters(project, overlay, depth)
-        selection = _category_selection(genes, colors, sizes)
+        fallback, zone_styles = style
+        zones = current_zones(project) if zone_styles else None
         rendering_effect = {"effect": effect}
         if effect == "ring":
             rendering_effect["ring_radius"] = ring_radius
+        if zone_styles:
+            rendering_effect["zone_selection"] = zone_styles
+            rendering_effect["zones_revision"] = zones.revision if zones else None
         etag = _asset_etag(
             overlay.path,
             {
                 "renderer": f"categorical-point-overlay-v{_OVERLAY_RENDERER_VERSION}",
                 "tile_size": TILE_SIZE,
                 "selectors": _overlay_selectors(overlay),
-                "selection": selection,
+                "selection": fallback,
                 "depth": depth.model_dump() if depth else None,
                 "depth_filters": depth_filters,
                 "tile": [z, x, y],
@@ -1866,7 +1918,10 @@ def create_annotation_app(
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
 
         def render() -> bytes | None:
-            selected_genes = tuple(item[0] for item in selection)
+            selections = (fallback, *(selection for _, selection in zone_styles))
+            selected_genes = tuple(
+                dict.fromkeys(gene for selection in selections for gene, _, _ in selection)
+            )
             key = (
                 *_overlay_cache_key(overlay),
                 "category-selection",
@@ -1881,10 +1936,29 @@ def create_annotation_app(
                     category_selection_cache.popitem(last=False)
             else:
                 category_selection_cache.move_to_end(key)
+            slots = None
+            if zones is not None and zones.geometries:
+                zone_key = (*key, "zones", zones.revision)
+                positions = zone_assignment_cache.get(zone_key)
+                if positions is None:
+                    positions = zones.zone_of_points(loaded[0], loaded[1])
+                    zone_assignment_cache[zone_key] = positions
+                    if len(zone_assignment_cache) > _ZONE_CACHE_SIZE:
+                        zone_assignment_cache.popitem(last=False)
+                else:
+                    zone_assignment_cache.move_to_end(zone_key)
+                # Style 0 is the fallback; zone styles follow in order.
+                lookup = np.zeros(len(zones.vocabulary) + 1, dtype=np.int16)
+                for slot, (zone, _) in enumerate(zone_styles, start=1):
+                    lookup[zones.vocabulary.index(zone) + 1] = slot
+                slots = lookup[positions + 1]
             return _render_categorical_overlay_tile(
                 *loaded,
-                colors={gene: color for gene, color, _ in selection},
-                sizes={gene: size for gene, _, size in selection},
+                styles=[
+                    {gene: (color, size) for gene, color, size in selection}
+                    for selection in selections
+                ],
+                slots=slots,
                 effect=effect,
                 ring_radius=ring_radius,
                 dimensions=_project_dimensions(project),
@@ -1963,9 +2037,28 @@ def create_annotation_app(
         gene: Annotated[list[str] | None, Query()] = None,
         color: Annotated[list[str] | None, Query()] = None,
         size: Annotated[list[float] | None, Query()] = None,
+        style: str | None = Query(default=None, max_length=64),
         effect: Literal["dot", "ring"] = "dot",
         ring_radius: float = Query(default=6, ge=2, le=20),
     ) -> Response:
+        # A `zones` query parameter only keys browser caches to the zone revision.
+        if style is None:
+            selection = (_category_selection(gene or [], color or [], size or []), ())
+        elif gene or color or size:
+            raise BackendError(
+                "annotation_overlay_selection_invalid",
+                "Give either a registered style or genes, not both.",
+                status_code=422,
+            )
+        else:
+            registered = category_styles.get(style)
+            if registered is None:
+                raise BackendError(
+                    "annotation_overlay_style_unknown",
+                    "Unknown transcript style; register it again.",
+                    status_code=404,
+                )
+            selection = registered
         return category_tile_response(
             _project(catalog, project_id),
             overlay_id,
@@ -1973,12 +2066,56 @@ def create_annotation_app(
             x,
             y,
             request,
-            gene or [],
-            color or [],
-            size or [],
+            selection,
             effect,
             ring_radius,
         )
+
+    @app.post(
+        "/api/v1/annotations/{project_id}/overlays/{overlay_id}/category-styles",
+        response_model=CategoryStyleResponse,
+    )
+    def register_category_style(
+        project_id: str, overlay_id: str, payload: CategoryStyleRequest
+    ) -> CategoryStyleResponse:
+        project = _project(catalog, project_id)
+        _categorical_overlay(project, overlay_id)
+        unknown = sorted(set(payload.zones).difference(zone_choices(project)))
+        if unknown:
+            raise BackendError(
+                "annotation_overlay_selection_invalid",
+                f"Unknown zones for this project: {unknown}",
+                status_code=422,
+            )
+
+        def selection(entries: list[CategoryStyleEntry]) -> tuple[tuple[str, str, float], ...]:
+            if not entries:
+                return ()
+            return _category_selection(
+                [item.gene for item in entries],
+                [item.color for item in entries],
+                [item.size for item in entries],
+            )
+
+        style: _CategoryStyle = (
+            selection(payload.fallback),
+            tuple((zone, selection(payload.zones[zone])) for zone in sorted(payload.zones)),
+        )
+        genes = {
+            gene for item in (style[0], *(item for _, item in style[1])) for gene, _, _ in item
+        }
+        if not genes or len(genes) > _MAX_STYLE_CATEGORIES:
+            raise BackendError(
+                "annotation_overlay_selection_invalid",
+                f"A style draws between 1 and {_MAX_STYLE_CATEGORIES} distinct genes.",
+                status_code=422,
+            )
+        digest = _identity_etag({"fallback": style[0], "zones": style[1]})
+        category_styles[digest] = style
+        category_styles.move_to_end(digest)
+        if len(category_styles) > _CATEGORY_STYLE_CACHE_SIZE:
+            category_styles.popitem(last=False)
+        return CategoryStyleResponse(style=digest)
 
     @app.post(
         "/api/v1/annotations/{project_id}/overlays/{overlay_id}/transcript-enrichment",
@@ -2107,9 +2244,7 @@ def create_annotation_app(
             x,
             y,
             request,
-            gene or [],
-            color or [],
-            size or [],
+            (_category_selection(gene or [], color or [], size or []), ()),
             effect,
             ring_radius,
         )
@@ -2231,7 +2366,7 @@ def create_annotation_app(
 
     register_project_management_routes(app, catalog)
     register_panel_routes(app, catalog)
-    register_annotation_assistance_routes(app, catalog, cached_transcript_overlay)
+    register_annotation_assistance_routes(app, catalog, cached_transcript_overlay, current_zones)
 
     @app.get("/")
     @app.get("/annotations/")
@@ -2380,6 +2515,11 @@ def _describe_project(
                     if overlay.config.category_column is not None
                     else None
                 ),
+                category_style_url=(
+                    f"{api_root}/overlays/{overlay.config.overlay_id}/category-styles"
+                    if overlay.config.category_column is not None and not query_suffix
+                    else None
+                ),
                 transcript_enrichment_url=(
                     f"{api_root}/overlays/{overlay.config.overlay_id}/transcript-enrichment"
                     if overlay.config.semantic_type == "transcripts" and overlay.path.is_file()
@@ -2484,6 +2624,7 @@ def _describe_project(
                 type=config.annotation_profile.type,
                 group_id=config.annotation_profile.group_id,
                 nucleus_proposal_group_id=config.annotation_profile.nucleus_proposal_group_id,
+                zone_group_id=config.annotation_profile.zone_group_id,
                 accept_nucleus_proposals_url=(
                     f"{api_root}/groups/{config.annotation_profile.group_id}/"
                     "nucleus-proposals/accept"
@@ -3338,6 +3479,13 @@ def _load_categorical_overlay(
     return xs[order], ys[order], values[order]
 
 
+# The fallback gene selection and the (zone, selection) pairs that replace it inside zones.
+_CategoryStyle = tuple[
+    tuple[tuple[str, str, float], ...],
+    tuple[tuple[str, tuple[tuple[str, str, float], ...]], ...],
+]
+
+
 def _category_selection(
     genes: list[str], colors: list[str], sizes: list[float]
 ) -> tuple[tuple[str, str, float], ...]:
@@ -3418,8 +3566,8 @@ def _render_categorical_overlay_tile(
     ys: np.ndarray,
     values: np.ndarray,
     *,
-    colors: dict[str, str],
-    sizes: dict[str, float],
+    styles: list[dict[str, tuple[str, float]]],
+    slots: np.ndarray | None,
     effect: Literal["dot", "ring"],
     ring_radius: float,
     dimensions: tuple[int, int, list[list[int]]],
@@ -3427,6 +3575,10 @@ def _render_categorical_overlay_tile(
     x: int,
     y: int,
 ) -> bytes | None:
+    """Draw each point in its style's colour and size; `slots` picks a style per point (else 0).
+
+    A gene absent from a point's style is not drawn there.
+    """
     from PIL import Image, ImageColor, ImageDraw
 
     height, width, shapes = dimensions
@@ -3437,24 +3589,32 @@ def _render_categorical_overlay_tile(
     if x * TILE_SIZE * scale >= width or y * TILE_SIZE * scale >= height:
         return None
     canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
-    if z >= max(0, max_zoom - 5):
+    sizes = [size for style in styles for _, size in style.values()]
+    if z >= max(0, max_zoom - 5) and sizes:
         xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
         ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
         effect_margin = ring_radius * scale if effect == "ring" else 0
-        margin = max(max(sizes.values()) + effect_margin, 0.5 * scale)
+        margin = max(max(sizes) + effect_margin, 0.5 * scale)
         left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
         selected = (
             np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
             + left
         )
         draw = ImageDraw.Draw(canvas, "RGBA")
-        rgb_colors = {name: ImageColor.getrgb(color) for name, color in colors.items()}
+        rgb_styles = [
+            {name: (ImageColor.getrgb(color), size) for name, (color, size) in style.items()}
+            for style in styles
+        ]
         for index in selected:
+            entry = rgb_styles[int(slots[index]) if slots is not None else 0].get(
+                str(values[index])
+            )
+            if entry is None:
+                continue
+            color, size = entry
             px = (float(xs[index]) - xmin) / scale
             py = (float(ys[index]) - ymin) / scale
-            category = str(values[index])
-            color = rgb_colors[category]
-            radius = max(0.5, sizes[category] / scale)
+            radius = max(0.5, size / scale)
             bounds = (px - radius, py - radius, px + radius, py + radius)
             if effect == "ring":
                 radius += ring_radius

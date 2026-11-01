@@ -16,6 +16,7 @@ from .depth import DepthAxis
 JsonScalar = str | int | float | bool | None
 JsonFieldValue = JsonScalar | list[JsonScalar]
 _ID_PATTERN = r"^[A-Za-z0-9][A-Za-z0-9._-]*$"
+ZONE_FIELD = "zone"
 
 
 class ManifestError(ValueError):
@@ -208,6 +209,9 @@ class AnnotationProfileConfig(StrictModel):
     type: Literal["cell_nucleus"]
     group_id: str = Field(pattern=_ID_PATTERN)
     nucleus_proposal_group_id: str | None = Field(default=None, pattern=_ID_PATTERN)
+    # Histological zones (an editable polygon group with a `zone` choice field) that select the
+    # transcript panel per transcript and per cell.
+    zone_group_id: str | None = Field(default=None, pattern=_ID_PATTERN)
 
 
 def _resolve_field_choices(fields: list[FieldConfig]) -> list[FieldConfig]:
@@ -327,6 +331,8 @@ def _validate_annotation_profile(
                 "profiles with Empty annotations require an optional scalar empty_region_type "
                 "field with choices"
             )
+    if profile.zone_group_id is not None:
+        _validate_zone_group(profile, groups)
     if profile.nucleus_proposal_group_id is None:
         return
     proposals = next(
@@ -342,6 +348,29 @@ def _validate_annotation_profile(
         raise ValueError("cell_nucleus proposal group must be read-only and polygon-only")
     if proposals.fixed_properties.get("annotation_kind") != "Nucleus":
         raise ValueError("cell_nucleus proposal group must fix annotation_kind to 'Nucleus'")
+
+
+def _validate_zone_group(profile: AnnotationProfileConfig, groups: list[VectorGroupConfig]) -> None:
+    if profile.zone_group_id in {profile.group_id, profile.nucleus_proposal_group_id}:
+        raise ValueError("the zone group must differ from the cell and nucleus proposal groups")
+    zones = next((item for item in groups if item.group_id == profile.zone_group_id), None)
+    if zones is None:
+        raise ValueError(f"annotation_profile names unknown zone group {profile.zone_group_id!r}")
+    if not zones.editable or zones.geometry_types != ["polygon"]:
+        raise ValueError("the zone group must be editable and polygon-only")
+    field = next((item for item in zones.fields if item.name == ZONE_FIELD), None)
+    if field is None or field.value_type != "str" or field.multiple or not field.choices:
+        raise ValueError(f"the zone group needs a scalar string {ZONE_FIELD!r} field with choices")
+
+
+def zone_choices(project: AnnotationProject) -> list[str]:
+    """The project's zone vocabulary; empty without a zone group."""
+    profile = project.config.annotation_profile
+    if profile is None or profile.zone_group_id is None:
+        return []
+    group = project.group(profile.zone_group_id)
+    field = next(item for item in group.config.fields if item.name == ZONE_FIELD)
+    return [str(value) for value in field.choices]
 
 
 class ProjectConfig(StrictModel):
@@ -799,4 +828,5 @@ __all__ = [
     "ProjectCatalog",
     "discover_annotation_projects",
     "load_manifest",
+    "zone_choices",
 ]

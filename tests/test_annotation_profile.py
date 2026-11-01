@@ -162,6 +162,7 @@ def test_profile_manifest_resolves_choices_and_exposes_opt_in_descriptor(tmp_pat
         "type": "cell_nucleus",
         "group_id": "annotations",
         "nucleus_proposal_group_id": "cellpose_nuclei",
+        "zone_group_id": None,
         "accept_nucleus_proposals_url": (
             "/api/v1/annotations/profile/groups/annotations/nucleus-proposals/accept"
         ),

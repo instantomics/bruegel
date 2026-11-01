@@ -20,6 +20,8 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from .annotation_projects import zone_choices
+
 PANEL_DIRECTORY = "bruegel_panels"
 DEFAULT_MINIMUM_CELL_TRANSCRIPTS = 20
 DEFAULT_MINIMUM_POSITIVE_GENES = 1
@@ -80,6 +82,8 @@ class PanelGroup(_StrictModel):
 class Panel(_StrictModel):
     name: str = Field(min_length=1, max_length=120)
     projects: list[str] = Field(default_factory=list, max_length=1000)
+    # Zone values (of the linked projects' zone groups) whose cells and transcripts use this panel.
+    zones: list[str] = Field(default_factory=list, max_length=100)
     groups: list[PanelGroup] = Field(default_factory=list, max_length=200)
     minimum_cell_transcripts: int = Field(
         default=DEFAULT_MINIMUM_CELL_TRANSCRIPTS, ge=0, le=1_000_000
@@ -99,6 +103,13 @@ class Panel(_StrictModel):
     def validate_projects(cls, value: list[str]) -> list[str]:
         if len(value) != len(set(value)) or any(not item or item != item.strip() for item in value):
             raise ValueError("linked project IDs must be unique and non-empty")
+        return value
+
+    @field_validator("zones")
+    @classmethod
+    def validate_zones(cls, value: list[str]) -> list[str]:
+        if len(value) != len(set(value)) or any(not item or item != item.strip() for item in value):
+            raise ValueError("zones must be unique and non-empty")
         return value
 
     @model_validator(mode="after")
@@ -150,6 +161,8 @@ def panel_to_toml(panel: Panel) -> str:
     """Serialize with stable key order, so edits produce small diffs."""
 
     lines = [f"name = {_toml_string(panel.name)}", f"projects = {_toml_value(panel.projects)}"]
+    if panel.zones:
+        lines.append(f"zones = {_toml_value(panel.zones)}")
     for key, default in (
         ("minimum_cell_transcripts", DEFAULT_MINIMUM_CELL_TRANSCRIPTS),
         ("minimum_positive_genes", DEFAULT_MINIMUM_POSITIVE_GENES),
@@ -186,6 +199,39 @@ def _read_panel(path: Path, source: str) -> StoredPanel:
     )
 
 
+class ZoneConflict(BaseModel):
+    project_id: str
+    zone: str
+    panel_ids: list[str]
+
+    def message(self) -> str:
+        return (
+            f"Zone {self.zone!r} of project {self.project_id!r} is claimed by panels "
+            f"{', '.join(self.panel_ids)}; each zone follows one panel."
+        )
+
+
+def zone_conflicts(panels: Iterable[StoredPanel]) -> list[ZoneConflict]:
+    """Zones that more than one panel linked to the same project claims."""
+    claims: dict[tuple[str, str], list[str]] = {}
+    for panel in panels:
+        for project in panel.projects:
+            for zone in panel.zones:
+                claims.setdefault((project, zone), []).append(panel.id)
+    return [
+        ZoneConflict(project_id=project, zone=zone, panel_ids=sorted(ids))
+        for (project, zone), ids in sorted(claims.items())
+        if len(ids) > 1
+    ]
+
+
+def _raise_conflicts(conflicts: list[ZoneConflict]) -> None:
+    if conflicts:
+        raise PanelError(
+            "panel_zone_conflict", " ".join(conflict.message() for conflict in conflicts)
+        )
+
+
 class PanelStore:
     """Panels in the ``bruegel_panels`` directories of the given source directories."""
 
@@ -218,7 +264,9 @@ class PanelStore:
         return [_read_panel(path, source) for path, source in self._files().values()]
 
     def for_project(self, project_id: str) -> list[StoredPanel]:
-        return [panel for panel in self.panels() if project_id in panel.projects]
+        linked = [panel for panel in self.panels() if project_id in panel.projects]
+        _raise_conflicts([item for item in zone_conflicts(linked) if item.project_id == project_id])
+        return linked
 
     def save(
         self, panel_id: str, panel: Panel, *, expected_revision: str | None, source: str | None
@@ -251,6 +299,11 @@ class PanelStore:
                     f"Panel {panel_id!r} changed since it was loaded; reload it before saving.",
                     status_code=412,
                 )
+        candidate = StoredPanel(**panel.model_dump(), id=panel_id, source="", revision="")
+        others = [item for item in self.panels() if item.id != panel_id]
+        _raise_conflicts(
+            [item for item in zone_conflicts([*others, candidate]) if panel_id in item.panel_ids]
+        )
         text = panel_to_toml(panel)
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f".{path.name}.tmp")
@@ -278,12 +331,15 @@ class PanelProject(BaseModel):
     project_id: str
     title: str
     source: str
+    # The project's zone vocabulary, which linked panels can claim zones from.
+    zones: list[str] = Field(default_factory=list)
 
 
 class PanelLibraryResponse(BaseModel):
     panels: list[StoredPanel]
     sources: list[PanelSource]
     projects: list[PanelProject]
+    zone_conflicts: list[ZoneConflict] = Field(default_factory=list)
     csrf_token: str
 
 
@@ -321,18 +377,21 @@ def register_panel_routes(app: Any, catalog: Any) -> None:
     def list_panels() -> PanelLibraryResponse:
         catalog.refresh()
         current = store()
+        panels = current.panels()
         return PanelLibraryResponse(
-            panels=current.panels(),
+            panels=panels,
             sources=current.sources(),
             projects=[
                 PanelProject(
                     project_id=project.project_id,
                     title=project.config.title,
                     source=project.root.name,
+                    zones=zone_choices(project),
                 )
                 for project in catalog
                 if project.manifest_path.is_file()
             ],
+            zone_conflicts=zone_conflicts(panels),
             csrf_token=app.state.csrf_token,
         )
 

@@ -1997,7 +1997,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
                 ? drawingPreferences.freehand
-                  ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish.`
+                  ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish. Hold Space to pan.`
                   : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish.`
                 : null;
   const touchScreen = window.matchMedia("(pointer: coarse)").matches;

@@ -2103,8 +2103,28 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
     const profileOutline = groupId === profileGroupId && olType === "Polygon";
     const freehand = profileOutline && profileDrawing.freehand;
-    const draw = new Draw({ source, type: olType, stopClick: true, freehand });
-    const snap = new Snap({ source });
+    // Holding Space lets a drag pan the map instead of drawing.
+    let spaceHeld = false;
+    const target = map.getTargetElement();
+    const onSpace = (event: KeyboardEvent) => {
+      if (event.code !== "Space") return;
+      if ((event.target as HTMLElement | null)?.closest("input, select, textarea, [contenteditable='true']")) return;
+      event.preventDefault();
+      spaceHeld = event.type === "keydown";
+      target.classList.toggle("space-pan", spaceHeld);
+    };
+    const releaseSpace = () => {
+      spaceHeld = false;
+      target.classList.remove("space-pan");
+    };
+    const draw = new Draw({
+      source,
+      type: olType,
+      stopClick: true,
+      freehandCondition: freehand ? () => !spaceHeld : (event) => shiftKeyOnly(event) && !spaceHeld
+    });
+    // Snapping pulls a traced outline onto every neighbouring edge it passes; only clicks snap.
+    const snap = freehand ? null : new Snap({ source });
     draw.on("drawend", (event) => {
       const geometry = event.feature.getGeometry();
       const resolution = map.getView().getResolution();
@@ -2136,12 +2156,19 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       });
     });
     map.addInteraction(draw);
-    map.addInteraction(snap);
+    if (snap) map.addInteraction(snap);
     activeDrawRef.current = draw;
+    window.addEventListener("keydown", onSpace, true);
+    window.addEventListener("keyup", onSpace, true);
+    window.addEventListener("blur", releaseSpace);
     return () => {
       if (activeDrawRef.current === draw) activeDrawRef.current = null;
       map.removeInteraction(draw);
-      map.removeInteraction(snap);
+      if (snap) map.removeInteraction(snap);
+      window.removeEventListener("keydown", onSpace, true);
+      window.removeEventListener("keyup", onSpace, true);
+      window.removeEventListener("blur", releaseSpace);
+      releaseSpace();
     };
   }, [activeGroupId, drawMode, lockedGroupIdsKey, profileGroupId, profileDrawing.freehand]);
 

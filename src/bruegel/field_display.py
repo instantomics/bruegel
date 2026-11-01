@@ -86,6 +86,39 @@ def write_pyramid(path: Path, pixels: np.ndarray, name: str, *, depth: bool = Fa
     )
 
 
+def resample_rgb(level: Any, image_to_grid: np.ndarray, window: tuple[int, int, int, int]) -> np.ndarray:
+    """Bilinearly resample an RGB image onto pixels [x0, x1) x [y0, y1) of a target grid.
+
+    `level` is a lazily sliceable (y, x, rgb) array, such as one level of a registered
+    H&E, and `image_to_grid` the 3x3 affine from its pixels to target-grid pixels.
+    Pixels outside the image are white. Returns uint8 (rgb, y, x).
+    """
+    x0, y0, x1, y1 = window
+    inverse = np.linalg.inv(np.asarray(image_to_grid, dtype=np.float64))
+    cols, rows = np.meshgrid(np.arange(x0, x1, dtype=np.float64), np.arange(y0, y1, dtype=np.float64))
+    he_x = inverse[0, 0] * cols + inverse[0, 1] * rows + inverse[0, 2]
+    he_y = inverse[1, 0] * cols + inverse[1, 1] * rows + inverse[1, 2]
+    height, width = level.shape[:2]
+    left, top = max(int(np.floor(he_x.min())) - 1, 0), max(int(np.floor(he_y.min())) - 1, 0)
+    right, bottom = min(int(np.ceil(he_x.max())) + 2, width), min(int(np.ceil(he_y.max())) + 2, height)
+    if left >= right or top >= bottom:
+        raise ValueError("window lies outside the image")
+    patch = np.asarray(level[top:bottom, left:right], dtype=np.float32)
+    u, v = he_x - left, he_y - top
+    u0 = np.clip(np.floor(u).astype(np.int64), 0, patch.shape[1] - 2)
+    v0 = np.clip(np.floor(v).astype(np.int64), 0, patch.shape[0] - 2)
+    du, dv = np.clip(u - u0, 0, 1)[..., None], np.clip(v - v0, 0, 1)[..., None]
+    rgb = (
+        patch[v0, u0] * (1 - du) * (1 - dv)
+        + patch[v0, u0 + 1] * du * (1 - dv)
+        + patch[v0 + 1, u0] * (1 - du) * dv
+        + patch[v0 + 1, u0 + 1] * du * dv
+    )
+    outside = (he_x < 0) | (he_y < 0) | (he_x > width - 1) | (he_y > height - 1)
+    rgb[outside] = 255
+    return np.moveaxis(np.round(rgb).astype(np.uint8), -1, 0)
+
+
 def depth_slices(z: np.ndarray, plane_um: np.ndarray, plane_sharpness: np.ndarray) -> dict[str, Any]:
     """Thin transcript slices through the section, each paired with its nearest DAPI plane.
 

@@ -12,4 +12,18 @@ describe("save response rehydration", () => {
     expect(savedGroupNeedsRehydration(current, normalized, true, false)).toBe(true);
     expect(savedGroupNeedsRehydration(current, normalized, false, false)).toBe(false);
   });
+
+  it("does not reload a group whose saved copy differs only in feature order", () => {
+    const a = { type: "Feature", id: "a", geometry: null, properties: { cell_type: "T" } };
+    const b = { type: "Feature", id: "b", geometry: null, properties: {} };
+    const local = { type: "FeatureCollection", features: [b, a] };
+
+    expect(savedGroupNeedsRehydration(local, { type: "FeatureCollection", features: [a, b] }, true, false)).toBe(false);
+    expect(savedGroupNeedsRehydration(
+      local,
+      { type: "FeatureCollection", features: [{ ...a, properties: { cell_type: "B" } }, b] },
+      true,
+      false
+    )).toBe(true);
+  });
 });

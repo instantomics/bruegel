@@ -5,16 +5,19 @@ import Collection from "ol/Collection";
 import OlFeature, { type FeatureLike } from "ol/Feature";
 import GeoJSON from "ol/format/GeoJSON";
 import OlLineString from "ol/geom/LineString";
+import OlMultiPoint from "ol/geom/MultiPoint";
 import OlMultiPolygon from "ol/geom/MultiPolygon";
 import OlPolygon from "ol/geom/Polygon";
 import OlMap from "ol/Map";
 import Overlay from "ol/Overlay";
+import type { EventsKey } from "ol/events";
 import { unByKey } from "ol/Observable";
+import { getUid } from "ol/util";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
 import { altKeyOnly, pointerMove, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
-import { createEmpty, extend, intersects } from "ol/extent";
+import { createEmpty, extend, intersects, type Extent } from "ol/extent";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
 import { addCoordinateTransforms } from "ol/proj";
@@ -41,6 +44,7 @@ import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer, ViewerTileSource, type ViewerTileLayer } from "./tileRendering";
 import type { DrawingPreferences } from "./viewPreferences";
 import type {
+  AnnotationDiagnostic,
   AnnotationValue,
   ComparisonFeatureStyle,
   CellViewColorBy,
@@ -84,7 +88,7 @@ interface MapEditorProps {
   fillEmptyRegionType: string | null;
   expandToGapMode: boolean;
   polygonOperation: PolygonOperation | null;
-  vertexDeleteMode: boolean;
+  vertexMode: "edit" | "delete" | null;
   bulkSelectMode: boolean;
   lockedGroupIds: string[];
   profileGroupId: string | null;
@@ -105,7 +109,7 @@ interface MapEditorProps {
   // Field-pixel boxes [x0, y0, x1, y1] to review; the view follows the active one.
   reviewRegions?: Array<[number, number, number, number]>;
   activeReviewRegion?: number;
-  onGroupChange: (groupId: string, geojson: FeatureCollection) => void;
+  onGroupChange: (groupId: string, geojson: FeatureCollection, diagnostics?: AnnotationDiagnostic[]) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
   onOperationError: (message: string | null) => void;
@@ -397,6 +401,33 @@ function normalizeProperties(feature: VectorFeature): Record<string, AnnotationV
   return properties;
 }
 
+interface ReconcileEntry {
+  signature: string;
+  extent: Extent;
+  id: string;
+  kind: unknown;
+}
+
+// Everything the cell-nucleus pairing of one feature depends on; a changed entry marks its surroundings for re-pairing.
+function reconcileEntry(feature: VectorFeature): ReconcileEntry {
+  const geometry = feature.getGeometry();
+  const id = featureIdentifier(feature);
+  const kind = feature.get("annotation_kind");
+  return {
+    signature: [
+      geometry ? getUid(geometry) : "",
+      geometry?.getRevision() ?? -1,
+      id,
+      kind,
+      feature.get("cell_type"),
+      JSON.stringify(feature.get("cell_type_candidates") ?? null)
+    ].join("\u0000"),
+    extent: geometry ? [...geometry.getExtent()] : createEmpty(),
+    id,
+    kind
+  };
+}
+
 function featureIdentifier(feature: VectorFeature): string {
   return String(
     feature.get("_bruegel_selection_id") ?? feature.getId() ?? feature.get("instance_id") ?? ""
@@ -420,7 +451,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     fillEmptyRegionType,
     expandToGapMode,
     polygonOperation,
-    vertexDeleteMode,
+    vertexMode,
     bulkSelectMode,
     lockedGroupIds,
     profileGroupId,
@@ -461,6 +492,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const focusedFeatureRef = useRef<VectorFeature | null>(null);
   const modifyFeaturesRef = useRef(new Collection<VectorFeature>());
   const modifyingGroupIdsRef = useRef(new Set<string>());
+  const reconcileSnapshotRef = useRef(new globalThis.Map<VectorFeature, ReconcileEntry>());
+  const profileDiagnosticsRef = useRef(new globalThis.Map<string, AnnotationDiagnostic>());
   const activeGroupRef = useRef(activeGroupId);
   const drawPropertiesRef = useRef(drawProperties);
   const profileDrawingRef = useRef(profileDrawing);
@@ -471,7 +504,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onOperationErrorRef = useRef(onOperationError);
   const onSplitCompleteRef = useRef(onSplitComplete);
   const onExpandToCompleteRef = useRef(onExpandToComplete);
-  const vertexDeleteModeRef = useRef(vertexDeleteMode);
+  const vertexModeRef = useRef(vertexMode);
+  const modifyRef = useRef<Modify | null>(null);
+  const vertexLayerRef = useRef<VectorLayer<VectorSource<VectorFeature>> | null>(null);
   const bulkSelectModeRef = useRef(bulkSelectMode);
   const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
   const applySplitCutsRef = useRef<(() => void) | null>(null);
@@ -500,7 +535,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   onExpandToCompleteRef.current = onExpandToComplete;
   const onSuggestionPickRef = useRef(onSuggestionPick);
   onSuggestionPickRef.current = onSuggestionPick;
-  vertexDeleteModeRef.current = vertexDeleteMode;
+  vertexModeRef.current = vertexMode;
   bulkSelectModeRef.current = bulkSelectMode;
   profileDisplayModeRef.current = profileDisplayMode;
   profileLineWeightRef.current = profileLineWeight;
@@ -653,15 +688,70 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }
   }
 
-  function reconcileProfileSource(groupId: string): void {
+  function snapshotProfileSource(groupId: string): void {
+    if (groupId !== profileGroupId) return;
+    const snapshot = reconcileSnapshotRef.current;
+    snapshot.clear();
+    for (const feature of sourcesRef.current.get(groupId)?.getFeatures() ?? []) {
+      snapshot.set(feature, reconcileEntry(feature));
+    }
+  }
+
+  // Re-pairs nuclei with cells only around the features that changed since the last call; `full` re-pairs everything.
+  function reconcileProfileSource(groupId: string, full = false): void {
     if (groupId !== profileGroupId) return;
     const source = sourcesRef.current.get(groupId);
     if (!source) return;
+    const snapshot = reconcileSnapshotRef.current;
+    const diagnostics = profileDiagnosticsRef.current;
     const features = source.getFeatures();
-    const cells = features.filter((feature) => feature.get("annotation_kind") === "Cell");
-    const diagnosticIds = new Set<string>();
-    for (const feature of features) {
+    const touched = new Set<VectorFeature>();
+    if (full) {
+      snapshot.clear();
+      diagnostics.clear();
+      for (const feature of features) touched.add(feature);
+    } else {
+      const present = new Set(features);
+      const regions: Extent[] = [];
+      const changedCellIds = new Set<string>();
+      for (const [feature, entry] of snapshot) {
+        if (present.has(feature)) continue;
+        snapshot.delete(feature);
+        diagnostics.delete(entry.id);
+        regions.push(entry.extent);
+        if (entry.kind === "Cell") changedCellIds.add(entry.id);
+      }
+      for (const feature of features) {
+        const previous = snapshot.get(feature);
+        const next = reconcileEntry(feature);
+        if (previous?.signature === next.signature) continue;
+        touched.add(feature);
+        regions.push(next.extent);
+        if (next.kind === "Cell") changedCellIds.add(next.id);
+        if (previous) {
+          regions.push(previous.extent);
+          if (previous.kind === "Cell") changedCellIds.add(previous.id);
+          if (previous.id !== next.id) diagnostics.delete(previous.id);
+        }
+      }
+      for (const extent of regions) {
+        for (const feature of source.getFeaturesInExtent(extent)) {
+          if (feature.get("annotation_kind") === "Nucleus") touched.add(feature);
+        }
+      }
+      if (changedCellIds.size > 0) {
+        for (const feature of features) {
+          if (
+            feature.get("annotation_kind") === "Nucleus" &&
+            changedCellIds.has(String(feature.get("parent_cell_id") ?? ""))
+          ) touched.add(feature);
+        }
+      }
+    }
+    for (const feature of touched) {
       const kind = feature.get("annotation_kind");
+      const id = featureIdentifier(feature);
+      diagnostics.delete(id);
       if (kind === "Cell" || kind === "Type region") {
         feature.set("parent_cell_id", null, true);
         feature.set("empty_region_type", null, true);
@@ -678,9 +768,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         const inner = geometry
           ? geojsonFormat.writeGeometryObject(geometry) as GeoJsonGeometry
           : null;
-        const containing = cells.flatMap((cell) => {
+        const nearbyCells = geometry
+          ? source.getFeaturesInExtent(geometry.getExtent()).filter((cell) => cell.get("annotation_kind") === "Cell")
+          : [];
+        const containing = nearbyCells.flatMap((cell) => {
           const cellGeometry = cell.getGeometry();
-          if (!inner || !cellGeometry || !geometry || !intersects(cellGeometry.getExtent(), geometry.getExtent())) return [];
+          if (!inner || !cellGeometry) return [];
           const outer = geojsonFormat.writeGeometryObject(cellGeometry) as GeoJsonGeometry;
           const overlap = nucleusCellOverlap(outer, inner);
           return overlap >= MIN_NUCLEUS_CELL_OVERLAP ? [{ cell, overlap }] : [];
@@ -714,7 +807,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             true
           );
         }
-        if (containing.length > 1) diagnosticIds.add(featureIdentifier(feature));
+        if (parent && containing.length > 1) {
+          diagnostics.set(id, {
+            code: "multiple_containing_cells",
+            nucleus_id: id,
+            parent_cell_id: featureIdentifier(parent),
+            containing_cell_ids: containing.map(({ cell }) => featureIdentifier(cell))
+          });
+        }
       } else if (kind === null || kind === undefined) {
         feature.set("parent_cell_id", null, true);
         const primary = feature.get("cell_type");
@@ -731,9 +831,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         feature.set("cell_type", null, true);
         feature.set("cell_type_candidates", [], true);
       }
-      feature.set("_bruegel_diagnostic", diagnosticIds.has(featureIdentifier(feature)), true);
+      feature.set("_bruegel_diagnostic", diagnostics.has(id), true);
       feature.changed();
     }
+    for (const feature of touched) snapshot.set(feature, reconcileEntry(feature));
   }
 
   function selectionFor(feature: VectorFeature, includeGeometry: boolean): SelectedAnnotation | null {
@@ -781,6 +882,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   useEffect(updateModifySelection, [lockedGroupIdsKey]);
 
+  useEffect(() => {
+    modifyRef.current?.setActive(vertexMode !== null);
+    vertexLayerRef.current?.setVisible(vertexMode !== null);
+    vertexLayerRef.current?.changed();
+  }, [vertexMode]);
+
   function emitSelection(): void {
     const features = selectedFeatures();
     const focused = focusedFeatureRef.current;
@@ -806,7 +913,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       selection?.clear();
       selection?.extend(normalized);
     }
-    onGroupChangeRef.current(groupId, serializeSource(groupId));
+    onGroupChangeRef.current(
+      groupId,
+      serializeSource(groupId),
+      groupId === profileGroupId ? [...profileDiagnosticsRef.current.values()] : undefined
+    );
     if (selectedFeatures().some((feature) => feature.get("_bruegel_group") === groupId)) {
       emitSelection();
     }
@@ -1334,7 +1445,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       }
       source.clear(true);
       source.addFeatures(readGroupFeatures(groupId, geojson));
-      reconcileProfileSource(groupId);
+      reconcileProfileSource(groupId, true);
       const restored = source.getFeatures().filter((feature) => selectedIds.includes(featureIdentifier(feature)));
       selection?.extend(restored);
       focusedFeatureRef.current = source.getFeatures().find((feature) => featureIdentifier(feature) === focusedId) ?? null;
@@ -1648,12 +1759,57 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       condition: (event) => {
         const feature = modifyFeaturesRef.current.item(0);
         const groupId = String(feature?.get("_bruegel_group") ?? "");
-        return groupIsEditable(groupId) && primaryAction(event);
+        return vertexModeRef.current !== null && groupIsEditable(groupId) && primaryAction(event);
       },
       deleteCondition: (event) =>
-        singleClick(event) && (vertexDeleteModeRef.current || altKeyOnly(event)),
-      insertVertexCondition: () => !vertexDeleteModeRef.current,
-      style: () => (vertexDeleteModeRef.current ? deleteVertexStyle : modifyStyle)
+        singleClick(event) && (vertexModeRef.current === "delete" || altKeyOnly(event)),
+      insertVertexCondition: () => vertexModeRef.current !== "delete",
+      style: () => (vertexModeRef.current === "delete" ? deleteVertexStyle : modifyStyle)
+    });
+    // Vertices can only be dragged inside the vertex tool, so clicking a cell elsewhere never moves one.
+    modify.setActive(vertexModeRef.current !== null);
+    const handleStyle = (fill: string, stroke: string) => new Style({
+      image: new CircleStyle({
+        radius: coarsePointer ? 6 : 4,
+        fill: new Fill({ color: fill }),
+        stroke: new Stroke({ color: stroke, width: 2 })
+      })
+    });
+    const moveHandleStyle = handleStyle("#ffffff", "#e88922");
+    const deleteHandleStyle = handleStyle("#ff5a36", "#ffffff");
+    // A stand-in feature: Select styles the selected feature itself, so it cannot be drawn as handles directly.
+    const handleFeature = new OlFeature<Geometry>();
+    const handleSource = new VectorSource<VectorFeature>();
+    const syncHandles = () => {
+      const geometry = modifyFeaturesRef.current.item(0)?.getGeometry();
+      const vertices = geometry instanceof OlPolygon
+        ? geometry.getCoordinates().flat()
+        : geometry instanceof OlMultiPolygon ? geometry.getCoordinates().flat(2) : null;
+      if (!vertices) {
+        handleSource.clear();
+        return;
+      }
+      handleFeature.setGeometry(new OlMultiPoint(vertices));
+      if (!handleSource.hasFeature(handleFeature)) handleSource.addFeature(handleFeature);
+    };
+    let handleTargetKey: EventsKey | null = null;
+    const followHandleTarget = () => {
+      if (handleTargetKey) unByKey(handleTargetKey);
+      handleTargetKey = modifyFeaturesRef.current.item(0)?.on("change", syncHandles) ?? null;
+      syncHandles();
+    };
+    const handleCollectionKeys = [
+      modifyFeaturesRef.current.on("add", followHandleTarget),
+      modifyFeaturesRef.current.on("remove", followHandleTarget)
+    ];
+    followHandleTarget();
+    const vertexLayer = new VectorLayer({
+      source: handleSource,
+      style: () => (vertexModeRef.current === "delete" ? deleteHandleStyle : moveHandleStyle),
+      visible: vertexModeRef.current !== null,
+      zIndex: 40,
+      // Its own canvas: it is drawn above WebGL overlays, whose canvas a 2D layer cannot share.
+      className: "bruegel-vertex-handles"
     });
     select.on("select", (event) => {
       const focused = (event.selected.at(-1) as VectorFeature | undefined) ?? null;
@@ -1690,6 +1846,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.addInteraction(hover);
     map.addInteraction(select);
     map.addInteraction(modify);
+    map.addLayer(vertexLayer);
+    modifyRef.current = modify;
+    vertexLayerRef.current = vertexLayer;
     map.on("pointermove", (event) => {
       const [x, y] = event.coordinate;
       onCoordinateChangeRef.current(`x ${x.toFixed(1)}  y ${(-y).toFixed(1)}`);
@@ -1728,6 +1887,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.dispose();
       mapRef.current = null;
       selectRef.current = null;
+      modifyRef.current = null;
+      vertexLayerRef.current = null;
+      unByKey(handleCollectionKeys);
+      if (handleTargetKey) unByKey(handleTargetKey);
+      vertexLayer.dispose();
       modifyFeaturesRef.current.clear();
       modifyingGroupIdsRef.current.clear();
       layersRef.current.clear();
@@ -1756,6 +1920,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const diagnosticIds = new Set(group.payload.diagnostics?.map((item) => item.nucleus_id) ?? []);
     for (const feature of source.getFeatures()) {
       feature.set("_bruegel_diagnostic", diagnosticIds.has(featureIdentifier(feature)), true);
+    }
+    if (groupId === profileGroupId) {
+      profileDiagnosticsRef.current = new globalThis.Map(
+        (group.payload.diagnostics ?? []).map((item) => [item.nucleus_id, item])
+      );
+      snapshotProfileSource(groupId);
     }
     const setting = layerSettings[groupKey(groupId)];
     const focusOpacity = emphasizedGroupId && groupId !== emphasizedGroupId ? .16 : 1;
@@ -1787,6 +1957,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     return () => {map.removeLayer(layer); layer.dispose(); source.dispose();};
   }, [project.project_id, typeAgreementOverlay]);
 
+  const appliedStyleInputsRef = useRef(new globalThis.Map<string, unknown[]>());
   useEffect(() => {
     for (const group of groups) {
       let layer = layersRef.current.get(groupKey(group.spec.group_id));
@@ -1794,6 +1965,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         layer = createGroupLayer(group);
         mapRef.current.addLayer(layer);
       }
+      // Edits replace `groups` without changing any style input; restyling would redraw every shape.
+      const inputs = [
+        layer, group.spec, profileGroupId, profileDisplayMode, profileLineWeight, emphasizedGroupId,
+        cellViewColorBy, cellViewDensityRevision, cellViewDensityMaximum, comparisonStyles?.[group.spec.group_id]
+      ];
+      const applied = appliedStyleInputsRef.current.get(group.spec.group_id);
+      if (applied && applied.length === inputs.length && applied.every((value, index) => value === inputs[index])) continue;
+      appliedStyleInputsRef.current.set(group.spec.group_id, inputs);
       if (layer instanceof VectorLayer) {
         layer.setStyle(vectorStyle(
           group.spec,

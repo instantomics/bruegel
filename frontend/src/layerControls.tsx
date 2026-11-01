@@ -1,0 +1,767 @@
+import { searchExpression,searchGenes,useDebouncedSearch } from "./debouncedSearch";
+import { useEffect,useId,useRef,useState } from "react";
+import { MAX_OVERLAY_GENES } from "./overlaySemantics";
+import {
+ANNOTATION_PALETTE,cellTypeChoices
+} from "./displayColors";
+import { Button } from "./ui";
+import type {
+CellTranscriptDensityResponse,
+CellViewColorBy,
+ExpressionFeature,
+ExpressionLayerSpec,
+ExpressionViewState,OverlayCategory,
+OverlayLayerSpec,
+OverlayViewState,VectorGroupSpec
+} from "./types";
+import { ToolIcon,EyeIcon } from "./workbenchWidgets";
+
+export function CellViewControls({
+  overlay,
+  colorBy,
+  selectedGene,
+  densityState,
+  densityMaximum,
+  selectedDensity,
+  onColorBy,
+  onGene
+}: {
+  overlay: OverlayLayerSpec | null;
+  colorBy: CellViewColorBy;
+  selectedGene: OverlayCategory | null;
+  densityState: { pending: boolean; result: CellTranscriptDensityResponse | null; error: string | null };
+  densityMaximum: number;
+  selectedDensity?: number;
+  onColorBy: (value: CellViewColorBy) => void;
+  onGene: (gene: OverlayCategory) => void;
+}) {
+  const [query, setQuery] = useState(selectedGene?.name ?? "");
+  const search = useDebouncedSearch(
+    colorBy === "gene_density" ? overlay?.category_search_url : null,
+    query.trim() === selectedGene?.name ? "" : query,
+    searchGenes
+  );
+
+  const unit = densityState.result
+    ? `transcripts / ${densityState.result.area_scale.toLocaleString()} ${densityState.result.area_unit}²`
+    : "transcripts / surface area";
+  return (
+    <div className="cell-view-controls">
+      <label>
+        <span>Color segments by</span>
+        <select
+          className="pt-input"
+          value={colorBy}
+          aria-label="Cell view color by"
+          onChange={(event) => onColorBy(event.target.value as CellViewColorBy)}
+        >
+          <option value="cell_type">Cell type</option>
+          <option value="gene_density" disabled={!overlay}>Gene density</option>
+        </select>
+      </label>
+      {colorBy === "gene_density" && overlay && (
+        <div className="cell-view-gene">
+          <label>
+            <span>Gene</span>
+            <input
+              className="pt-input"
+              type="search"
+              value={query}
+              placeholder="Search transcript genes"
+              aria-label="Cell view gene"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <div className="cell-view-gene-status" role="status">
+            {search.phase === "searching" ? "Searching..." : search.error}
+          </div>
+          {search.results.length > 0 && (
+            <div className="cell-view-gene-results" aria-label="Cell view gene results">
+              {search.results.map((gene) => (
+                <button key={gene.name} type="button" onClick={() => {
+                  onGene(gene);
+                  setQuery(gene.name);
+                }}>
+                  <strong>{gene.name}</strong><small>{gene.count.toLocaleString()}</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {selectedGene && (
+            <div className="cell-density-legend">
+              <div><strong>{selectedGene.name}</strong><span>{densityState.pending ? "Calculating..." : unit}</span></div>
+              <i aria-hidden="true" />
+              <div><span>0</span><span>{densityState.result ? densityMaximum.toFixed(2) : "-"}</span></div>
+              {selectedDensity !== undefined && <small>Focused feature: {selectedDensity.toFixed(2)} {unit}</small>}
+            </div>
+          )}
+          {densityState.error && <small className="warning-text">{densityState.error}</small>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function OverlayControl({
+  depthControl,
+  overlay,
+  setting,
+  viewState,
+  annotationColorSpec,
+  csrfToken,
+  pulsingGroupIds,
+  onLayerChange,
+  onViewStateChange,
+  onPulse,
+  panelControl,
+  storageLabel = "saved in this browser"
+}: {
+  panelControl?: React.ReactNode;
+  storageLabel?: string;
+  depthControl?: React.ReactNode;
+  overlay: OverlayLayerSpec;
+  setting?: { visible: boolean; opacity: number };
+  viewState?: OverlayViewState;
+  annotationColorSpec?: VectorGroupSpec;
+  csrfToken: string;
+  pulsingGroupIds: Set<string>;
+  onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+  onViewStateChange: (change: Partial<OverlayViewState>) => void;
+  onPulse: (groupId: string) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [configureOpen, setConfigureOpen] = useState(false);
+  const configureTitleId = useId();
+  const configureButtonRef = useRef<HTMLButtonElement>(null);
+  const configureCloseRef = useRef<HTMLButtonElement>(null);
+  const configureModalRef = useRef<HTMLElement>(null);
+  const groups = viewState?.groups ?? [];
+  const groupsRef = useRef(groups);
+  groupsRef.current = groups;
+  const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0] ?? null;
+  const selectedGenes = groups.flatMap((group) => group.genes);
+  const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
+
+  useEffect(() => {
+    if (!configureOpen) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    const focusTimer = window.setTimeout(() => configureCloseRef.current?.focus(), 0);
+    function handleModalKey(event: KeyboardEvent): void {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        setConfigureOpen(false);
+        return;
+      }
+      if (event.key !== "Tab") return;
+      const focusable = [...(configureModalRef.current?.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
+      ) ?? [])];
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!configureModalRef.current?.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+        return;
+      }
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    }
+    window.addEventListener("keydown", handleModalKey, true);
+    return () => {
+      window.clearTimeout(focusTimer);
+      window.removeEventListener("keydown", handleModalKey, true);
+      (configureButtonRef.current ?? previousFocus)?.focus();
+    };
+  }, [configureOpen]);
+
+  const search = useDebouncedSearch(overlay.available ? overlay.category_search_url : null, query, searchGenes);
+  const results = search.results.filter((category) => !selectedGenes.some((item) => item.name === category.name));
+
+  function selectCategory(category: OverlayCategory): void {
+    if (selectedGenes.length >= MAX_OVERLAY_GENES) return;
+    if (activeGroup) {
+      onViewStateChange({
+        groups: groups.map((group) =>
+          group.id === activeGroup.id
+            ? { ...group, genes: [...group.genes, { ...category, enabled: true, size: group.size }] }
+            : group
+        )
+      });
+    } else {
+      const id = crypto.randomUUID();
+      onViewStateChange({
+        groups: [{
+          id,
+          name: "Colour 1",
+          color: ANNOTATION_PALETTE[0],
+          size: 4,
+          enabled: true,
+          genes: [{ ...category, enabled: true, size: 4 }]
+        }]
+      });
+      setActiveGroupId(id);
+    }
+    onLayerChange({ visible: true });
+    setQuery("");
+  }
+
+  function addGroup(): void {
+    const id = crypto.randomUUID();
+    onViewStateChange({
+      groups: [
+        ...groups,
+        {
+          id,
+          name: `Colour ${groups.length + 1}`,
+          color: ANNOTATION_PALETTE[groups.length % ANNOTATION_PALETTE.length],
+          size: 4,
+          enabled: true,
+          genes: []
+        }
+      ]
+    });
+    setActiveGroupId(id);
+  }
+
+  function updateGroup(
+    id: string,
+    change: Partial<{ name: string; color: string; size: number; enabled: boolean }>
+  ): void {
+    onViewStateChange({
+      groups: groups.map((group) => group.id === id ? { ...group, ...change } : group)
+    });
+  }
+
+  function moveGroup(id: string, offset: -1 | 1): void {
+    const index = groups.findIndex((group) => group.id === id);
+    const destination = index + offset;
+    if (index < 0 || destination < 0 || destination >= groups.length) return;
+    const reordered = [...groups];
+    [reordered[index], reordered[destination]] = [reordered[destination], reordered[index]];
+    onViewStateChange({ groups: reordered });
+  }
+
+  function toggleGene(groupId: string, name: string): void {
+    onViewStateChange({
+      groups: groups.map((group) =>
+        group.id === groupId
+          ? {
+              ...group,
+              genes: group.genes.map((gene) =>
+                gene.name === name ? { ...gene, enabled: !gene.enabled } : gene
+              )
+            }
+          : group
+      )
+    });
+  }
+
+  function removeGene(groupId: string, name: string): void {
+    const nextGroups = groups.map((group) =>
+      group.id === groupId
+        ? { ...group, genes: group.genes.filter((gene) => gene.name !== name) }
+        : group
+    );
+    onViewStateChange({
+      groups: nextGroups
+    });
+    if (nextGroups.every((group) => group.genes.length === 0)) {
+      onLayerChange({ visible: false });
+    }
+  }
+
+  function updateGene(groupId: string, name: string, change: { size: number }): void {
+    onViewStateChange({
+      groups: groups.map((group) =>
+        group.id === groupId
+          ? {
+              ...group,
+              genes: group.genes.map((gene) => gene.name === name ? { ...gene, ...change } : gene)
+            }
+          : group
+      )
+    });
+  }
+
+  function removeGroup(id: string): void {
+    const remaining = groups.filter((group) => group.id !== id);
+    onViewStateChange({ groups: remaining });
+    if (remaining.every((group) => group.genes.length === 0)) {
+      onLayerChange({ visible: false });
+    }
+    if (activeGroup?.id === id) setActiveGroupId(remaining[0]?.id ?? null);
+  }
+
+  return (
+    <div className={supportsCategories ? "expression-control overlay-category-control" : ""}>
+      <LayerControl
+        label={overlay.label}
+        detail={
+          overlay.available
+            ? overlay.n_points === undefined
+              ? "Point tile overlay"
+              : `${overlay.n_points.toLocaleString()} points`
+            : "Unavailable"
+        }
+        color="#e7c66b"
+        disabled={!overlay.available}
+        setting={setting}
+        onChange={onLayerChange}
+      />
+      {depthControl}
+      {overlay.available && supportsCategories && (
+        <div className="expression-body">
+          <div className="overlay-group-heading">
+            <span>{groups.length} colours · {selectedGenes.length} genes · {storageLabel}</span>
+            <button
+              ref={configureButtonRef}
+              type="button"
+              className="overlay-configure-button"
+              onClick={() => setConfigureOpen(true)}
+            >Configure</button>
+          </div>
+          {groups.length > 0 ? (
+            <div className="transcript-color-groups transcript-summary-groups">
+              {groups.map((group) => (
+                <div
+                  className={`transcript-color-group ${group.enabled ? "" : "disabled"}`}
+                  key={group.id}
+                >
+                  <div className="transcript-color-group-header">
+                    <i className="transcript-color-preview" style={{ backgroundColor: group.color }} />
+                    <strong className="transcript-summary-name">{group.name}</strong>
+                    <small>{group.genes.length} {group.genes.length === 1 ? "gene" : "genes"}</small>
+                    <button
+                      type="button"
+                      className={`eye-button pulse-button ${pulsingGroupIds.has(group.id) ? "active" : ""}`}
+                      aria-label={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
+                      aria-pressed={pulsingGroupIds.has(group.id)}
+                      disabled={!group.enabled || !group.genes.some((gene) => gene.enabled)}
+                      title={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
+                      onClick={() => onPulse(group.id)}
+                    ><ToolIcon name="pulse" /></button>
+                    <button
+                      type="button"
+                      className="eye-button"
+                      aria-label={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
+                      aria-pressed={group.enabled}
+                      title={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
+                      onClick={() => updateGroup(group.id, { enabled: !group.enabled })}
+                    >
+                      <EyeIcon visible={group.enabled} />
+                    </button>
+                  </div>
+                  <div className="transcript-gene-chips">
+                    {group.genes.map((gene) => (
+                      <span className={gene.enabled ? "" : "disabled"} key={gene.name}>
+                        <strong>{gene.name}</strong>
+                        <small title={overlay.depth ? "Field total across all depths" : undefined}>{gene.count.toLocaleString()}</small>
+                        <button
+                          type="button"
+                          className="eye-button"
+                          aria-label={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
+                          aria-pressed={gene.enabled}
+                          title={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
+                          onClick={() => toggleGene(group.id, gene.name)}
+                        ><EyeIcon visible={gene.enabled} /></button>
+                      </span>
+                    ))}
+                    {group.genes.length === 0 && <em>No genes configured</em>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <p className="expression-prompt">Configure colours and genes to render transcripts.</p>
+          )}
+          {configureOpen && (
+            <div
+              className="overlay-modal-backdrop"
+              onMouseDown={(event) => {
+                if (event.target === event.currentTarget) setConfigureOpen(false);
+              }}
+            >
+              <section
+                ref={configureModalRef}
+                className="overlay-modal"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={configureTitleId}
+              >
+                <header className="overlay-modal-header">
+                  <div>
+                    <h2 id={configureTitleId}>Configure transcripts</h2>
+                    <small>{overlay.label}</small>
+                  </div>
+                  <button
+                    ref={configureCloseRef}
+                    type="button"
+                    className="overlay-modal-close"
+                    aria-label="Close transcript configuration"
+                    title="Close"
+                    onClick={() => setConfigureOpen(false)}
+                  >
+                    <svg viewBox="0 0 20 20" aria-hidden="true">
+                      <path d="m4 4 12 12M16 4 4 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" />
+                    </svg>
+                  </button>
+                </header>
+                <div className="overlay-modal-body">
+                  {panelControl}
+                  <div className="overlay-group-heading">
+                    <span>{groups.length} colours · {selectedGenes.length} genes</span>
+                    <div>
+                      {groups.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onViewStateChange({ groups: [] });
+                            onLayerChange({ visible: false });
+                            setActiveGroupId(null);
+                          }}
+                        >Clear</button>
+                      )}
+                      <button type="button" onClick={addGroup}>Add colour</button>
+                    </div>
+                  </div>
+                  <label className="expression-search">
+                    <span>
+                      {activeGroup
+                        ? `Add gene to ${activeGroup.name}`
+                        : "Add a colour before searching"}
+                    </span>
+                    <input
+                      className="pt-input"
+                      type="search"
+                      value={query}
+                      autoComplete="off"
+                      disabled={!activeGroup || selectedGenes.length >= MAX_OVERLAY_GENES}
+                      placeholder={selectedGenes.length >= MAX_OVERLAY_GENES ? "64 gene maximum" : "Search genes"}
+                      onChange={(event) => setQuery(event.target.value)}
+                    />
+                  </label>
+                  <div className="expression-search-status" role="status">
+                    {search.phase === "searching" ? "Searching..." : search.error}
+                  </div>
+                  {results.length > 0 && (
+                    <div className="expression-results" aria-label={`${overlay.label} gene search results`}>
+                      {results.map((category) => (
+                        <button type="button" key={category.name} onClick={() => selectCategory(category)}>
+                          <span>{category.name}</span>
+                          <small>{category.count.toLocaleString()} transcripts</small>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                  <div className="transcript-color-groups transcript-config-groups">
+                    {groups.map((group, index) => (
+                      <section
+                        className={`transcript-color-group ${group.id === activeGroup?.id ? "active" : ""}`}
+                        key={group.id}
+                        onClick={() => setActiveGroupId(group.id)}
+                      >
+                        <div className="transcript-color-group-header">
+                          <i className="transcript-color-preview" style={{ backgroundColor: group.color }} />
+                          <input
+                            className="pt-input transcript-color-name"
+                            value={group.name}
+                            maxLength={80}
+                            aria-label={`Name for colour ${index + 1}`}
+                            onClick={(event) => event.stopPropagation()}
+                            onChange={(event) => updateGroup(group.id, { name: event.target.value })}
+                            onBlur={(event) => updateGroup(group.id, {
+                              name: event.target.value.trim() || `Colour ${index + 1}`
+                            })}
+                          />
+                          <button
+                            type="button"
+                            aria-pressed={group.id === activeGroup?.id}
+                            onClick={(event) => {
+                              event.stopPropagation();
+                              setActiveGroupId(group.id);
+                            }}
+                          >Add genes here</button>
+                          <button
+                            type="button"
+                            disabled={index === 0}
+                            aria-label={`Move ${group.name} up`}
+                            onClick={(event) => { event.stopPropagation(); moveGroup(group.id, -1); }}
+                          >Up</button>
+                          <button
+                            type="button"
+                            disabled={index === groups.length - 1}
+                            aria-label={`Move ${group.name} down`}
+                            onClick={(event) => { event.stopPropagation(); moveGroup(group.id, 1); }}
+                          >Down</button>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${group.name}`}
+                            onClick={(event) => { event.stopPropagation(); removeGroup(group.id); }}
+                          >Remove</button>
+                        </div>
+                        <div className="annotation-palette" aria-label={`Palette for colour ${index + 1}`}>
+                          {ANNOTATION_PALETTE.map((color) => (
+                            <button
+                              type="button"
+                              key={color}
+                              className={group.color.toLowerCase() === color ? "selected" : ""}
+                              style={{ backgroundColor: color }}
+                              aria-label={`Use ${color} for colour ${index + 1}`}
+                              aria-pressed={group.color.toLowerCase() === color}
+                              disabled={Boolean(annotationColorSpec && cellTypeChoices(annotationColorSpec).includes(group.name))}
+                              title={annotationColorSpec && cellTypeChoices(annotationColorSpec).includes(group.name)
+                                ? `${group.name} uses its annotation colour`
+                                : undefined}
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                updateGroup(group.id, { color });
+                              }}
+                            />
+                          ))}
+                        </div>
+                        <label className="overlay-dot-size">
+                          <span>Default size</span>
+                          <input
+                            type="range"
+                            min="1"
+                            max="10"
+                            step="0.5"
+                            value={group.size}
+                            aria-label={`Default dot size for ${group.name}`}
+                            onChange={(event) => updateGroup(group.id, { size: Number(event.target.value) })}
+                          />
+                          <output>{group.size}×</output>
+                        </label>
+                        <div className="transcript-gene-settings">
+                          {group.genes.map((gene) => (
+                            <div key={gene.name}>
+                              <strong>{gene.name}</strong>
+                              <small>{gene.count.toLocaleString()}</small>
+                              <label>
+                                <span>Size</span>
+                                <input
+                                  type="range"
+                                  min="1"
+                                  max="10"
+                                  step="0.5"
+                                  value={gene.size}
+                                  aria-label={`Dot size for ${gene.name}`}
+                                  onChange={(event) => updateGene(
+                                    group.id,
+                                    gene.name,
+                                    { size: Number(event.target.value) }
+                                  )}
+                                />
+                                <output>{gene.size}×</output>
+                              </label>
+                              <button
+                                type="button"
+                                aria-label={`Remove ${gene.name}`}
+                                onClick={(event) => {
+                                  event.stopPropagation();
+                                  removeGene(group.id, gene.name);
+                                }}
+                              >Remove</button>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    ))}
+                  </div>
+                </div>
+              </section>
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function ExpressionControl({
+  expression,
+  setting,
+  viewState,
+  onLayerChange,
+  onViewStateChange
+}: {
+  expression: ExpressionLayerSpec;
+  setting?: { visible: boolean; opacity: number };
+  viewState?: ExpressionViewState;
+  onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+  onViewStateChange: (change: Partial<ExpressionViewState>) => void;
+}) {
+  const [query, setQuery] = useState("");
+  const selected = viewState?.feature ?? null;
+  const search = useDebouncedSearch(expression.available ? expression.search_url : null, query, searchExpression);
+
+  function selectFeature(feature: ExpressionFeature): void {
+    onLayerChange({ visible: true });
+    onViewStateChange({
+      feature,
+      vmin: String(feature.default_vmin),
+      vmax: String(feature.default_vmax)
+    });
+    search.dismiss();
+  }
+
+  function resetRange(): void {
+    if (!selected) return;
+    onViewStateChange({
+      vmin: String(selected.default_vmin),
+      vmax: String(selected.default_vmax)
+    });
+  }
+
+  return (
+    <div className="expression-control">
+      <LayerControl
+        label={expression.label}
+        detail={
+          expression.available && expression.normalization
+            ? `log1p ${expression.normalization.layer}, target ${expression.normalization.target_sum.toLocaleString()}`
+            : "Unavailable"
+        }
+        color="#ad5f74"
+        disabled={!expression.available}
+        setting={setting}
+        onChange={onLayerChange}
+      />
+      {expression.available && (
+        <div className="expression-body">
+          {expression.diagnostics.map((diagnostic) => (
+            <p className="expression-diagnostic" key={diagnostic}>{diagnostic}</p>
+          ))}
+          <label className="expression-search">
+            <span>Find gene by stable ID or symbol</span>
+            <input
+              className="pt-input"
+              type="search"
+              value={query}
+              autoComplete="off"
+              placeholder="Search genes"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
+          <div className="expression-search-status" role="status">
+            {search.phase === "searching" ? "Searching..." : search.error}
+          </div>
+          {search.results.length > 0 && (
+            <div className="expression-results" aria-label={`${expression.label} gene search results`}>
+              {search.results.map((feature) => (
+                <button
+                  type="button"
+                  key={feature.feature_index}
+                  onClick={() => selectFeature(feature)}
+                >
+                  <span>{feature.feature_symbol ?? feature.feature_id}</span>
+                  <code>{feature.feature_id}</code>
+                  <small>{feature.nonzero_count.toLocaleString()} nonzero</small>
+                </button>
+              ))}
+            </div>
+          )}
+          {selected ? (
+            <div className="selected-expression">
+              <div className="selected-expression-id">
+                <span>Selected gene</span>
+                <strong>{selected.feature_symbol ?? selected.feature_id}</strong>
+                <code>{selected.feature_id}</code>
+              </div>
+              <div className="expression-range">
+                <label>
+                  <span>vmin</span>
+                  <input
+                    className="pt-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={viewState?.vmin ?? ""}
+                    onChange={(event) => onViewStateChange({ vmin: event.target.value })}
+                  />
+                </label>
+                <label>
+                  <span>vmax</span>
+                  <input
+                    className="pt-input"
+                    type="text"
+                    inputMode="decimal"
+                    value={viewState?.vmax ?? ""}
+                    onChange={(event) => onViewStateChange({ vmax: event.target.value })}
+                  />
+                </label>
+                <Button onClick={resetRange}>Reset range</Button>
+              </div>
+            </div>
+          ) : (
+            <p className="expression-prompt">Select one gene to render this layer.</p>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function LayerControl({
+  label,
+  detail,
+  color,
+  disabled = false,
+  active = false,
+  setting,
+  onActivate,
+  onChange
+}: {
+  label: string;
+  detail: string;
+  color: string;
+  disabled?: boolean;
+  active?: boolean;
+  setting?: { visible: boolean; opacity: number };
+  onActivate?: () => void;
+  onChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+}) {
+  const visible = setting?.visible ?? false;
+  const opacity = setting?.opacity ?? 1;
+  return (
+    <div className={`layer-control ${active ? "active" : ""} ${disabled ? "disabled" : ""}`}>
+      <div className="layer-main">
+        <label className="visibility-toggle" title={visible ? "Hide layer" : "Show layer"}>
+          <input
+            type="checkbox"
+            aria-label={`${visible ? "Hide" : "Show"} ${label}`}
+            checked={visible}
+            disabled={disabled}
+            onChange={(event) => onChange({ visible: event.target.checked })}
+          />
+          <span />
+        </label>
+        <button className="layer-identity" onClick={onActivate} disabled={!onActivate}>
+          <i style={{ backgroundColor: color }} />
+          <span><strong>{label}</strong><small>{detail}</small></span>
+        </button>
+      </div>
+      <label className="opacity-control">
+        <span>Opacity</span>
+        <input
+          type="range"
+          aria-label={`Opacity for ${label}`}
+          min="0"
+          max="1"
+          step="0.05"
+          value={opacity}
+          disabled={disabled}
+          onChange={(event) => onChange({ opacity: Number(event.target.value) })}
+        />
+        <output>{Math.round(opacity * 100)}</output>
+      </label>
+    </div>
+  );
+}

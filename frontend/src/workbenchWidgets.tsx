@@ -1,0 +1,221 @@
+import { useEffect,useId,useRef,useState } from "react";
+import {
+restartServer,waitForRestart
+} from "./api";
+import { Button,Notice } from "./ui";
+import { GroupDocument,messageFrom } from "./workbenchModel";
+
+export function RestartButton({
+  csrfToken,
+  available,
+  hasUnsavedChanges
+}: {
+  csrfToken: string;
+  available: boolean;
+  hasUnsavedChanges: boolean;
+}) {
+  const [restarting, setRestarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  if (!available) return null;
+
+  async function restart(): Promise<void> {
+    if (
+      hasUnsavedChanges &&
+      !window.confirm("Restarting reloads the page and may discard unsaved changes. Restart anyway?")
+    ) return;
+    setRestarting(true);
+    setError(null);
+    try {
+      await restartServer(csrfToken);
+      await waitForRestart();
+      window.location.reload();
+    } catch (restartError) {
+      setError(messageFrom(restartError));
+      setRestarting(false);
+    }
+  }
+
+  return (
+    <div className="restart-control">
+      <Button disabled={restarting} onClick={() => void restart()}>
+        {restarting ? "Restarting..." : "Restart server"}
+      </Button>
+      {error && <span>{error}</span>}
+    </div>
+  );
+}
+
+export function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "freehand" | "pulse" | "trim" | "autotrim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "vertices" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
+  if (name === "cell" || name === "nucleus") {
+    return (
+      <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+        {name === "cell"
+          ? <path d="M3 5.5 7 2l6 1 4 5-2 7-6 3-6-4Z" fill="none" stroke="currentColor" strokeWidth="1.7" />
+          : <ellipse cx="10" cy="10" rx="6" ry="5" fill="none" stroke="currentColor" strokeWidth="1.7" strokeDasharray="3 2" />}
+      </svg>
+    );
+  }
+  const paths = {
+    select: "M4 2.5 15.5 11 10 12l-2.5 5.5Z",
+    bulk: "M3.5 3.5h8v8h-8Zm5 5h8v8h-8Z",
+    empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
+    region: "M3 4h14v12H3Zm1 7 6-6m-3 10 8-8m-4 8 5-5",
+    fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
+    focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
+    include: "M3 6h8v8H3Zm7 2h7v7h-7Zm3.5 1.5v4m-2-2h4",
+    expand: "M7 7 3 3m0 0v4m0-4h4m6 4 4-4m0 0v4m0-4h-4M7 13l-4 4m0 0v-4m0 4h4m6-4 4 4m0 0v-4m0 4h-4",
+    freehand: "M3 15c1.5-3 3-8.5 5.5-8.5S9.5 13 12 13s2.5-8 5-8",
+    lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
+    pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
+    trim: "M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5",
+    autotrim: "M3 4h11v11H3Zm7 6h7v7h-7ZM14 2l1 2 2 1-2 1-1 2-1-2-2-1 2-1Z",
+    union: "M3 5h9v9H3Zm5 1h9v9H8Z",
+    subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
+    split: "M5 3c5 1 5 13 10 14M3 10h14",
+    undo: "M8 5 3.5 9 8 13M4 9h7c3 0 5 1.5 5 5",
+    redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5",
+    vertex: "M2 15 8 6l9 3M6.5 4h3v3h-3Zm6 7 4 4m0-4-4 4",
+    vertices: "M3 15 8.5 4.5 16.5 8M1.5 13.5h3v3h-3Zm5.5-10.5h3v3H7Zm8 3.5h3v3h-3Z",
+    delete: "M4 5.5h12M8 5.5V3.5h4v2m-6.5 0 1 11h7l1-11M8.5 8.5v5m3-5v5",
+    "grow-to": "M2.5 10h9m-3-3 3 3-3 3M14 3.5h3.5v13H14",
+    add: "M3.5 3.5h13v13h-13Zm6.5 3v7m-3.5-3.5h7",
+    cut: "M3.5 3.5h13v13h-13Zm3 6.5h7",
+    intersect: "M8 4a6 6 0 1 0 0 12A6 6 0 1 0 8 4Zm4 0a6 6 0 1 0 0 12a6 6 0 1 0 0-12Z",
+    apply: "M4 10.5 8 14.5 16 5.5",
+    genes: "M3 16.5h14M5 14V9m3.5 5V4m3.5 10V7m3.5 7v-3",
+    next: "M3 10h12m-4.5-4.5L15 10l-4.5 4.5M17 4v12",
+    help: "M10 2.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15ZM7.7 7.8a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.5M10 14.2v.3"
+  } as const;
+  return (
+    <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path d={paths[name]} fill={name === "select" ? "currentColor" : "none"} stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
+  );
+}
+
+/** Messages name annotations by ID; each ID of an existing annotation becomes a button that shows it. */
+export function MessageWithIds({ text, onShow, isKnown }: {
+  text: string;
+  onShow: (id: string) => void;
+  isKnown: (id: string) => boolean;
+}) {
+  return (
+    <>
+      {text.split(/(annotation-[0-9A-Za-z]+)/g).map((part, index) => index % 2 === 1 && isKnown(part) ? (
+        <button key={index} type="button" className="message-id" title="Show this annotation" onClick={() => onShow(part)}>
+          {part}
+        </button>
+      ) : part)}
+    </>
+  );
+}
+
+export interface ToolHelpItem {
+  icon: string;
+  name: string;
+  description: string;
+}
+
+const KEYBOARD_HELP: Array<[string, string]> = [
+  ["Enter", "Accept the highlighted cell-type suggestion"],
+  ["Tab / Shift+Tab", "Highlight the next or previous suggestion"],
+  ["1–9, 0, -", "Set the selected cell's type; with nothing selected, the next new cell's type"],
+  ["T, number, Enter", "Set any type by its number; Shift+T adds a candidate type"],
+  ["/", "Search cell types"],
+  ["L", "Zoom to the selection"],
+  ["Esc", "Cancel the active tool, or clear the selection"],
+  ["[ / ]", "Previous or next linked review region"],
+  ["Ctrl/Command+Z", "Undo; add Shift to redo"]
+];
+
+export function ToolHelp({ items, onClose }: { items: ToolHelpItem[]; onClose: () => void }) {
+  const titleId = useId();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  useEffect(() => {
+    function keyDown(event: KeyboardEvent): void {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      onCloseRef.current();
+    }
+    window.addEventListener("keydown", keyDown, true);
+    return () => window.removeEventListener("keydown", keyDown, true);
+  }, []);
+  return (
+    <div className="overlay-modal-backdrop" onMouseDown={(event) => {
+      if (event.target === event.currentTarget) onClose();
+    }}>
+      <section className="overlay-modal tool-help" role="dialog" aria-modal="true" aria-labelledby={titleId}>
+        <header className="overlay-modal-header">
+          <h2 id={titleId}>Tools</h2>
+          <button type="button" className="overlay-modal-close" aria-label="Close tool help" onClick={onClose}>
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 4 12 12M16 4 4 16" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" /></svg>
+          </button>
+        </header>
+        <div className="tool-help-body">
+          <ul className="tool-help-list">
+            {items.map((item) => (
+              <li key={item.name}>
+                <span className="tool-help-icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
+                <span>
+                  <strong>{item.name}</strong>
+                  {item.description && <small>{item.description}</small>}
+                </span>
+              </li>
+            ))}
+          </ul>
+          <section className="tool-help-keys">
+            <h3>Keyboard</h3>
+            <dl>
+              {KEYBOARD_HELP.map(([keys, action]) => (
+                <div key={keys}><dt><kbd>{keys}</kbd></dt><dd>{action}</dd></div>
+              ))}
+            </dl>
+          </section>
+        </div>
+      </section>
+    </div>
+  );
+}
+
+export function EyeIcon({ visible }: { visible: boolean }) {
+  return (
+    <svg className="eye-icon" viewBox="0 0 20 20" aria-hidden="true">
+      <path
+        d="M2.5 10s2.7-5 7.5-5 7.5 5 7.5 5-2.7 5-7.5 5-7.5-5-7.5-5Z"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.6"
+        strokeLinejoin="round"
+      />
+      <circle cx="10" cy="10" r="2.2" fill="none" stroke="currentColor" strokeWidth="1.6" />
+      {!visible && (
+        <path d="m3 3 14 14" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" />
+      )}
+    </svg>
+  );
+}
+
+export function LayerSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="layer-section">
+      <h3>{title}</h3>
+      <div className="layer-list">{children}</div>
+    </section>
+  );
+}
+
+export function SaveIndicator({ documents }: { documents: GroupDocument[] }) {
+  const conflicts = documents.some((document) => document.status === "conflict");
+  const errors = documents.some((document) => document.status === "error");
+  const saving = documents.some((document) => document.status === "saving");
+  const dirty = documents.some((document) => document.status === "dirty");
+  const status = conflicts ? "Conflict" : errors ? "Save failed" : saving ? "Saving draft" : dirty ? "Unsaved changes" : "All changes saved";
+  const tone = conflicts || errors ? "problem" : saving || dirty ? "working" : "saved";
+  return <div className={`save-indicator ${tone}`} role="status" aria-live="polite" title={status}><i />{status}</div>;
+}
+
+export function ErrorNotice({ message }: { message: string }) {
+  return <Notice tone="danger" className="error-notice" role="alert"><strong>Could not continue</strong><span>{message}</span></Notice>;
+}

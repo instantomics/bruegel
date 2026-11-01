@@ -1,16 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo,useState } from "react";
 
-import { searchOverlayCategories } from "./api";
+import { searchGenes,useDebouncedSearch } from "./debouncedSearch";
 import { ANNOTATION_PALETTE } from "./displayColors";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import type {
-  OverlayCategory,
-  OverlayLayerSpec,
-  OverlayViewState,
-  TranscriptColorGroup,
-  TranscriptGene
+OverlayCategory,
+OverlayLayerSpec,
+OverlayViewState,
+TranscriptColorGroup,
+TranscriptGene
 } from "./types";
-import { Badge, Button } from "./ui";
+import { Badge,Button } from "./ui";
 import "./ExploreTranscriptControl.css";
 
 export interface ExploreTranscriptControlProps {
@@ -22,16 +22,10 @@ export interface ExploreTranscriptControlProps {
   onViewStateChange: (change: Partial<OverlayViewState>) => void;
 }
 
-type SearchPhase = "idle" | "waiting" | "searching" | "done" | "error";
-
 interface GeneRow {
   group: TranscriptColorGroup;
   gene: TranscriptGene;
   geneIndex: number;
-}
-
-function requestErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : "Gene search failed.";
 }
 
 function validInputColor(color: string): string {
@@ -55,10 +49,6 @@ export function ExploreTranscriptControl({
   onViewStateChange
 }: ExploreTranscriptControlProps) {
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<OverlayCategory[]>([]);
-  const [searchPhase, setSearchPhase] = useState<SearchPhase>("idle");
-  const [searchError, setSearchError] = useState<string | null>(null);
-  const requestVersionRef = useRef(0);
   const groups = viewState?.groups ?? [];
   const semanticSearchAvailable = Boolean(
     overlay.available && overlay.category_search_url && overlay.category_tile_url
@@ -77,52 +67,12 @@ export function ExploreTranscriptControl({
     () => new Set(geneRows.map(({ gene }) => gene.name)),
     [geneRows]
   );
-  const availableResults = results.filter((category) => !selectedNames.has(category.name));
   const limitReached = geneRows.length >= MAX_OVERLAY_GENES;
-
-  useEffect(() => {
-    const normalizedQuery = query.trim();
-    const requestVersion = ++requestVersionRef.current;
-    setResults([]);
-    setSearchError(null);
-
-    if (!semanticSearchAvailable || normalizedQuery === "" || limitReached) {
-      setSearchPhase("idle");
-      return;
-    }
-
-    setSearchPhase("waiting");
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      if (requestVersion !== requestVersionRef.current) return;
-      setSearchPhase("searching");
-      searchOverlayCategories(overlay.category_search_url!, normalizedQuery, controller.signal)
-        .then((response) => {
-          if (controller.signal.aborted || requestVersion !== requestVersionRef.current) return;
-          setResults(response.categories);
-          setSearchPhase("done");
-        })
-        .catch((error: unknown) => {
-          if (controller.signal.aborted || requestVersion !== requestVersionRef.current) return;
-          setResults([]);
-          setSearchError(requestErrorMessage(error));
-          setSearchPhase("error");
-        });
-    }, 180);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [limitReached, overlay.category_search_url, query, semanticSearchAvailable]);
-
-  function changeQuery(value: string): void {
-    requestVersionRef.current += 1;
-    setQuery(value);
-    setResults([]);
-    setSearchError(null);
-    setSearchPhase(value.trim() ? "waiting" : "idle");
-  }
+  const search = useDebouncedSearch(
+    semanticSearchAvailable && !limitReached ? overlay.category_search_url : null, query, searchGenes
+  );
+  const searchPhase = search.phase;
+  const availableResults = search.results.filter((category) => !selectedNames.has(category.name));
 
   function addGene(category: OverlayCategory): void {
     if (geneRows.length >= MAX_OVERLAY_GENES || selectedNames.has(category.name)) return;
@@ -139,7 +89,7 @@ export function ExploreTranscriptControl({
     };
     onViewStateChange({ groups: [...groups, group] });
     onLayerChange({ visible: true });
-    changeQuery("");
+    setQuery("");
   }
 
   function updateGene(
@@ -234,7 +184,7 @@ export function ExploreTranscriptControl({
     if (limitReached) return `${MAX_OVERLAY_GENES} gene maximum reached.`;
     if (!query.trim()) return "Search by gene name to add a transcript display.";
     if (searchPhase === "waiting" || searchPhase === "searching") return "Searching…";
-    if (searchPhase === "error") return searchError ?? "Gene search failed.";
+    if (searchPhase === "error") return search.error ?? "Gene search failed.";
     if (searchPhase === "done") {
       return `${availableResults.length} ${availableResults.length === 1 ? "result" : "results"}`;
     }
@@ -307,7 +257,7 @@ export function ExploreTranscriptControl({
               disabled={limitReached}
               placeholder={limitReached ? `${MAX_OVERLAY_GENES} gene maximum` : "Search genes"}
               aria-label={`Search genes in ${overlay.label}`}
-              onChange={(event) => changeQuery(event.target.value)}
+              onChange={(event) => setQuery(event.target.value)}
             />
           </label>
           <div

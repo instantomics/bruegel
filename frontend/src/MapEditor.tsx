@@ -1,8 +1,8 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState, type ReactNode } from "react";
+import { forwardRef,useEffect,useImperativeHandle,useRef,useState,type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import type { Feature as GeoJsonFeature, FeatureCollection, Geometry as GeoJsonGeometry } from "geojson";
+import type { Feature as GeoJsonFeature,FeatureCollection,Geometry as GeoJsonGeometry } from "geojson";
 import Collection from "ol/Collection";
-import OlFeature, { type FeatureLike } from "ol/Feature";
+import OlFeature,{ type FeatureLike } from "ol/Feature";
 import GeoJSON from "ol/format/GeoJSON";
 import OlLineString from "ol/geom/LineString";
 import OlMultiPoint from "ol/geom/MultiPoint";
@@ -15,55 +15,55 @@ import { unByKey } from "ol/Observable";
 import { getUid } from "ol/util";
 import View from "ol/View";
 import { defaults as defaultControls } from "ol/control";
-import { defaults as defaultInteractions, Draw, Modify, Select, Snap } from "ol/interaction";
-import { altKeyOnly, pointerMove, primaryAction, shiftKeyOnly, singleClick } from "ol/events/condition";
-import { createEmpty, extend, intersects, type Extent } from "ol/extent";
+import { defaults as defaultInteractions,Draw,Modify,Select,Snap } from "ol/interaction";
+import { altKeyOnly,pointerMove,primaryAction,shiftKeyOnly,singleClick } from "ol/events/condition";
+import { createEmpty,extend,intersects,type Extent } from "ol/extent";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
 import { addCoordinateTransforms } from "ol/proj";
 import VectorSource from "ol/source/Vector";
-import { Circle as CircleStyle, Fill, Stroke, Style } from "ol/style";
+import { Circle as CircleStyle,Fill,Stroke,Style } from "ol/style";
 import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
-import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
+import { annotationColor,missingRequiredFields,profileAnnotationColor } from "./displayColors";
 import {
-  cleanDrawnOutline,
-  clipPolygons,
-  combinePolygonCoordinates,
-  enclosedRegionAtPoint,
-  expandPolygonToEnclosedRegion,
-  growPolygonCoordinates,
-  largestPolygon,
-  splitPolygonCoordinates
+cleanDrawnOutline,
+clipPolygons,
+combinePolygonCoordinates,
+enclosedRegionAtPoint,
+expandPolygonToEnclosedRegion,
+growPolygonCoordinates,
+largestPolygon,
+splitPolygonCoordinates
 } from "./geometryOperations";
 import { autoscaledCategoryDotSize } from "./overlaySemantics";
-import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics";
+import { MIN_NUCLEUS_CELL_OVERLAP,nucleusCellOverlap } from "./profileSemantics";
 import { cellDensityColor } from "./cellViewSemantics";
 import { comparisonFill } from "./comparisonAppearance";
-import { createViewerTileLayer, ViewerTileSource, type ViewerTileLayer } from "./tileRendering";
+import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
 import type { DrawingPreferences } from "./viewPreferences";
 import type {
-  AnnotationDiagnostic,
-  AnnotationValue,
-  ComparisonFeatureStyle,
-  CellViewColorBy,
-  ExpressionLayerSpec,
-  ExpressionViewState,
-  ExpressionViewStates,
-  GeometryKind,
-  GroupPayload,
-  LayerSettings,
-  OverlayLayerSpec,
-  OverlayViewState,
-  OverlayViewStates,
-  PolygonOperation,
-  ProfileDisplayMode,
-  ProfileAnnotationKind,
-  ProfileLineWeight,
-  ProjectDetail,
-  SelectedAnnotation,
-  VectorGroupSpec
+AnnotationDiagnostic,
+AnnotationValue,
+ComparisonFeatureStyle,
+CellViewColorBy,
+ExpressionLayerSpec,
+ExpressionViewState,
+ExpressionViewStates,
+GeometryKind,
+GroupPayload,
+LayerSettings,
+OverlayLayerSpec,
+OverlayViewState,
+OverlayViewStates,
+PolygonOperation,
+ProfileDisplayMode,
+ProfileAnnotationKind,
+ProfileLineWeight,
+ProjectDetail,
+SelectedAnnotation,
+VectorGroupSpec
 } from "./types";
 
 export interface LoadedGroup {
@@ -2660,33 +2660,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       select?.setActive(true);
     };
   }, [fillEmptyRegionType, lockedGroupIdsKey, profileGroupId, project.coordinate_extent]);
-
-  useEffect(() => {
-    function handleKeyDown(event: KeyboardEvent): void {
-      if (event.key !== "Delete" && event.key !== "Backspace") return;
-      const target = event.target as HTMLElement | null;
-      if (target?.closest("input, select, textarea, button")) return;
-      const features = selectedFeatures();
-      if (!features.some((feature) => {
-        const groupId = String(feature.get("_bruegel_group") ?? "");
-        return groupIsEditable(groupId);
-      })) return;
-      event.preventDefault();
-      const changedGroups = new Set<string>();
-      for (const feature of features) {
-        const groupId = String(feature.get("_bruegel_group") ?? "");
-        if (!groupIsEditable(groupId)) continue;
-        sourcesRef.current.get(groupId)?.removeFeature(feature);
-        changedGroups.add(groupId);
-      }
-      selectRef.current?.getFeatures().clear();
-      focusedFeatureRef.current = null;
-      emitSelection();
-      for (const groupId of changedGroups) emitGroup(groupId);
-    }
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, []);
 
   return (
     <>

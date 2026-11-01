@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type polygonClipping from "polygon-clipping";
 import {
+  cleanDrawnOutline,
   combinePolygonCoordinates,
   enclosedRegionAtPoint,
   expandPolygonToEnclosedRegion,
@@ -130,5 +131,52 @@ describe("cell growth", () => {
   it("preserves existing overlap instead of trimming the original cell", () => {
     const result = growPolygonCoordinates(square, [rectangle(8, 0, 12, 10)], [-5, -5, 15, 15], 2);
     expect(combinePolygonCoordinates(square, [result], "difference")).toEqual([]);
+  });
+});
+
+describe("drawn outline clean-up", () => {
+  function bounds(polygon: polygonClipping.Polygon | null): number[] {
+    const points = polygon?.[0] ?? [];
+    return [
+      Math.min(...points.map(([x]) => x)), Math.min(...points.map(([, y]) => y)),
+      Math.max(...points.map(([x]) => x)), Math.max(...points.map(([, y]) => y))
+    ];
+  }
+
+  it("drops the loop left by overshooting the start", () => {
+    // A square whose last stroke passes the start and the closing edge crosses back.
+    const ring = [[0, 0], [10, 0], [10, 10], [0, 10], [0, -1], [-1, -1], [0, 0]];
+    const result = cleanDrawnOutline(ring, 0, 0);
+    expect(result).toHaveLength(1);
+    expect(bounds(result)).toEqual([0, 0, 10, 10]);
+  });
+
+  it("cuts off an overshoot that drifts away from the start", () => {
+    // The trace starts left of the corner and ends below it; the two stubs cross at (2.14, 0).
+    const ring = [[-2, 0], [10, 0], [10, 10], [0, 10], [3, -4], [-2, 0]];
+    const [xmin, ymin, xmax, ymax] = bounds(cleanDrawnOutline(ring, 0, 0));
+    expect([xmin, ymin, xmax, ymax]).toEqual([0, 0, 10, 10]);
+  });
+
+  it("keeps the outline when a small loop halfway round is the only crossing", () => {
+    // Going up the right side, the trace loops out and crosses itself at (10, 5).
+    const ring = [[0, 0], [10, 0], [10, 6], [11, 6], [11, 5], [9, 5], [10, 10], [0, 10], [0, 0]];
+    const [xmin, ymin, , ymax] = bounds(cleanDrawnOutline(ring, 0, 0));
+    expect([xmin, ymin, ymax]).toEqual([0, 0, 10]);
+  });
+
+  it("trims a thin spike left by missing the start but keeps the body", () => {
+    // The final point lands just past the first; the closing edge doubles back along the last one.
+    const ring = [[0, 0], [10, 0], [10, 10], [0, 10], [-0.2, -1.5], [0, 0]];
+    const [xmin, ymin, xmax, ymax] = bounds(cleanDrawnOutline(ring, 1, 0));
+    expect(xmin).toBeGreaterThan(-0.3);
+    expect(ymin).toBeGreaterThan(-0.3);
+    expect(xmax).toBeCloseTo(10, 1);
+    expect(ymax).toBeCloseTo(10, 1);
+  });
+
+  it("keeps an outline that is thinner than the trim width everywhere", () => {
+    const ring = [[0, 0], [10, 0], [10, 0.5], [0, 0.5], [0, 0]];
+    expect(bounds(cleanDrawnOutline(ring, 1, 0))).toEqual([0, 0, 10, 0.5]);
   });
 });

@@ -163,3 +163,141 @@ export function expandPolygonToEnclosedRegion(
   const expanded = clipPolygons("union", subject, [region]);
   return expanded.length <= subject.length ? expanded : null;
 }
+
+function ringArea(ring: number[][]): number {
+  let area = 0;
+  for (let index = 1; index < ring.length; index += 1) {
+    area += ring[index - 1][0] * ring[index][1] - ring[index][0] * ring[index - 1][1];
+  }
+  return Math.abs(area) / 2;
+}
+
+function polygonArea(polygon: polygonClipping.Polygon): number {
+  return polygon.reduce((total, ring, index) => total + (index === 0 ? 1 : -1) * ringArea(ring), 0);
+}
+
+function largestPolygon(polygons: polygonClipping.MultiPolygon): polygonClipping.Polygon | null {
+  let best: polygonClipping.Polygon | null = null;
+  for (const polygon of polygons) {
+    if (!best || polygonArea(polygon) > polygonArea(best)) best = polygon;
+  }
+  return best;
+}
+
+function distanceToSegment([x, y]: number[], [x1, y1]: number[], [x2, y2]: number[]): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const lengthSquared = dx * dx + dy * dy;
+  const t = lengthSquared === 0 ? 0 : Math.max(0, Math.min(1, ((x - x1) * dx + (y - y1) * dy) / lengthSquared));
+  return Math.hypot(x - (x1 + t * dx), y - (y1 + t * dy));
+}
+
+function simplifyPath(points: number[][], tolerance: number): number[][] {
+  if (points.length < 3) return points;
+  let farthest = 0;
+  let index = 0;
+  for (let candidate = 1; candidate < points.length - 1; candidate += 1) {
+    const distance = distanceToSegment(points[candidate], points[0], points[points.length - 1]);
+    if (distance > farthest) {
+      farthest = distance;
+      index = candidate;
+    }
+  }
+  if (farthest <= tolerance) return [points[0], points[points.length - 1]];
+  return [
+    ...simplifyPath(points.slice(0, index + 1), tolerance).slice(0, -1),
+    ...simplifyPath(points.slice(index), tolerance)
+  ];
+}
+
+/** Douglas-Peucker on a closed ring, anchored at its first vertex and the vertex farthest from it. */
+function simplifyRing(ring: number[][], tolerance: number): number[][] {
+  const open = ring.slice(0, -1);
+  if (!(tolerance > 0) || open.length <= 4) return ring;
+  let anchor = 0;
+  let farthest = 0;
+  for (let index = 1; index < open.length; index += 1) {
+    const distance = Math.hypot(open[index][0] - open[0][0], open[index][1] - open[0][1]);
+    if (distance > farthest) {
+      farthest = distance;
+      anchor = index;
+    }
+  }
+  const simplified = [
+    ...simplifyPath(open.slice(0, anchor + 1), tolerance).slice(0, -1),
+    ...simplifyPath([...open.slice(anchor), open[0]], tolerance)
+  ];
+  return simplified.length >= 4 ? simplified : ring;
+}
+
+function simplifyPolygon(polygon: polygonClipping.Polygon, tolerance: number): polygonClipping.Polygon | null {
+  const simplified = polygon.map((ring) => simplifyRing(ring, tolerance) as polygonClipping.Ring);
+  return largestPolygon(clipPolygons("union", [simplified]));
+}
+
+function segmentCrossing(a: number[], b: number[], c: number[], d: number[]): number[] | null {
+  const rx = b[0] - a[0];
+  const ry = b[1] - a[1];
+  const sx = d[0] - c[0];
+  const sy = d[1] - c[1];
+  const denominator = rx * sy - ry * sx;
+  if (denominator === 0) return null;
+  const t = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / denominator;
+  const u = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / denominator;
+  return t >= 0 && t <= 1 && u >= 0 && u <= 1 ? [a[0] + t * rx, a[1] + t * ry] : null;
+}
+
+/**
+ * Close a drawn path where its end crosses its beginning, dropping both overshooting stubs. The
+ * crossing nearest to the two ends is used, and only when the loop it closes keeps at least half
+ * of the drawn area, so an accidental small loop halfway round is not taken for the outline.
+ */
+function closeAtEndCrossing(ring: number[][], drawnArea: number): number[][] {
+  const points = ring.slice(0, -1);
+  const last = points.length - 2;
+  let best: { j: number; i: number; crossing: number[] } | null = null;
+  for (let i = last; i >= 2; i -= 1) {
+    for (let j = 0; j < i - 1; j += 1) {
+      if (best && j + last - i >= best.j + last - best.i) break;
+      const crossing = segmentCrossing(points[j], points[j + 1], points[i], points[i + 1]);
+      if (crossing) best = { j, i, crossing };
+    }
+  }
+  if (!best) return ring;
+  const loop = [best.crossing, ...points.slice(best.j + 1, best.i + 1), best.crossing];
+  return loop.length >= 4 && ringArea(loop) >= drawnArea / 2 ? loop : ring;
+}
+
+/** Erode by `radius`, then dilate back: removes every part thinner than twice the radius. */
+function openPolygon(polygon: polygonClipping.Polygon, radius: number): polygonClipping.MultiPolygon {
+  const band = polygon.flatMap((ring) => [
+    cutCorridor(ring, radius),
+    ...ring.map(([x, y]) => circle(x, y, radius))
+  ]);
+  const eroded = clipPolygons("difference", [polygon], ...band);
+  if (eroded.length === 0) return [];
+  return clipPolygons("intersection", [polygon], bufferedPolygon(eroded, radius));
+}
+
+/**
+ * Repair a hand-drawn outline. An end that overshoots the start is cut off where it crosses, other
+ * self-crossings are resolved and only the largest piece is kept; parts thinner than `trimWidth`, such as the
+ * spike left by missing the start, are trimmed; and vertices within `smoothing` of the outline are
+ * dropped. Distances are in map units; an outline thinner than `trimWidth` everywhere is kept.
+ */
+export function cleanDrawnOutline(
+  ring: number[][],
+  trimWidth: number,
+  smoothing: number
+): polygonClipping.Polygon | null {
+  const drawn = largestPolygon(clipPolygons("union", [[ring as polygonClipping.Ring]]));
+  if (!drawn) return null;
+  const closed = closeAtEndCrossing(ring, polygonArea(drawn));
+  let polygon = closed === ring ? drawn : largestPolygon(clipPolygons("union", [[closed as polygonClipping.Ring]]));
+  if (polygon && smoothing > 0) polygon = simplifyPolygon(polygon, smoothing);
+  if (!polygon || !(trimWidth > 0)) return polygon;
+  const trimmed = largestPolygon(openPolygon(polygon, trimWidth / 2));
+  if (!trimmed) return polygon;
+  // The arcs of the opening add many vertices; a quarter of the radius keeps its shape.
+  return simplifyPolygon(trimmed, trimWidth / 8) ?? trimmed;
+}

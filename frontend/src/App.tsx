@@ -62,6 +62,9 @@ import {
   saveOverlayViewStates,
   loadViewerPreferences,
   saveViewerPreferences,
+  loadDrawingPreferences,
+  saveDrawingPreferences,
+  type DrawingPreferences,
   type WorkingMode,
   type DisplayView
 } from "./viewPreferences";
@@ -333,6 +336,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [defaultCellType, setDefaultCellType] = useState<string | null>("Uncertain");
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
+  const [drawingPreferences, setDrawingPreferences] = useState<DrawingPreferences>(loadDrawingPreferences);
   const emphasizedGroupId = workingMode !== "comparison" && displayView === "segmentation" ? segmentationGroupId : null;
   const [cellViewColorBy, setCellViewColorBy] = useState<CellViewColorBy>("cell_type");
   const [cellViewGene, setCellViewGene] = useState<OverlayCategory | null>(null);
@@ -696,6 +700,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!project || !overlayPreferencesReady) return;
     saveViewerPreferences(project.project_id, { mode: workingMode, view: displayView, segmentationGroupId });
   }, [project, overlayPreferencesReady, workingMode, displayView, segmentationGroupId]);
+
+  useEffect(() => saveDrawingPreferences(drawingPreferences), [drawingPreferences]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -1266,6 +1272,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setVertexDeleteMode(false);
         setOperationError(null);
         mapEditorRef.current?.removeFocusedOverlaps();
+        return;
+      }
+      if (isProfile && key === "h" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+        event.preventDefault();
+        setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }));
         return;
       }
       if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
@@ -1976,7 +1987,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             : bulkSelectMode
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
-                ? `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish.`
+                ? drawingPreferences.freehand
+                  ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish.`
+                  : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish.`
                 : null;
   const touchScreen = window.matchMedia("(pointer: coarse)").matches;
   const toolHint = touchScreen && activeToolHint
@@ -2486,6 +2499,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         onClick={() => activateAnnotationMode("type_region", false)}
                       ><ToolIcon name="region" />Region</Button>
                     )}
+                    <Button
+                      active={drawingPreferences.freehand}
+                      aria-pressed={drawingPreferences.freehand}
+                      title="Trace outlines by dragging instead of clicking each point (H)"
+                      aria-keyshortcuts="H"
+                      onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
+                    ><ToolIcon name="freehand" />Freehand</Button>
                   </div>
                 </div>
 
@@ -2850,6 +2870,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               profileGroupId={project.annotation_profile?.group_id ?? null}
               profileDisplayMode={profileDisplayMode}
               profileLineWeight={profileLineWeight}
+              profileDrawing={drawingPreferences}
               emphasizedGroupId={emphasizedGroupId}
               cellViewColorBy={effectiveCellViewColorBy}
               cellViewDensities={cellViewDensities}
@@ -2915,7 +2936,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))}
               loading={depthLoading || appliedDepth !== depthPreferences}
             />}
-            {(drawMode === "polygon" || polygonOperation) && !splitNucleusMode && (
+            {((drawMode === "polygon" && !(isProfile && drawingPreferences.freehand)) || polygonOperation) && !splitNucleusMode && (
               <div className="map-fab-group touch-only">
                 <button
                   type="button"
@@ -3107,6 +3128,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               }}
               onDisplayMode={setProfileDisplayMode}
               onLineWeight={setProfileLineWeight}
+              drawing={drawingPreferences}
+              onDrawing={setDrawingPreferences}
               onLocate={() => mapEditorRef.current?.zoomToSelected()}
               onClear={() => mapEditorRef.current?.clearSelection()}
               onAddSelectedNuclei={() => void transferNucleusProposals(selectedProposalInstanceIds)}
@@ -3710,7 +3733,7 @@ function TranscriptEnrichmentModal({
   );
 }
 
-function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
+function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "freehand" | "pulse" | "trim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
   if (name === "cell" || name === "nucleus") {
     return (
       <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
@@ -3729,6 +3752,7 @@ function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "em
     focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
     include: "M3 6h8v8H3Zm7 2h7v7h-7Zm3.5 1.5v4m-2-2h4",
     expand: "M7 7 3 3m0 0v4m0-4h4m6 4 4-4m0 0v4m0-4h-4M7 13l-4 4m0 0v-4m0 4h4m6-4 4 4m0 0v-4m0 4h-4",
+    freehand: "M3 15c1.5-3 3-8.5 5.5-8.5S9.5 13 12 13s2.5-8 5-8",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
     pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
     trim: "M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5",
@@ -3914,6 +3938,8 @@ function ProfileInspector({
   onEmptyRegionType,
   onDisplayMode,
   onLineWeight,
+  drawing,
+  onDrawing,
   onLocate,
   onClear,
   onAddSelectedNuclei,
@@ -3944,6 +3970,8 @@ function ProfileInspector({
   onEmptyRegionType: (value: string) => void;
   onDisplayMode: (mode: ProfileDisplayMode) => void;
   onLineWeight: (weight: ProfileLineWeight) => void;
+  drawing: DrawingPreferences;
+  onDrawing: (preferences: DrawingPreferences) => void;
   onLocate: () => void;
   onClear: () => void;
   onAddSelectedNuclei: () => void;
@@ -4208,6 +4236,37 @@ function ProfileInspector({
           <Button active={lineWeight === "bold"} onClick={() => onLineWeight("bold")}>Bold</Button>
         </div>
       </section>
+
+      {document.spec.editable && <section className="profile-drawing">
+        <h3>Drawing clean-up</h3>
+        <label className="profile-drawing-control">
+          <span>Trim extensions thinner than</span>
+          <input
+            type="range"
+            aria-label="Trim extensions thinner than, in screen pixels"
+            min="0"
+            max="12"
+            step="1"
+            value={drawing.trimWidth}
+            onChange={(event) => onDrawing({ ...drawing, trimWidth: Number(event.target.value) })}
+          />
+          <output>{drawing.trimWidth ? `${drawing.trimWidth} px` : "Off"}</output>
+        </label>
+        <label className="profile-drawing-control">
+          <span>Smooth outline within</span>
+          <input
+            type="range"
+            aria-label="Smooth outline within, in screen pixels"
+            min="0"
+            max="4"
+            step="0.5"
+            value={drawing.smoothing}
+            onChange={(event) => onDrawing({ ...drawing, smoothing: Number(event.target.value) })}
+          />
+          <output>{drawing.smoothing ? `${drawing.smoothing} px` : "Off"}</output>
+        </label>
+        <small>Applied to each new outline. Crossing loops are always removed; distances are screen pixels at the zoom you draw.</small>
+      </section>}
     </div>
   );
 }

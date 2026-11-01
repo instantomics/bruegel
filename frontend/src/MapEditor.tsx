@@ -25,6 +25,7 @@ import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
 import { annotationColor, missingRequiredFields, profileAnnotationColor } from "./displayColors";
 import {
+  cleanDrawnOutline,
   clipPolygons,
   combinePolygonCoordinates,
   enclosedRegionAtPoint,
@@ -37,6 +38,7 @@ import { MIN_NUCLEUS_CELL_OVERLAP, nucleusCellOverlap } from "./profileSemantics
 import { cellDensityColor } from "./cellViewSemantics";
 import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer, ViewerTileSource, type ViewerTileLayer } from "./tileRendering";
+import type { DrawingPreferences } from "./viewPreferences";
 import type {
   AnnotationValue,
   ComparisonFeatureStyle,
@@ -87,6 +89,8 @@ interface MapEditorProps {
   profileGroupId: string | null;
   profileDisplayMode: ProfileDisplayMode;
   profileLineWeight: ProfileLineWeight;
+  // How new outlines in the profile group are drawn and cleaned up.
+  profileDrawing: DrawingPreferences;
   emphasizedGroupId: string | null;
   cellViewColorBy: CellViewColorBy;
   cellViewDensities: Record<string, number>;
@@ -420,6 +424,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     profileGroupId,
     profileDisplayMode,
     profileLineWeight,
+    profileDrawing,
     emphasizedGroupId,
     cellViewColorBy,
     cellViewDensities,
@@ -456,6 +461,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const modifyingGroupIdsRef = useRef(new Set<string>());
   const activeGroupRef = useRef(activeGroupId);
   const drawPropertiesRef = useRef(drawProperties);
+  const profileDrawingRef = useRef(profileDrawing);
+  profileDrawingRef.current = profileDrawing;
   const onGroupChangeRef = useRef(onGroupChange);
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onCoordinateChangeRef = useRef(onCoordinateChange);
@@ -2058,9 +2065,22 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const source = sourcesRef.current.get(groupId);
     if (!spec || !groupIsEditable(groupId) || !source || !spec.geometry_types.includes(drawMode)) return;
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
-    const draw = new Draw({ source, type: olType, stopClick: true });
+    const profileOutline = groupId === profileGroupId && olType === "Polygon";
+    const freehand = profileOutline && profileDrawing.freehand;
+    const draw = new Draw({ source, type: olType, stopClick: true, freehand });
     const snap = new Snap({ source });
     draw.on("drawend", (event) => {
+      const geometry = event.feature.getGeometry();
+      const resolution = map.getView().getResolution();
+      if (profileOutline && geometry instanceof OlPolygon && resolution) {
+        const { trimWidth, smoothing } = profileDrawingRef.current;
+        try {
+          const cleaned = cleanDrawnOutline(geometry.getCoordinates()[0], trimWidth * resolution, smoothing * resolution);
+          if (cleaned) event.feature.setGeometry(new OlPolygon(cleaned));
+        } catch {
+          // An outline the clipping library cannot resolve is kept as drawn.
+        }
+      }
       const identifier = `annotation-${crypto.randomUUID().replaceAll("-", "")}`;
       const defaults = Object.fromEntries(
         spec.fields.map((field) => [field.name, structuredClone(field.default ?? (field.multiple ? [] : null))])
@@ -2086,7 +2106,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       map.removeInteraction(snap);
     };
-  }, [activeGroupId, drawMode, lockedGroupIdsKey]);
+  }, [activeGroupId, drawMode, lockedGroupIdsKey, profileGroupId, profileDrawing.freehand]);
 
   useEffect(() => {
     const map = mapRef.current;

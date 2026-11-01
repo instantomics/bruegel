@@ -2367,7 +2367,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         const coordinates = geometry ? polygonCoordinates(geometry) : null;
         if (!coordinates) return false;
         try {
-          return polygonClipping.difference(coordinates, lassoCoordinates).length === 0;
+          return clipPolygons("difference", coordinates, lassoCoordinates).length === 0;
         } catch {
           return false;
         }

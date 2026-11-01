@@ -1,5 +1,6 @@
 import type { Feature, FeatureCollection, GeoJsonProperties, Geometry, MultiPolygon, Polygon } from "geojson";
 import polygonClipping from "polygon-clipping";
+import { clipPolygons } from "./geometryOperations";
 import type { AnnotationDiagnostic, AnnotationValue } from "./types";
 
 export type ProfileClassificationAction =
@@ -64,7 +65,7 @@ export function fullyContains(container: Geometry | null, contained: Geometry | 
   const inner = clippingCoordinates(contained);
   if (!outer || !inner) return false;
   try {
-    return polygonClipping.difference(inner, outer).length === 0;
+    return clipPolygons("difference", inner, outer).length === 0;
   } catch {
     return false;
   }
@@ -99,7 +100,7 @@ export function nucleusCellOverlap(container: Geometry | null, nucleus: Geometry
   const [innerMinX, innerMinY, innerMaxX, innerMaxY] = boundsOf(inner);
   if (innerMinX > outerMaxX || innerMaxX < outerMinX || innerMinY > outerMaxY || innerMaxY < outerMinY) return 0;
   try {
-    const intersection = polygonClipping.intersection(outer, inner);
+    const intersection = clipPolygons("intersection", outer, inner);
     const overlapArea = intersection.reduce(
       (sum, polygon) => sum + polygonArea(polygon as number[][][]),
       0

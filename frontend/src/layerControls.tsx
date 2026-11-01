@@ -14,7 +14,7 @@ ExpressionViewState,OverlayCategory,
 OverlayLayerSpec,
 OverlayViewState,VectorGroupSpec
 } from "./types";
-import { ToolIcon,EyeIcon } from "./workbenchWidgets";
+import { Caret,ToolIcon,EyeIcon } from "./workbenchWidgets";
 
 export function CellViewControls({
   overlay,
@@ -135,6 +135,8 @@ export function OverlayControl({
   const [query, setQuery] = useState("");
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
   const [configureOpen, setConfigureOpen] = useState(false);
+  // Groups whose genes the legend lists; folded by default so the colours stay readable at a glance.
+  const [shownGeneGroups, setShownGeneGroups] = useState<Set<string>>(() => new Set());
   const configureTitleId = useId();
   const configureButtonRef = useRef<HTMLButtonElement>(null);
   const configureCloseRef = useRef<HTMLButtonElement>(null);
@@ -145,43 +147,31 @@ export function OverlayControl({
   const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0] ?? null;
   const selectedGenes = groups.flatMap((group) => group.genes);
   const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
+  const allGenesShown = groups.length > 0 && groups.every((group) => shownGeneGroups.has(group.id));
 
+  function toggleGeneList(id: string): void {
+    setShownGeneGroups((current) => {
+      const next = new Set(current);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }
+
+  // The configuration drawer leaves the map visible and usable, so colour and gene edits show at once.
   useEffect(() => {
     if (!configureOpen) return;
-    const previousFocus = document.activeElement as HTMLElement | null;
     const focusTimer = window.setTimeout(() => configureCloseRef.current?.focus(), 0);
-    function handleModalKey(event: KeyboardEvent): void {
-      if (event.key === "Escape") {
-        event.preventDefault();
-        event.stopImmediatePropagation();
-        setConfigureOpen(false);
-        return;
-      }
-      if (event.key !== "Tab") return;
-      const focusable = [...(configureModalRef.current?.querySelectorAll<HTMLElement>(
-        'button:not([disabled]), input:not([disabled]), select:not([disabled]), [href], [tabindex]:not([tabindex="-1"])'
-      ) ?? [])];
-      if (focusable.length === 0) return;
-      const first = focusable[0];
-      const last = focusable[focusable.length - 1];
-      if (!configureModalRef.current?.contains(document.activeElement)) {
-        event.preventDefault();
-        (event.shiftKey ? last : first).focus();
-        return;
-      }
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
-      }
+    function handleKey(event: KeyboardEvent): void {
+      if (event.key !== "Escape" || !configureModalRef.current?.contains(document.activeElement)) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setConfigureOpen(false);
+      configureButtonRef.current?.focus();
     }
-    window.addEventListener("keydown", handleModalKey, true);
+    window.addEventListener("keydown", handleKey, true);
     return () => {
       window.clearTimeout(focusTimer);
-      window.removeEventListener("keydown", handleModalKey, true);
-      (configureButtonRef.current ?? previousFocus)?.focus();
+      window.removeEventListener("keydown", handleKey, true);
     };
   }, [configureOpen]);
 
@@ -322,82 +312,99 @@ export function OverlayControl({
       {depthControl}
       {overlay.available && supportsCategories && (
         <div className="expression-body">
-          <div className="overlay-group-heading">
-            <span>{groups.length} colours · {selectedGenes.length} genes · {storageLabel}</span>
-            <button
-              ref={configureButtonRef}
-              type="button"
-              className="overlay-configure-button"
-              onClick={() => setConfigureOpen(true)}
-            >Configure</button>
-          </div>
           {panelSummary}
+          <div className="overlay-group-heading">
+            <span title={storageLabel}>{groups.length} colours · {selectedGenes.length} genes</span>
+            <div>
+              {groups.length > 0 && (
+                <button
+                  type="button"
+                  aria-pressed={allGenesShown}
+                  onClick={() => setShownGeneGroups(allGenesShown ? new Set() : new Set(groups.map((group) => group.id)))}
+                >{allGenesShown ? "Hide genes" : "Genes"}</button>
+              )}
+              <button
+                ref={configureButtonRef}
+                type="button"
+                className="overlay-configure-button"
+                aria-pressed={configureOpen}
+                onClick={() => setConfigureOpen(!configureOpen)}
+              >Configure</button>
+            </div>
+          </div>
           {groups.length > 0 ? (
-            <div className="transcript-color-groups transcript-summary-groups">
-              {groups.map((group) => (
-                <div
-                  className={`transcript-color-group ${group.enabled ? "" : "disabled"}`}
-                  key={group.id}
-                >
-                  <div className="transcript-color-group-header">
-                    <i className="transcript-color-preview" style={{ backgroundColor: group.color }} />
-                    <strong className="transcript-summary-name">{group.name}</strong>
-                    <small>{group.genes.length} {group.genes.length === 1 ? "gene" : "genes"}</small>
-                    <button
-                      type="button"
-                      className={`eye-button pulse-button ${pulsingGroupIds.has(group.id) ? "active" : ""}`}
-                      aria-label={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
-                      aria-pressed={pulsingGroupIds.has(group.id)}
-                      disabled={!group.enabled || !group.genes.some((gene) => gene.enabled)}
-                      title={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
-                      onClick={() => onPulse(group.id)}
-                    ><ToolIcon name="pulse" /></button>
-                    <button
-                      type="button"
-                      className="eye-button"
-                      aria-label={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
-                      aria-pressed={group.enabled}
-                      title={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
-                      onClick={() => updateGroup(group.id, { enabled: !group.enabled })}
-                    >
-                      <EyeIcon visible={group.enabled} />
-                    </button>
+            <div className="transcript-legend" aria-label="Transcript colours">
+              {groups.map((group) => {
+                const genesShown = shownGeneGroups.has(group.id);
+                const hiddenGenes = group.genes.filter((gene) => !gene.enabled).length;
+                return (
+                  <div className={`transcript-legend-row ${group.enabled ? "" : "disabled"}`} key={group.id}>
+                    <div className="transcript-legend-main">
+                      <button
+                        type="button"
+                        className="transcript-legend-name"
+                        aria-expanded={genesShown}
+                        title={`${genesShown ? "Hide" : "Show"} the genes of ${group.name}`}
+                        onClick={() => toggleGeneList(group.id)}
+                      >
+                        <i style={{ backgroundColor: group.color }} />
+                        <span>{group.name}</span>
+                        <small>{hiddenGenes ? `${group.genes.length - hiddenGenes}/${group.genes.length}` : group.genes.length}</small>
+                        <Caret open={genesShown} />
+                      </button>
+                      <button
+                        type="button"
+                        className={`eye-button pulse-button ${pulsingGroupIds.has(group.id) ? "active" : ""}`}
+                        aria-label={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
+                        aria-pressed={pulsingGroupIds.has(group.id)}
+                        disabled={!group.enabled || !group.genes.some((gene) => gene.enabled)}
+                        title={`${pulsingGroupIds.has(group.id) ? "Stop pulsing" : "Pulse"} ${group.name}`}
+                        onClick={() => onPulse(group.id)}
+                      ><ToolIcon name="pulse" /></button>
+                      <button
+                        type="button"
+                        className="eye-button"
+                        aria-label={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
+                        aria-pressed={group.enabled}
+                        title={`${group.enabled ? "Hide" : "Show"} ${group.name}`}
+                        onClick={() => updateGroup(group.id, { enabled: !group.enabled })}
+                      >
+                        <EyeIcon visible={group.enabled} />
+                      </button>
+                    </div>
+                    {genesShown && (
+                      <div className="transcript-gene-chips">
+                        {group.genes.map((gene) => (
+                          <span className={gene.enabled ? "" : "disabled"} key={gene.name}>
+                            <strong>{gene.name}</strong>
+                            <small title={overlay.depth ? "Field total across all depths" : undefined}>{gene.count.toLocaleString()}</small>
+                            <button
+                              type="button"
+                              className="eye-button"
+                              aria-label={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
+                              aria-pressed={gene.enabled}
+                              title={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
+                              onClick={() => toggleGene(group.id, gene.name)}
+                            ><EyeIcon visible={gene.enabled} /></button>
+                          </span>
+                        ))}
+                        {group.genes.length === 0 && <em>No genes configured</em>}
+                      </div>
+                    )}
                   </div>
-                  <div className="transcript-gene-chips">
-                    {group.genes.map((gene) => (
-                      <span className={gene.enabled ? "" : "disabled"} key={gene.name}>
-                        <strong>{gene.name}</strong>
-                        <small title={overlay.depth ? "Field total across all depths" : undefined}>{gene.count.toLocaleString()}</small>
-                        <button
-                          type="button"
-                          className="eye-button"
-                          aria-label={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
-                          aria-pressed={gene.enabled}
-                          title={`${gene.enabled ? "Hide" : "Show"} ${gene.name}`}
-                          onClick={() => toggleGene(group.id, gene.name)}
-                        ><EyeIcon visible={gene.enabled} /></button>
-                      </span>
-                    ))}
-                    {group.genes.length === 0 && <em>No genes configured</em>}
-                  </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           ) : (
             <p className="expression-prompt">Configure colours and genes to render transcripts.</p>
           )}
           {configureOpen && (
-            <div
-              className="overlay-modal-backdrop"
-              onMouseDown={(event) => {
-                if (event.target === event.currentTarget) setConfigureOpen(false);
-              }}
-            >
+            <div className="overlay-drawer-dock">
               <section
                 ref={configureModalRef}
-                className="overlay-modal"
+                className="overlay-modal overlay-drawer"
                 role="dialog"
-                aria-modal="true"
+                aria-modal="false"
                 aria-labelledby={configureTitleId}
               >
                 <header className="overlay-modal-header">
@@ -734,6 +741,7 @@ export function LayerControl({
 }) {
   const visible = setting?.visible ?? false;
   const opacity = setting?.opacity ?? 1;
+  const [expanded, setExpanded] = useState(false);
   return (
     <div className={`layer-control ${active ? "active" : ""} ${disabled ? "disabled" : ""}`}>
       <div className="layer-main">
@@ -747,25 +755,36 @@ export function LayerControl({
           />
           <span />
         </label>
-        <button className="layer-identity" onClick={onActivate} disabled={!onActivate}>
+        <button className="layer-identity" onClick={onActivate} disabled={!onActivate} title={label}>
           <i style={{ backgroundColor: color }} />
-          <span><strong>{label}</strong><small>{detail}</small></span>
+          <span><strong>{label}</strong><small>{detail}{opacity < 1 ? ` · ${Math.round(opacity * 100)}%` : ""}</small></span>
         </button>
-      </div>
-      <label className="opacity-control">
-        <span>Opacity</span>
-        <input
-          type="range"
-          aria-label={`Opacity for ${label}`}
-          min="0"
-          max="1"
-          step="0.05"
-          value={opacity}
+        <button
+          type="button"
+          className="layer-expand"
+          aria-expanded={expanded}
+          aria-label={`${expanded ? "Hide" : "Show"} opacity for ${label}`}
+          title="Opacity"
           disabled={disabled}
-          onChange={(event) => onChange({ opacity: Number(event.target.value) })}
-        />
-        <output>{Math.round(opacity * 100)}</output>
-      </label>
+          onClick={() => setExpanded(!expanded)}
+        ><Caret open={expanded} /></button>
+      </div>
+      {expanded && (
+        <label className="opacity-control">
+          <span>Opacity</span>
+          <input
+            type="range"
+            aria-label={`Opacity for ${label}`}
+            min="0"
+            max="1"
+            step="0.05"
+            value={opacity}
+            disabled={disabled}
+            onChange={(event) => onChange({ opacity: Number(event.target.value) })}
+          />
+          <output>{Math.round(opacity * 100)}</output>
+        </label>
+      )}
     </div>
   );
 }

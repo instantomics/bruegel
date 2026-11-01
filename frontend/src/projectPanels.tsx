@@ -290,46 +290,23 @@ export function usePanelSync({
 
 export function PanelPicker({ sync }: { sync: PanelSync }) {
   const [name, setName] = useState("");
-  const { panels, activePanel, fallbackPanel, zonePanels } = sync;
+  const { activePanel, zonePanels } = sync;
   const zoned = Object.keys(zonePanels).length > 0;
-  const following = sync.auto && activePanel && activePanel.id !== fallbackPanel?.id;
   return (
     <div className="overlay-profile-library">
       <div>
-        <strong>{zoned ? "Panel outside zones" : "Panel"}</strong>
+        <strong>{activePanel ? <>Editing panel “{activePanel.name}”</> : "No panel"}</strong>
         <small>
           {activePanel
             ? `Shared with everyone · ${activePanel.source}/bruegel_panels/${activePanel.id}.toml`
             : "No panel is linked to this project; colours are kept in this browser."}
         </small>
       </div>
-      {panels.length > 0 && (
-        <span className="panel-picker-row">
-          <select
-            className="pt-input"
-            value={fallbackPanel?.id ?? ""}
-            aria-label={zoned ? "Panel outside zones" : "Active panel"}
-            onChange={(event) => sync.selectPanel(event.target.value)}
-          >
-            {panels.map((panel) => <option key={panel.id} value={panel.id}>{panel.name}</option>)}
-          </select>
-          {zoned && (
-            <label className="panel-auto" title="Colour each transcript with the panel of its zone, and show the panel of the zone at the selected shape or the view centre">
-              <input type="checkbox" checked={sync.auto} onChange={(event) => sync.setAuto(event.target.checked)} />
-              Auto
-            </label>
-          )}
-        </span>
-      )}
       {zoned && (
         <small className="panel-zones" role="status">
-          {following
-            ? <>Showing <strong>{activePanel.name}</strong> for zone <strong>{sync.focusZone}</strong>; </>
-            : sync.auto
-              ? <>{sync.focusZone ? `Zone ${sync.focusZone} has no panel; ` : "Outside zones; "}showing the panel outside zones. </>
-              : null}
-          Cells are scored with their zone’s panel ({Object.entries(zonePanels).map(([zone, panel]) => `${zone}: ${panel.name}`).join(" · ")}) and with the panel above elsewhere.
-          {sync.auto ? " Transcripts take their zone’s colours." : " Turn on Auto to colour transcripts by zone."}
+          {sync.auto
+            ? <>Auto: transcripts take their zone’s colours and cells are scored with their zone’s panel ({Object.entries(zonePanels).map(([zone, panel]) => `${zone}: ${panel.name}`).join(" · ")}), with {sync.fallbackPanel?.name ?? "no panel"} elsewhere. Edits go to the panel of the zone at the selection or view centre.</>
+            : "The panel chosen in the sidebar colours every transcript and scores every cell; choose Auto there to follow the zones."}
         </small>
       )}
       <input
@@ -351,23 +328,46 @@ export function PanelPicker({ sync }: { sync: PanelSync }) {
   );
 }
 
-/** The Auto toggle and the panel it shows, in the sidebar next to the transcript summary. */
-export function PanelZoneSummary({ sync }: { sync: PanelSync }) {
-  const { activePanel, fallbackPanel, zonePanels } = sync;
-  if (!Object.keys(zonePanels).length) return null;
-  const zonePanel = sync.auto && activePanel && activePanel.id !== fallbackPanel?.id;
+const AUTO_OPTION = "__auto__";
+
+/**
+ * The sidebar's one-click panel choice: Auto colours each transcript by its zone's panel and scores cells
+ * with it; picking a panel applies that panel everywhere, so a doubtful zone never decides alone.
+ */
+export function PanelSelect({ sync }: { sync: PanelSync }) {
+  const { panels, activePanel, fallbackPanel, zonePanels } = sync;
+  const zoned = Object.keys(zonePanels).length > 0;
+  if (!panels.length) return null;
+  const auto = zoned && sync.auto;
+  const zonePanel = auto && activePanel && activePanel.id !== fallbackPanel?.id;
   return (
-    <div className="panel-zone-summary">
-      <label className="panel-auto" title="Colour each transcript with the panel of its zone, and show the panel of the zone at the selected shape or the view centre">
-        <input type="checkbox" checked={sync.auto} onChange={(event) => sync.setAuto(event.target.checked)} />
-        Auto
+    <div className="panel-select">
+      <label>
+        <span>Colours</span>
+        <select
+          className="pt-input"
+          value={auto ? AUTO_OPTION : fallbackPanel?.id ?? ""}
+          aria-label="Transcript panel"
+          onChange={(event) => {
+            if (event.target.value === AUTO_OPTION) {
+              sync.setAuto(true);
+              return;
+            }
+            sync.setAuto(false);
+            sync.selectPanel(event.target.value);
+          }}
+        >
+          {zoned && <option value={AUTO_OPTION}>Auto · panel of each zone</option>}
+          {panels.map((panel) => <option key={panel.id} value={panel.id}>{panel.name}</option>)}
+        </select>
       </label>
-      <small>
-        {zonePanel
-          ? <>Zone <strong>{sync.focusZone}</strong>: <strong>{activePanel.name}</strong></>
-          : <>{sync.auto ? (sync.focusZone ? `Zone ${sync.focusZone} has no panel: ` : "Outside zones: ") : "Shown: "}<strong>{fallbackPanel?.name ?? "none"}</strong></>}
-        {" · outside zones: "}{fallbackPanel?.name ?? "none"}
-      </small>
+      {auto && (
+        <small role="status">
+          {zonePanel
+            ? <>Here (zone <strong>{sync.focusZone}</strong>): <strong>{activePanel.name}</strong></>
+            : <>{sync.focusZone ? `Zone ${sync.focusZone} has no panel` : "Outside zones"}: <strong>{fallbackPanel?.name ?? "none"}</strong></>}
+        </small>
+      )}
     </div>
   );
 }

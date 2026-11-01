@@ -258,7 +258,7 @@ export function AnnotationAssistance({
                 )}
                 {panel ? (
                   <>
-                    <p>From <strong>{panel.name}</strong>, the panel outside zones in the transcript sidebar. All of its genes count, including hidden ones.</p>
+                    <p>From <strong>{panel.name}</strong>, the panel chosen in the transcript sidebar. All of its genes count, including hidden ones.</p>
                     <details><summary>{panel.entries.length} cell types with markers</summary>
                       {panel.entries.map((entry) => (
                         <p key={entry.cell_type}>

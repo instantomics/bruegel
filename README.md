@@ -283,10 +283,12 @@ choice field, drawn and corrected like other shapes (its
 `zones` it serves, and within a project each zone follows at most one panel;
 conflicting claims are refused on save and block that project's panels until
 resolved. Where zones overlap, the smallest zone containing a point wins.
-Suggestions and annotation checks score each cell with the panel of the saved
-zone at its centroid (or an interior point when the centroid lies outside it),
-and with the panel chosen in the sidebar elsewhere. With the sidebar's Auto
-toggle, each transcript dot takes the colour of its own zone's panel, genes
-missing from that panel are not drawn there, and the sidebar shows the panel of
-the zone at the selected shape or the view centre. Zones are not cells: they
-are excluded from cell tables, checks, comparisons and the cell export.
+Zones are drawn by hand or proposed by a model and can be wrong, so they only
+apply when the sidebar's panel choice is Auto. Then each transcript dot takes
+the colour of its own zone's panel, genes missing from that panel are not drawn
+there, the sidebar shows the panel of the zone at the selected shape or the
+view centre, and suggestions and annotation checks score each cell with the
+panel of the saved zone at its centroid (or an interior point when the centroid
+lies outside it), with the panel chosen before Auto elsewhere. Choosing a panel
+instead applies it to every transcript and every cell. Zones are not cells:
+they are excluded from cell tables, checks, comparisons and the cell export.

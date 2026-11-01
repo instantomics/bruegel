@@ -20,7 +20,7 @@ import { ProjectDashboard } from "./ProjectDashboard";
 import { PanelsPage } from "./PanelsPage";
 import { AnnotationAssistance } from "./AnnotationAssistance";
 import { suggestionPending,useCellSuggestion } from "./cellSuggestion";
-import { PanelPicker,PanelZoneSummary,usePanelSync } from "./projectPanels";
+import { PanelPicker,PanelSelect,usePanelSync } from "./projectPanels";
 import { markerPanelFrom } from "./panelSemantics";
 import { registerCategoryStyle } from "./categoryStyles";
 import { categoryEntries } from "./overlaySemantics";
@@ -748,10 +748,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       minimum_cell_transcripts: 20, minimum_positive_genes: 1, ambiguity_margin: 0.25
     } : null;
   }, [panelSync.fallbackPanel, alignedAnnotationOverlayStates, panelOverlay?.overlay_id, profileCellTypes]);
-  // Cells inside a zone are scored with that zone's panel, whether or not Auto mode is on.
-  const zoneMarkerPanels = useMemo(() => Object.fromEntries(
+  // In Auto mode cells inside a zone are scored with that zone's panel; otherwise the chosen panel scores every cell.
+  const zoneMarkerPanels = useMemo(() => panelSync.auto ? Object.fromEntries(
     Object.entries(panelSync.zonePanels).map(([zone, panel]) => [zone, markerPanelFrom(panel, profileCellTypes)])
-  ), [panelSync.zonePanels, profileCellTypes]);
+  ) : {}, [panelSync.auto, panelSync.zonePanels, profileCellTypes]);
   const zonesRevision = zoneDocument?.payload.revision ?? null;
   const cellSuggestion = useCellSuggestion(
     project, profileDocument, selection, panelOverlay, markerPanel, zoneMarkerPanels, zonesRevision, suggestionsEnabled
@@ -2086,7 +2086,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </Badge>
             }
           />
-          <LayerSection title="Raster evidence">
+          <LayerSection
+            title="Raster evidence"
+            meta={`${rasterPresentation.stacks.filter((stack) => stack.planes.some((item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible)).length +
+              rasterPresentation.ordinary.filter((layer) => layerSettings[`raster:${layer.raster_id}`]?.visible).length} of ${rasterPresentation.stacks.length + rasterPresentation.ordinary.length} shown`}
+          >
             {rasterPresentation.stacks.map((stack) => {
               const activePlane = stack.planes.find((item) => item.z === rasterPlane);
               const setting = activePlane
@@ -2191,7 +2195,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   ? <PanelPicker sync={panelSync} />
                   : undefined}
                 panelSummary={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
-                  ? <PanelZoneSummary sync={panelSync} />
+                  ? <PanelSelect sync={panelSync} />
                   : undefined}
                 storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
                   ? `panel “${panelSync.activePanel.name}”`
@@ -2211,10 +2215,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             )}
             </div>)}
           </LayerSection>
-          <LayerSection title="Gene expression">
-            {project.expressions.length === 0 && (
-              <p className="layer-empty">No expression layers configured</p>
-            )}
+          {project.expressions.length > 0 && <LayerSection title="Gene expression">
             {project.expressions.map((expression) => (
               <ExpressionControl
                 key={expression.expression_id}
@@ -2225,7 +2226,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 onViewStateChange={(change) => updateExpression(expression.expression_id, change)}
               />
             ))}
-          </LayerSection>
+          </LayerSection>}
           <LayerSection title="Vector groups">
             {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
             {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
@@ -2300,11 +2301,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               );
             })}
           </LayerSection>
-          <div className="project-note">
-            <span>Coordinate contract</span>
+          <details className="project-note">
+            <summary>Coordinate contract</summary>
             <p>{project.coordinate_system}</p>
             <code>{project.width.toLocaleString()} × {project.height.toLocaleString()} px</code>
-          </div>
+          </details>
         </aside>
 
         <section className="map-column">

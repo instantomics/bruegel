@@ -197,12 +197,50 @@ export function EyeIcon({ visible }: { visible: boolean }) {
   );
 }
 
-export function LayerSection({ title, children }: { title: string; children: React.ReactNode }) {
+/** A sidebar section that folds behind its heading; the choice is remembered in this browser. */
+export function LayerSection({
+  title,
+  meta,
+  defaultOpen = true,
+  children
+}: {
+  title: string;
+  meta?: React.ReactNode;
+  defaultOpen?: boolean;
+  children: React.ReactNode;
+}) {
+  const key = `bruegel.ui.section-open.v1:${title}`;
+  const [open, setOpen] = useState<boolean>(() => {
+    try {
+      const stored = localStorage.getItem(key);
+      return stored === null ? defaultOpen : stored === "1";
+    } catch {
+      return defaultOpen;
+    }
+  });
+  function toggle(): void {
+    setOpen(!open);
+    try { localStorage.setItem(key, open ? "0" : "1"); } catch { /* Optional preference storage. */ }
+  }
   return (
-    <section className="layer-section">
-      <h3>{title}</h3>
-      <div className="layer-list">{children}</div>
+    <section className={`layer-section ${open ? "" : "collapsed"}`}>
+      <h3>
+        <button type="button" aria-expanded={open} onClick={toggle}>
+          <Caret open={open} />
+          {title}
+        </button>
+        {meta && <small>{meta}</small>}
+      </h3>
+      {open && <div className="layer-list">{children}</div>}
     </section>
+  );
+}
+
+export function Caret({ open }: { open: boolean }) {
+  return (
+    <svg className={`caret ${open ? "open" : ""}`} viewBox="0 0 10 10" aria-hidden="true">
+      <path d="m3 2 4 3-4 3" fill="none" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round" />
+    </svg>
   );
 }
 

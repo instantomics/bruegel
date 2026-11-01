@@ -25,7 +25,7 @@ import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
 import { addCoordinateTransforms } from "ol/proj";
 import VectorSource from "ol/source/Vector";
-import { Circle as CircleStyle,Fill,Stroke,Style } from "ol/style";
+import { Circle as CircleStyle,Fill,Stroke,Style,Text } from "ol/style";
 import TileGrid from "ol/tilegrid/TileGrid";
 import type Geometry from "ol/geom/Geometry";
 import polygonClipping from "polygon-clipping";
@@ -41,11 +41,12 @@ largestPolygon,
 ringPullWeights,
 splitPolygonCoordinates
 } from "./geometryOperations";
-import { autoscaledCategoryDotSize } from "./overlaySemantics";
+import { categoryEntries } from "./overlaySemantics";
 import { MIN_NUCLEUS_CELL_OVERLAP,nucleusCellOverlap } from "./profileSemantics";
 import { cellDensityColor } from "./cellViewSemantics";
 import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
+import { zoneChoices,zoneColor } from "./zones";
 import type { DrawingPreferences } from "./viewPreferences";
 import type {
 AnnotationDiagnostic,
@@ -98,6 +99,8 @@ interface MapEditorProps {
   bulkSelectMode: boolean;
   lockedGroupIds: string[];
   profileGroupId: string | null;
+  // The profile's zone polygons: drawn as outlined areas and only selectable while their group is active.
+  zoneGroupId?: string | null;
   profileDisplayMode: ProfileDisplayMode;
   profileLineWeight: ProfileLineWeight;
   // How new outlines in the profile group are drawn and cleaned up.
@@ -118,6 +121,8 @@ interface MapEditorProps {
   onGroupChange: (groupId: string, geojson: FeatureCollection, diagnostics?: AnnotationDiagnostic[]) => void;
   onSelectionChange: (selection: SelectedAnnotation[]) => void;
   onCoordinateChange: (coordinate: string) => void;
+  // The view centre in field pixels after each pan or zoom.
+  onViewCenterChange?: (center: [number, number]) => void;
   onOperationError: (message: string | null) => void;
   onSplitComplete: () => void;
   onExpandToComplete: () => void;
@@ -258,25 +263,22 @@ function overlayTileUrl(
   tileCoordinate: number[] | null,
   ringRadius?: number
 ): string | undefined {
-  const visibleGroups = (state?.groups ?? []).filter((group) => group.enabled);
-  const visibleGenes = visibleGroups.flatMap((group) =>
-    group.genes.filter((gene) => gene.enabled)
-  );
-  const categories = visibleGroups.flatMap((group) =>
-    group.genes.filter((gene) => gene.enabled).map((gene) => ({
-      ...gene,
-      color: group.color,
-      size: autoscaledCategoryDotSize(gene, visibleGenes, gene.size)
-    }))
-  );
-  if (overlay.category_tile_url && categories.length === 0) return undefined;
-  const template = categories.length > 0 ? overlay.category_tile_url : overlay.tile_url;
+  const style = ringRadius === undefined ? state?.style : null;
+  const categories = categoryEntries(state?.groups ?? []);
+  if (overlay.category_tile_url && categories.length === 0 && !style) return undefined;
+  const template = categories.length > 0 || style ? overlay.category_tile_url : overlay.tile_url;
   if (!template) return undefined;
   const path = tileUrl(template, levelCount, tileCoordinate);
-  if (!path || categories.length === 0) return path;
+  if (!path || (categories.length === 0 && !style)) return path;
   const requestUrl = new URL(path, window.location.href);
+  if (style) {
+    // Colours per zone; the zone revision keys cached tiles to the saved zones.
+    requestUrl.searchParams.set("style", style.digest);
+    requestUrl.searchParams.set("zones", style.zonesRevision);
+    return requestUrl.toString();
+  }
   for (const category of categories) {
-    requestUrl.searchParams.append("gene", category.name);
+    requestUrl.searchParams.append("gene", category.gene);
     requestUrl.searchParams.append("color", category.color);
     requestUrl.searchParams.append("size", String(category.size));
   }
@@ -305,9 +307,11 @@ function vectorStyle(
   cellViewColorBy: CellViewColorBy,
   cellViewDensities: Record<string, number>,
   cellViewDensityMaximum: number,
-  comparisonColors?: Record<string, ComparisonFeatureStyle>
+  comparisonColors?: Record<string, ComparisonFeatureStyle>,
+  zoneGroup = false
 ): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
+  const zones = zoneGroup ? zoneChoices(spec) : [];
   const incompleteStyle = new Style({
     stroke: new Stroke({ color: "#ff5a36", width: 5, lineDash: [4, 4] }),
     image: new CircleStyle({
@@ -321,6 +325,27 @@ function vectorStyle(
     fill: new Fill({ color: "rgba(255,255,255,.1)" })
   });
   return (feature) => {
+    if (zoneGroup) {
+      const zone = feature.get("zone");
+      const key = `zone:${String(zone)}`;
+      let style = styles.get(key);
+      if (!style) {
+        const color = zoneColor(zones, zone);
+        style = new Style({
+          stroke: new Stroke({ color, width: 3, lineDash: [12, 6] }),
+          fill: new Fill({ color: `${color}1a` }),
+          text: new Text({
+            text: typeof zone === "string" ? zone : "Zone?",
+            font: "600 13px system-ui, sans-serif",
+            fill: new Fill({ color }),
+            stroke: new Stroke({ color: "rgba(0,0,0,.75)", width: 3 }),
+            overflow: true
+          })
+        });
+        styles.set(key, style);
+      }
+      return typeof zone === "string" ? [style] : [incompleteStyle, style];
+    }
     const comparison = comparisonColors?.[featureIdentifier(feature as VectorFeature)];
     if (comparisonColors && !comparison) return [];
     const kind = feature.get("annotation_kind");
@@ -479,10 +504,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     onGroupChange,
     onSelectionChange,
     onCoordinateChange,
+    onViewCenterChange,
     onOperationError,
     onSplitComplete,
     onExpandToComplete,
-    onDepthLoadingChange
+    onDepthLoadingChange,
+    zoneGroupId = null
   },
   ref
 ) {
@@ -508,6 +535,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const onGroupChangeRef = useRef(onGroupChange);
   const onSelectionChangeRef = useRef(onSelectionChange);
   const onCoordinateChangeRef = useRef(onCoordinateChange);
+  const onViewCenterChangeRef = useRef(onViewCenterChange);
+  onViewCenterChangeRef.current = onViewCenterChange;
+  const zoneGroupIdRef = useRef(zoneGroupId);
+  zoneGroupIdRef.current = zoneGroupId;
   const onOperationErrorRef = useRef(onOperationError);
   const onSplitCompleteRef = useRef(onSplitComplete);
   const onExpandToCompleteRef = useRef(onExpandToComplete);
@@ -593,7 +624,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           cellView.colorBy,
           cellView.densities,
           cellView.maximum,
-          colors
+          colors,
+          groupId === zoneGroupIdRef.current
         );
         styles.set(styleKey, style);
       }
@@ -1714,6 +1746,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
+      // Zones fill large areas; they would otherwise catch every click meant for a cell.
+      filter: (_feature, layer) =>
+        layer?.get("bruegelGroupId") !== zoneGroupIdRef.current || activeGroupRef.current === zoneGroupIdRef.current,
       hitTolerance: coarsePointer ? 14 : 7,
       toggleCondition: (event) => shiftKeyOnly(event) || bulkSelectModeRef.current || longPressRef.current,
       style: profileGroupId ? profileSelectStyle() : undefined
@@ -2007,6 +2042,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.getViewport().addEventListener("webglcontextrestored", restoreRendering, true);
 
     mapRef.current = map;
+    map.on("moveend", () => {
+      const center = map.getView().getCenter();
+      if (center) onViewCenterChangeRef.current?.([center[0], -center[1]]);
+    });
     map.on("loadstart", () => onDepthLoadingChange?.(true));
     map.on("loadend", () => onDepthLoadingChange?.(false));
     selectRef.current = select;
@@ -2074,7 +2113,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       source,
       visible: setting?.visible ?? group.spec.visible,
       opacity: (setting?.opacity ?? group.spec.opacity) * focusOpacity,
-      zIndex: group.spec.editable ? 21 : 20,
+      zIndex: groupId === zoneGroupIdRef.current ? 19 : group.spec.editable ? 21 : 20,
       properties: { bruegelGroupId: groupId }
     });
     layersRef.current.set(groupKey(groupId), layer);
@@ -2109,7 +2148,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       // Edits replace `groups` without changing any style input; restyling would redraw every shape.
       const inputs = [
         layer, group.spec, profileGroupId, profileDisplayMode, profileLineWeight, emphasizedGroupId,
-        cellViewColorBy, cellViewDensityRevision, cellViewDensityMaximum, comparisonStyles?.[group.spec.group_id]
+        cellViewColorBy, cellViewDensityRevision, cellViewDensityMaximum, comparisonStyles?.[group.spec.group_id],
+        zoneGroupId
       ];
       const applied = appliedStyleInputsRef.current.get(group.spec.group_id);
       if (applied && applied.length === inputs.length && applied.every((value, index) => value === inputs[index])) continue;
@@ -2124,11 +2164,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           cellViewColorBy,
           cellViewDensities,
           cellViewDensityMaximum,
-          comparisonStyles?.[group.spec.group_id]
+          comparisonStyles?.[group.spec.group_id],
+          group.spec.group_id === zoneGroupId
         ));
       }
     }
-  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
+  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles, zoneGroupId]);
 
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());

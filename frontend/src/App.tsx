@@ -20,8 +20,11 @@ import { ProjectDashboard } from "./ProjectDashboard";
 import { PanelsPage } from "./PanelsPage";
 import { AnnotationAssistance } from "./AnnotationAssistance";
 import { suggestionPending,useCellSuggestion } from "./cellSuggestion";
-import { PanelPicker,usePanelSync } from "./projectPanels";
+import { PanelPicker,PanelZoneSummary,usePanelSync } from "./projectPanels";
 import { markerPanelFrom } from "./panelSemantics";
+import { registerCategoryStyle } from "./categoryStyles";
+import { categoryEntries } from "./overlaySemantics";
+import { shapeCentre,zoneAt,zoneChoices,zoneColor } from "./zones";
 import { currentViewMarkers } from "./currentViewMarkers";
 import { FloatingDepthControl,LayerDepthControl } from "./DepthControl";
 import { depthProject,loadDepthPreferences,depthUrl,depthLabel,type DepthPreferences,type DepthRange } from "./depth";
@@ -691,6 +694,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     () => profileDocument ? cellTypeChoices(profileDocument.spec) : [],
     [profileDocument?.spec]
   );
+  // Zones choose a panel at a point: for Auto mode at the selected shape, else at the view centre.
+  const zoneGroupId = project?.annotation_profile?.zone_group_id ?? null;
+  const zoneDocument = zoneGroupId ? documents?.find((document) => document.spec.group_id === zoneGroupId) : undefined;
+  const zoneVocabulary = useMemo(() => zoneChoices(zoneDocument?.spec), [zoneDocument?.spec]);
+  const [viewCenter, setViewCenter] = useState<[number, number] | null>(null);
+  const focusPoint = (selection?.groupId !== zoneGroupId && selection ? shapeCentre(selection.feature.geometry) : null) ?? viewCenter;
+  const focusZone = zoneDocument && focusPoint
+    ? zoneAt(zoneDocument.payload.geojson.features, zoneVocabulary, focusPoint)
+    : null;
   const panelSync = usePanelSync({
     projectId,
     overlay: panelOverlay,
@@ -705,7 +717,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     },
     cellTypes: profileCellTypes,
     csrfToken: project?.csrf_token ?? "",
-    enabled: Boolean(project && panelOverlay && overlayPreferencesReady && !descriptor)
+    enabled: Boolean(project && panelOverlay && overlayPreferencesReady && !descriptor),
+    zones: zoneVocabulary,
+    focusZone
   });
   // Groups that follow a panel live in the panel file; the browser keeps only the rest.
   const panelOverlayId = panelSync.activePanel ? panelOverlay?.overlay_id : undefined;
@@ -722,9 +736,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     );
     return () => window.clearTimeout(timer);
   }, [overlayPreferencesReady, alignedAnnotationOverlayStates, explorationOverlayStates, project, panelOverlayId]);
-  // Marker evidence comes from the active panel, or from the sidebar groups named after cell types.
+  // Marker evidence comes from the panel outside zones, or from the sidebar groups named after cell types.
   const markerPanel = useMemo(() => {
-    if (panelSync.activePanel) return markerPanelFrom(panelSync.activePanel, profileCellTypes);
+    if (panelSync.fallbackPanel) return markerPanelFrom(panelSync.fallbackPanel, profileCellTypes);
     const entries = currentViewMarkers(
       (panelOverlay && alignedAnnotationOverlayStates[panelOverlay.overlay_id]?.groups) || [],
       profileCellTypes
@@ -733,8 +747,61 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       id: "current-view", name: "Sidebar transcript groups", entries,
       minimum_cell_transcripts: 20, minimum_positive_genes: 1, ambiguity_margin: 0.25
     } : null;
-  }, [panelSync.activePanel, alignedAnnotationOverlayStates, panelOverlay?.overlay_id, profileCellTypes]);
-  const cellSuggestion = useCellSuggestion(project, profileDocument, selection, panelOverlay, markerPanel, suggestionsEnabled);
+  }, [panelSync.fallbackPanel, alignedAnnotationOverlayStates, panelOverlay?.overlay_id, profileCellTypes]);
+  // Cells inside a zone are scored with that zone's panel, whether or not Auto mode is on.
+  const zoneMarkerPanels = useMemo(() => Object.fromEntries(
+    Object.entries(panelSync.zonePanels).map(([zone, panel]) => [zone, markerPanelFrom(panel, profileCellTypes)])
+  ), [panelSync.zonePanels, profileCellTypes]);
+  const zonesRevision = zoneDocument?.payload.revision ?? null;
+  const cellSuggestion = useCellSuggestion(
+    project, profileDocument, selection, panelOverlay, markerPanel, zoneMarkerPanels, zonesRevision, suggestionsEnabled
+  );
+  // In Auto mode each transcript dot takes the colours of its zone's panel, rendered by the server.
+  const zoneStyleSpec = useMemo(() => {
+    const style = panelSync.zoneStyle;
+    if (!style || !annotationColorSpec) return null;
+    const entries = (groups: typeof style.fallback) => categoryEntries(alignMarkerGroupColors(annotationColorSpec, groups));
+    const spec = {
+      fallback: entries(style.fallback),
+      zones: Object.fromEntries(Object.entries(style.zones).map(([zone, groups]) => [zone, entries(groups)]))
+    };
+    return spec.fallback.length || Object.values(spec.zones).some((items) => items.length) ? spec : null;
+  }, [panelSync.zoneStyle, annotationColorSpec]);
+  const zoneStyleKey = JSON.stringify(zoneStyleSpec);
+  // Null while unregistered; "failed" falls back to the sidebar colours.
+  const [zoneStyleDigest, setZoneStyleDigest] = useState<string | null>(null);
+  useEffect(() => {
+    const url = panelOverlay?.category_style_url;
+    if (!zoneStyleSpec || !url || !project) {
+      setZoneStyleDigest(null);
+      return;
+    }
+    // The previous style keeps drawing until this one is registered.
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      registerCategoryStyle(url, zoneStyleSpec, project.csrf_token, controller.signal)
+        .then((digest) => { if (!controller.signal.aborted) setZoneStyleDigest(digest); })
+        .catch(() => { if (!controller.signal.aborted) setZoneStyleDigest("failed"); });
+    }, 150);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [zoneStyleKey, panelOverlay?.category_style_url, project?.csrf_token]);
+  const mapOverlayViewStates = useMemo(() => {
+    const overlayId = panelOverlay?.overlay_id;
+    const state = overlayId ? renderableOverlayViewStates[overlayId] : undefined;
+    if (!overlayId || !state || !zoneStyleSpec || zoneStyleDigest === "failed" || workingMode !== "annotation") {
+      return renderableOverlayViewStates;
+    }
+    return {
+      ...renderableOverlayViewStates,
+      // Until the style is registered nothing is drawn, rather than every dot in the sidebar's colours.
+      [overlayId]: zoneStyleDigest
+        ? { ...state, style: { digest: zoneStyleDigest, zonesRevision: zonesRevision ?? "" } }
+        : { groups: [] }
+    };
+  }, [renderableOverlayViewStates, panelOverlay?.overlay_id, zoneStyleSpec, zoneStyleDigest, zonesRevision, workingMode]);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
   useEffect(() => setActiveSuggestion(0), [cellSuggestion]);
   const suggestionOptions = cellSuggestion?.options ?? [];
@@ -2123,6 +2190,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 panelControl={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
                   ? <PanelPicker sync={panelSync} />
                   : undefined}
+                panelSummary={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
+                  ? <PanelZoneSummary sync={panelSync} />
+                  : undefined}
                 storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
                   ? `panel “${panelSync.activePanel.name}”`
                   : undefined}
@@ -2191,6 +2261,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     <div className="operation-error" role="alert">
                       <span>{loadState.error}</span>
                       <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
+                    </div>
+                  )}
+                  {spec.group_id === zoneGroupId && (
+                    <div className="cell-type-legend zone-legend" aria-label="Zone colours and panels">
+                      {zoneVocabulary.map((zone) => (
+                        <span key={zone}>
+                          <i style={{ backgroundColor: zoneColor(zoneVocabulary, zone) }} />
+                          {zone} · {panelSync.zonePanels[zone]?.name ?? "panel outside zones"}
+                        </span>
+                      ))}
                     </div>
                   )}
                   {active && choices.length > 0 && !isProfile && (
@@ -2295,6 +2375,20 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                           aria-keyshortcuts="E"
                           onClick={() => activateAnnotationMode("empty", false)}
                         ><ToolIcon name="empty" />Empty</Button>
+                    )}
+                    {zoneDocument && (
+                      <Button
+                        active={Boolean(drawMode === "polygon" && !annotationMode && activeGroupId === zoneGroupId)}
+                        disabled={!zoneDocument.spec.editable || zoneDocument.status === "conflict"}
+                        title="Draw a histological zone, then choose which zone it is in the inspector"
+                        onClick={() => {
+                          cancelActiveTool();
+                          mapEditorRef.current?.clearSelection();
+                          setActiveGroupId(zoneDocument.spec.group_id);
+                          setDrawMode("polygon");
+                          updateLayer(`group:${zoneDocument.spec.group_id}`, { visible: true });
+                        }}
+                      ><ToolIcon name="region" />Zone</Button>
                     )}
                     {supportsTypeRegions && (
                       <Button
@@ -2683,7 +2777,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               comparisonStyles={comparisonStyles}
               typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
-              overlayViewStates={renderableOverlayViewStates}
+              overlayViewStates={mapOverlayViewStates}
               activeGroupId={activeGroupId}
               drawMode={drawMode}
               drawProperties={drawProperties}
@@ -2696,6 +2790,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               vertexPull={drawingPreferences.vertexPull}
               bulkSelectMode={bulkSelectMode}
               profileGroupId={project.annotation_profile?.group_id ?? null}
+              zoneGroupId={zoneGroupId}
+              onViewCenterChange={zoneGroupId ? setViewCenter : undefined}
               profileDisplayMode={profileDisplayMode}
               profileLineWeight={profileLineWeight}
               profileDrawing={drawingPreferences}
@@ -2913,6 +3009,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.clearSelection()}>Clear selection</Button>
               </div>
             </>
+          ) : isProfile && zoneDocument && selection?.groupId === zoneDocument.spec.group_id && selections.length === 1 ? (
+            <FeatureInspector
+              selection={selection}
+              document={zoneDocument}
+              onChange={(name, value) => mapEditorRef.current?.updateSelectedProperty(name, value)}
+            />
           ) : isProfile && profileDocument ? (
             <ProfileInspector
               document={profileDocument}
@@ -3141,6 +3243,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           project={project}
           document={profileDocument}
           panel={markerPanel}
+          zonePanels={zoneMarkerPanels}
           open={assistanceOpen}
           canEdit={canEditProfile}
           onClose={() => setAssistanceOpen(false)}

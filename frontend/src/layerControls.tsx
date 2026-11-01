@@ -114,9 +114,12 @@ export function OverlayControl({
   onViewStateChange,
   onPulse,
   panelControl,
+  panelSummary,
   storageLabel = "saved in this browser"
 }: {
   panelControl?: React.ReactNode;
+  // Shown under the summary line, outside the configuration dialog.
+  panelSummary?: React.ReactNode;
   storageLabel?: string;
   depthControl?: React.ReactNode;
   overlay: OverlayLayerSpec;
@@ -328,6 +331,7 @@ export function OverlayControl({
               onClick={() => setConfigureOpen(true)}
             >Configure</button>
           </div>
+          {panelSummary}
           {groups.length > 0 ? (
             <div className="transcript-color-groups transcript-summary-groups">
               {groups.map((group) => (

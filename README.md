@@ -274,3 +274,19 @@ other sources. Fields are defined by `Panel` in
 and writes edits from the sidebar or the `/panels/` page back to them; commit
 them in their source repository like any other change. Which genes are hidden
 and how large they are drawn stays in each browser.
+
+Panels can follow histological zones, because a marker shared by two cell
+types still separates them where only one of them occurs. A `cell_nucleus`
+profile may name a `zone_group_id`: an editable polygon group with a `zone`
+choice field, drawn and corrected like other shapes (its
+`generated_initial_path` seeds the draft and may be absent). A panel lists the
+`zones` it serves, and within a project each zone follows at most one panel;
+conflicting claims are refused on save and block that project's panels until
+resolved. Where zones overlap, the smallest zone containing a point wins.
+Suggestions and annotation checks score each cell with the panel of the saved
+zone at its centroid (or an interior point when the centroid lies outside it),
+and with the panel chosen in the sidebar elsewhere. With the sidebar's Auto
+toggle, each transcript dot takes the colour of its own zone's panel, genes
+missing from that panel are not drawn there, and the sidebar shows the panel of
+the zone at the selected shape or the view centre. Zones are not cells: they
+are excluded from cell tables, checks, comparisons and the cell export.

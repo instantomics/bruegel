@@ -238,7 +238,8 @@ async function requestCellTranscriptDensity(
 export interface PanelLibrary {
   panels: StoredPanel[];
   sources: Array<{ id: string; path: string }>;
-  projects: Array<{ project_id: string; title: string; source: string }>;
+  projects: Array<{ project_id: string; title: string; source: string; zones?: string[] }>;
+  zone_conflicts?: Array<{ project_id: string; zone: string; panel_ids: string[] }>;
   csrf_token: string;
 }
 

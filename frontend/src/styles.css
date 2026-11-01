@@ -813,6 +813,30 @@ code,
   font-size: 9px;
 }
 
+.panel-picker-row {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.panel-picker-row select {
+  flex: 1;
+}
+
+.panel-auto {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 9px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.panel-auto input {
+  height: auto;
+}
+
 .overlay-profile-library button {
   padding: 3px 6px;
   color: var(--pt-accent, #2463a8);
@@ -3299,3 +3323,19 @@ code,
 
 .space-pan,
 .space-pan * { cursor: grab !important; }
+
+.zone-legend {
+  grid-template-columns: 1fr;
+}
+
+.panel-zone-summary {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  margin: 2px 0 6px;
+  font-size: 9px;
+}
+
+.panel-zone-summary small {
+  color: var(--pt-text-muted, #68717d);
+}

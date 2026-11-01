@@ -75,6 +75,26 @@ export function PanelsPage() {
     return [...grouped].sort(([left], [right]) => left.localeCompare(right));
   }, [library?.projects]);
 
+  // Zones of the linked projects, and the other panels already following each of them there.
+  const zoneOptions = useMemo(() => {
+    if (!draft || !library) return [];
+    const zones = new Map<string, string[]>();
+    for (const project of library.projects) {
+      if (!draft.projects.includes(project.project_id)) continue;
+      for (const zone of project.zones ?? []) {
+        const claimed = library.panels.filter((panel) =>
+          panel.id !== selectedId && panel.zones?.includes(zone) && panel.projects.includes(project.project_id)
+        );
+        zones.set(zone, [...new Set([...(zones.get(zone) ?? []), ...claimed.map((panel) => panel.name)])]);
+      }
+    }
+    for (const zone of draft.zones ?? []) if (!zones.has(zone)) zones.set(zone, []);
+    return [...zones];
+  }, [draft, library, selectedId]);
+  const linkedZones = new Set(
+    library?.projects.filter((project) => draft?.projects.includes(project.project_id)).flatMap((project) => project.zones ?? [])
+  );
+
   function choose(panelId: string | null): void {
     if (dirty && !window.confirm("Discard unsaved changes to this panel?")) return;
     setSelectedId(panelId);
@@ -164,6 +184,12 @@ export function PanelsPage() {
         <span>Transcript panels</span>
       </header>
       {error && <Notice tone="danger">{error}</Notice>}
+      {library?.zone_conflicts?.map((conflict) => (
+        <Notice key={`${conflict.project_id}:${conflict.zone}`} tone="danger">
+          Zone “{conflict.zone}” of {conflict.project_id} is claimed by {conflict.panel_ids.join(" and ")}. Each zone
+          follows one panel; until one of them gives it up, that project shows no panels.
+        </Notice>
+      ))}
       <div className="panels-layout">
         <nav className="panels-list" aria-label="Panels">
           <Button
@@ -201,7 +227,7 @@ export function PanelsPage() {
               onClick={() => choose(panel.id)}
             >
               <strong>{panel.name}</strong>
-              <small>{panel.source} · {panel.groups.length} groups · {panel.projects.length} projects</small>
+              <small>{panel.source} · {panel.groups.length} groups · {panel.projects.length} projects{panel.zones?.length ? ` · zones: ${panel.zones.join(", ")}` : ""}</small>
             </button>
           ))}
         </nav>
@@ -316,6 +342,32 @@ export function PanelsPage() {
               ))}
               {draft.projects.filter((id) => !library?.projects.some((project) => project.project_id === id)).map((id) => (
                 <label key={id}><input type="checkbox" checked onChange={() => setDraft({ ...draft, projects: draft.projects.filter((item) => item !== id) })} /> <span>{id}<small>not currently served</small></span></label>
+              ))}
+            </div>
+
+            <h2>Zones</h2>
+            <p className="panels-hint">
+              Inside these zones of the linked projects, cells are scored with this panel and, in Auto mode,
+              transcripts take its colours. A zone follows at most one panel per project.
+            </p>
+            <div className="panels-projects">
+              {zoneOptions.length === 0 && <p className="panels-hint">No linked project declares zones.</p>}
+              {zoneOptions.map(([zone, claimedBy]) => (
+                <label key={zone}>
+                  <input
+                    type="checkbox"
+                    checked={draft.zones?.includes(zone) ?? false}
+                    onChange={(event) => setDraft({
+                      ...draft,
+                      zones: event.target.checked
+                        ? [...(draft.zones ?? []), zone]
+                        : (draft.zones ?? []).filter((item) => item !== zone)
+                    })}
+                  />
+                  <span>{zone}<small>{!linkedZones.has(zone)
+                    ? "not a zone of a linked project"
+                    : claimedBy.length ? `also claimed by ${claimedBy.join(", ")}` : ""}</small></span>
+                </label>
               ))}
             </div>
 

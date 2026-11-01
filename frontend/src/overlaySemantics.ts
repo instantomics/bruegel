@@ -1,3 +1,5 @@
+import type { TranscriptColorGroup } from "./types";
+
 interface CategoryCount {
   count: number;
   scaling_count?: number;
@@ -38,4 +40,17 @@ export function autoscaledDotSize(
 
 function clampSize(value: number): number {
   return Math.min(10, Math.max(1, value));
+}
+
+/** The genes drawn for these sidebar groups, each with its group's colour and autoscaled size. */
+export function categoryEntries(groups: TranscriptColorGroup[]): Array<{ gene: string; color: string; size: number }> {
+  const visibleGroups = groups.filter((group) => group.enabled);
+  const visibleGenes = visibleGroups.flatMap((group) => group.genes.filter((gene) => gene.enabled));
+  return visibleGroups.flatMap((group) =>
+    group.genes.filter((gene) => gene.enabled).map((gene) => ({
+      gene: gene.name,
+      color: group.color,
+      size: autoscaledCategoryDotSize(gene, visibleGenes, gene.size)
+    }))
+  );
 }

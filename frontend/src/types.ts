@@ -49,6 +49,8 @@ export interface OverlayLayerSpec {
   category_scaling_required?: boolean;
   category_search_url?: string | null;
   category_tile_url?: string | null;
+  // Registers a per-zone colour style for category tiles.
+  category_style_url?: string | null;
   transcript_enrichment_url?: string | null;
   cell_density_url?: string | null;
 }
@@ -128,6 +130,8 @@ export interface TranscriptColorGroup {
 
 export interface OverlayViewState {
   groups: TranscriptColorGroup[];
+  // A registered per-zone style that replaces the groups' colours in category tiles.
+  style?: { digest: string; zonesRevision: string } | null;
 }
 
 export type OverlayViewStates = Record<string, OverlayViewState>;
@@ -266,6 +270,7 @@ export interface ProjectDetail {
     type: "cell_nucleus";
     group_id: string;
     nucleus_proposal_group_id: string | null;
+    zone_group_id?: string | null;
     accept_nucleus_proposals_url: string | null;
   } | null;
   rasters: RasterLayerSpec[];

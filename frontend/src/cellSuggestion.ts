@@ -12,6 +12,9 @@ export interface SuggestionOption {
 
 export interface CellSuggestion {
   cellId: string;
+  // The zone the cell lies in, when its zone's panel scored it.
+  zone: string | null;
+  panelId: string | null;
   // Best first; several when they are within the ambiguity margin, none without clear evidence.
   options: SuggestionOption[];
   transcriptCount: number | null;
@@ -19,13 +22,18 @@ export interface CellSuggestion {
   scoredType: string | null;
 }
 
-/** Score the focused profile cell against the active marker panel whenever its outline changes. */
+/**
+ * Score the focused profile cell whenever its outline changes: against the panel of the saved zone it
+ * lies in, else against the active marker panel.
+ */
 export function useCellSuggestion(
   project: ProjectDetail | null,
   document: { spec: VectorGroupSpec; payload: GroupPayload; version: number } | undefined,
   selection: SelectedAnnotation | null,
   overlay: OverlayLayerSpec | undefined,
   panel: MarkerPanel | null,
+  zonePanels: Record<string, MarkerPanel>,
+  zonesRevision: string | null,
   enabled: boolean
 ): CellSuggestion | null {
   const [suggestion, setSuggestion] = useState<CellSuggestion | null>(null);
@@ -33,12 +41,14 @@ export function useCellSuggestion(
     selection.properties.annotation_kind === "Cell" && selection.feature.geometry
     ? selection
     : null;
-  const request = useMemo(
-    () => overlay && panel?.entries.length ? { overlay, panel } : null,
-    [overlay, panel]
-  );
+  const request = useMemo(() => {
+    const zones = Object.fromEntries(Object.entries(zonePanels).filter(([, item]) => item.entries.length));
+    return overlay && (panel?.entries.length || Object.keys(zones).length)
+      ? { overlay, panel: panel?.entries.length ? panel : null, zones }
+      : null;
+  }, [overlay, panel, zonePanels]);
   const geometryKey = cell ? JSON.stringify(cell.feature.geometry) : "";
-  const markerKey = request ? `${request.overlay.overlay_id}:${JSON.stringify(request.panel)}:${JSON.stringify(request.overlay.selected_depth)}` : "";
+  const markerKey = request ? `${request.overlay.overlay_id}:${JSON.stringify(request.panel)}:${JSON.stringify(request.zones)}:${zonesRevision}:${JSON.stringify(request.overlay.selected_depth)}` : "";
 
   useEffect(() => {
     const geometry = cell?.feature.geometry;
@@ -71,7 +81,8 @@ export function useCellSuggestion(
           }]
         },
         document_version: document.version,
-        panel: request.panel,
+        ...(request.panel ? { panel: request.panel } : {}),
+        zone_panels: request.zones,
         overlay_id: request.overlay.overlay_id,
         ...(request.overlay.selected_depth ? { depth: request.overlay.selected_depth } : {})
       },
@@ -85,10 +96,14 @@ export function useCellSuggestion(
         setSuggestion(null);
         return;
       }
+      const scoring = [request.panel, ...Object.values(request.zones)].find((item) => item?.id === result.panel_id);
+      const margin = scoring?.ambiguity_margin ?? 0;
       setSuggestion({
         cellId: cell.id,
+        zone: result.zone ?? null,
+        panelId: result.panel_id ?? null,
         options: result.suggestions
-          .filter((item) => result.suggestions[0].score - item.score < request.panel.ambiguity_margin)
+          .filter((item) => result.suggestions[0].score - item.score < margin)
           .slice(0, MAX_OPTIONS)
           .map((item) => ({
             cellType: item.cell_type,

@@ -17,8 +17,10 @@ export interface AnnotationAssistanceProps {
   open: boolean;
   canEdit: boolean;
   project: ProjectDetail;
-  // The sidebar's active panel; without one, only geometry and missing types are checked.
+  // The panel outside zones; without one, only geometry and missing types are checked there.
   panel: MarkerPanel | null;
+  // The panels that score cells lying in each zone.
+  zonePanels: Record<string, MarkerPanel>;
   document: { spec: VectorGroupSpec; payload: GroupPayload; version: number };
   onLocate: (id: string) => void;
   onApplyType: (id: string, cellType: string, candidate: boolean) => void;
@@ -47,6 +49,7 @@ export function AnnotationAssistance({
   canEdit,
   project,
   panel,
+  zonePanels,
   document,
   onLocate,
   onApplyType,
@@ -77,8 +80,9 @@ export function AnnotationAssistance({
       ),
     [project.overlays]
   );
-  const markerSignature = JSON.stringify(panel);
-  const hasMarkers = Boolean(panel?.entries.length);
+  const zoneMarkers = Object.fromEntries(Object.entries(zonePanels).filter(([, item]) => item.entries.length));
+  const markerSignature = JSON.stringify([panel, zoneMarkers]);
+  const hasMarkers = Boolean(panel?.entries.length || Object.keys(zoneMarkers).length);
   const selectedDepth = transcriptOverlays.find(overlay => overlay.overlay_id === selectedOverlayId)?.selected_depth;
   const analysisSignature = `${markerSignature}:${allDepths ? "all" : JSON.stringify(selectedDepth)}`;
 
@@ -185,7 +189,8 @@ export function AnnotationAssistance({
           group_id: document.spec.group_id,
           geojson: document.payload.geojson,
           document_version: document.version,
-          ...(hasMarkers && panel ? { panel } : {}),
+          ...(panel?.entries.length ? { panel } : {}),
+          ...(Object.keys(zoneMarkers).length ? { zone_panels: zoneMarkers } : {}),
           ...(hasMarkers && selectedOverlayId ? { overlay_id: selectedOverlayId } : {}),
           ...(!allDepths && selectedDepth ? { depth: selectedDepth } : {})
         },
@@ -244,9 +249,16 @@ export function AnnotationAssistance({
               {selectedDepth && <label className="depth-scope">Depth <select aria-label="Annotation checks depth" value={allDepths ? "all" : "view"} onChange={event => setAllDepths(event.target.value === "all")}><option value="view">{depthLabel(selectedDepth)} · view</option><option value="all">All depths</option></select></label>}
               <section>
                 <h3>Marker evidence</h3>
+                {Object.keys(zoneMarkers).length > 0 && (
+                  <p>
+                    Cells lying in a zone are scored with its panel:{" "}
+                    {Object.entries(zoneMarkers).map(([zone, item]) => `${zone}: ${item.name}`).join(" · ")}.
+                    Elsewhere the panel below applies.
+                  </p>
+                )}
                 {panel ? (
                   <>
-                    <p>From <strong>{panel.name}</strong>, the panel active in the transcript sidebar. All of its genes count, including hidden ones.</p>
+                    <p>From <strong>{panel.name}</strong>, the panel outside zones in the transcript sidebar. All of its genes count, including hidden ones.</p>
                     <details><summary>{panel.entries.length} cell types with markers</summary>
                       {panel.entries.map((entry) => (
                         <p key={entry.cell_type}>
@@ -432,6 +444,7 @@ function ResultCard({
             : "Geometry not countable"
           : `${result.transcript_count} transcripts`}</span>
         <span>Call: {result.suggestion_state.replaceAll("_", " ")}</span>
+        {result.zone && <span>Zone: {result.zone}{result.panel_id ? ` · panel ${result.panel_id}` : ""}</span>}
         {result.score_gap !== null && <span>Top gap: {result.score_gap.toFixed(3)}</span>}
       </div>
       {result.suggestions.length > 0 && (

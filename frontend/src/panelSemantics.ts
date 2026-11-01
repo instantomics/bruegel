@@ -12,6 +12,8 @@ export interface PanelGroup {
 export interface Panel {
   name: string;
   projects: string[];
+  // Zone values whose cells and transcripts follow this panel.
+  zones?: string[];
   groups: PanelGroup[];
   minimum_cell_transcripts?: number;
   minimum_positive_genes?: number;
@@ -92,6 +94,7 @@ export function groupsToPanel(
   return {
     name: panel.name,
     projects: panel.projects,
+    ...(panel.zones?.length ? { zones: panel.zones } : {}),
     ...(panel.minimum_cell_transcripts !== undefined ? { minimum_cell_transcripts: panel.minimum_cell_transcripts } : {}),
     ...(panel.minimum_positive_genes !== undefined ? { minimum_positive_genes: panel.minimum_positive_genes } : {}),
     ...(panel.ambiguity_margin !== undefined ? { ambiguity_margin: panel.ambiguity_margin } : {}),
@@ -130,6 +133,7 @@ export function panelContentKey(panel: Panel): string {
   return JSON.stringify({
     name: panel.name,
     projects: panel.projects,
+    zones: panel.zones ?? [],
     groups: panel.groups.map((group) => ({
       name: group.name,
       genes: group.genes,

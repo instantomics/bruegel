@@ -56,6 +56,8 @@ export interface RankedSuggestion {
 
 export interface CellAssistanceResult {
   annotation_id: string;
+  zone?: string | null;
+  panel_id?: string | null;
   current_cell_type: string | null;
   current_candidates: string[];
   transcript_count: number | null;
@@ -131,6 +133,8 @@ export async function analyzeAnnotations(
     geojson: FeatureCollection<Geometry, GeoJsonProperties>;
     document_version: number;
     panel?: MarkerPanel;
+    // Panels that replace `panel` for cells in these zones of the saved zone group.
+    zone_panels?: Record<string, MarkerPanel>;
     depth?: DepthRange;
     overlay_id?: string;
   },

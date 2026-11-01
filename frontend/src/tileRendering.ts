@@ -2,6 +2,8 @@ import CanvasTileLayer from "ol/layer/Tile";
 import WebGLTileLayer from "ol/layer/WebGLTile";
 import ImageTileSource, { type Options as ImageSourceOptions } from "ol/source/ImageTile";
 
+import { recoverCategoryStyle } from "./categoryStyles";
+
 type TileUrl = (coordinate: number[]) => string | undefined;
 const EMPTY_TILE = "data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%221%22 height=%221%22/%3E";
 
@@ -47,10 +49,23 @@ export class ViewerTileSource extends ImageTileSource {
       const timer = window.setTimeout(() => { cleanup(); image.src = ""; reject(new Error("Tile request timed out")); }, 30000);
       this.pending.add(cancel);
       options.signal.addEventListener("abort", cancel, { once: true });
+      const source = url([z, x, y]) ?? EMPTY_TILE;
+      let retried = false;
       image.onload = () => { cleanup(); resolve(image); };
-      image.onerror = () => { cleanup(); reject(new Error("Tile could not be loaded")); };
+      image.onerror = () => {
+        // A styled tile fails once its server forgot the style, for example after a restart.
+        if (!retried && source.includes("style=")) {
+          retried = true;
+          void recoverCategoryStyle(source).then((recovered) => {
+            if (recovered && !options.signal.aborted) image.src = `${source}&retry=1`;
+            else { cleanup(); reject(new Error("Tile could not be loaded")); }
+          });
+          return;
+        }
+        cleanup(); reject(new Error("Tile could not be loaded"));
+      };
       if (options.signal.aborted) cancel();
-      else image.src = url([z, x, y]) ?? EMPTY_TILE;
+      else image.src = source;
     }));
   }
 

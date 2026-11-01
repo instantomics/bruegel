@@ -1,28 +1,22 @@
 from __future__ import annotations
 
-import fcntl
 import hashlib
 import json
 import math
-import os
-import secrets
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import FastAPI, Header, Request
-from fastapi.responses import JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from shapely import intersects_xy
 from shapely.errors import ShapelyError
 from shapely.geometry import MultiPolygon, Polygon, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 
-from ._shared_files import open_shared
 from .depth import DepthRange
 
 ALGORITHM_ID = "bruegel-marker-evidence-v1"
@@ -30,7 +24,6 @@ DEFAULT_MINIMUM_CELL_TRANSCRIPTS = 20
 DEFAULT_MINIMUM_POSITIVE_GENES = 1
 DEFAULT_AMBIGUITY_MARGIN = 0.25
 NUCLEUS_CELL_OVERLAP = 0.8
-MAX_PANELS = 100
 MAX_ENTRIES_PER_PANEL = 200
 MAX_MARKERS_PER_POLARITY = 500
 MAX_ANNOTATIONS = 10_000
@@ -108,41 +101,14 @@ class MarkerPanel(_StrictModel):
         return self
 
 
-class MarkerPanelLibraryUpdate(_StrictModel):
-    schema_version: Literal[1] = 1
-    panels: list[MarkerPanel] = Field(default_factory=list, max_length=MAX_PANELS)
-    assignments: dict[str, str] = Field(default_factory=dict, max_length=10_000)
-
-    @model_validator(mode="after")
-    def validate_panels(self) -> MarkerPanelLibraryUpdate:
-        identifiers = [panel.id for panel in self.panels]
-        names = [panel.name.casefold() for panel in self.panels]
-        if len(identifiers) != len(set(identifiers)):
-            raise ValueError("marker panel IDs must be unique")
-        if len(names) != len(set(names)):
-            raise ValueError("marker panel names must be unique")
-        return self
-
-
-class MarkerPanelLibrary(MarkerPanelLibraryUpdate):
-    revision: str
-    csrf_token: str
-
-
 class AnnotationAssistanceRequest(_StrictModel):
     depth: DepthRange | None = None
     group_id: str = Field(min_length=1, max_length=200)
     geojson: dict[str, Any]
     document_version: int = Field(default=0, ge=0)
-    panel_id: str | None = Field(default=None, pattern=_ID_PATTERN)
     overlay_id: str | None = Field(default=None, min_length=1, max_length=200)
-    current_view_panel: MarkerPanel | None = None
-
-    @model_validator(mode="after")
-    def validate_panel_selection(self) -> AnnotationAssistanceRequest:
-        if self.current_view_panel is not None and self.panel_id is not None:
-            raise ValueError("Choose current-view markers or a saved panel, not both")
-        return self
+    # The annotator's active panel; without one, cells are only checked for geometry and types.
+    panel: MarkerPanel | None = None
 
 
 class AutomaticFlag(_StrictModel):
@@ -219,7 +185,7 @@ class AssistanceProvenance(_StrictModel):
     panel_id: str | None
     panel_name: str | None
     panel_revision: str
-    panel_source: Literal["request", "project_assignment", "none", "current_view"]
+    panel_source: Literal["request", "none"]
     overlay_id: str | None
     score_definition: str = (
         "mean(log1p(10000 * gene_count / total_cell_transcripts)) over positive markers "
@@ -257,142 +223,6 @@ class AnnotationAssistanceError(Exception):
         self.details = details or {}
 
 
-def marker_panels_path() -> Path:
-    override = os.environ.get("BRUEGEL_MARKER_PANELS_PATH")
-    if override:
-        return Path(override).expanduser().resolve()
-    config_home = os.environ.get("XDG_CONFIG_HOME")
-    root = Path(config_home).expanduser() if config_home else Path.home() / ".config"
-    return (root / "bruegel/marker_panels.json").resolve()
-
-
-class MarkerPanelStore:
-    """Locked, optimistic persistence for the shared marker-panel library."""
-
-    def __init__(self, path: Path, project_ids: Callable[[], Iterable[str]]) -> None:
-        self.path = path
-        self._project_ids = project_ids
-
-    @property
-    def project_ids(self) -> frozenset[str]:
-        """The projects currently served, which can change while the server runs."""
-        return frozenset(self._project_ids())
-
-    def current(self, csrf_token: str) -> MarkerPanelLibrary:
-        payload = self._read()
-        return MarkerPanelLibrary(
-            **payload.model_dump(mode="json"),
-            revision=_revision(payload),
-            csrf_token=csrf_token,
-        )
-
-    def replace(
-        self,
-        payload: MarkerPanelLibraryUpdate,
-        expected_revision: str,
-        csrf_token: str,
-    ) -> MarkerPanelLibrary:
-        with self._lock():
-            current = self._read()
-            current_revision = _revision(current)
-            if current_revision != expected_revision:
-                raise AnnotationAssistanceError(
-                    "marker_panels_changed",
-                    "The shared marker-panel library changed. Reload it and try again.",
-                    status_code=412,
-                    details={"current_revision": current_revision},
-                )
-            allowed_project_ids = self.project_ids.union(current.assignments)
-            unknown_projects = set(payload.assignments).difference(allowed_project_ids)
-            if unknown_projects:
-                raise ValueError(
-                    f"marker assignments name unknown projects: {sorted(unknown_projects)}"
-                )
-            normalized = self._normalize(payload)
-            self._write(normalized)
-            return self.current(csrf_token)
-
-    def _read(self) -> MarkerPanelLibraryUpdate:
-        if not self.path.is_file():
-            return MarkerPanelLibraryUpdate()
-        try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-            return self._normalize(MarkerPanelLibraryUpdate.model_validate(raw))
-        except AnnotationAssistanceError:
-            raise
-        except (OSError, json.JSONDecodeError, TypeError, ValueError, ValidationError) as error:
-            raise AnnotationAssistanceError(
-                "marker_panels_invalid",
-                f"Cannot read the shared marker-panel library: {error}",
-                status_code=500,
-            ) from error
-
-    def _normalize(self, payload: MarkerPanelLibraryUpdate) -> MarkerPanelLibraryUpdate:
-        panel_ids = {panel.id for panel in payload.panels}
-        unknown_panels = set(payload.assignments.values()).difference(panel_ids)
-        if unknown_panels:
-            raise ValueError(f"marker assignments name unknown panels: {sorted(unknown_panels)}")
-        return MarkerPanelLibraryUpdate.model_validate(payload.model_dump(mode="json"))
-
-    @contextmanager
-    def _lock(self) -> Iterator[None]:
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            lock_path = self.path.with_name(f".{self.path.name}.lock")
-            descriptor = open_shared(
-                lock_path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
-            )
-        except OSError as error:
-            raise AnnotationAssistanceError(
-                "marker_panels_unavailable",
-                "Cannot open the shared marker-panel lock.",
-                status_code=500,
-            ) from error
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
-        finally:
-            fcntl.flock(descriptor, fcntl.LOCK_UN)
-            os.close(descriptor)
-
-    def _write(self, payload: MarkerPanelLibraryUpdate) -> None:
-        staging = self.path.with_name(f".{self.path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-        descriptor: int | None = None
-        try:
-            descriptor = open_shared(
-                staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-            )
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                descriptor = None
-                json.dump(
-                    payload.model_dump(mode="json"),
-                    handle,
-                    ensure_ascii=False,
-                    indent=2,
-                    sort_keys=True,
-                    allow_nan=False,
-                )
-                handle.write("\n")
-                handle.flush()
-                os.fsync(handle.fileno())
-            os.replace(staging, self.path)
-            directory = os.open(self.path.parent, os.O_RDONLY)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
-        except OSError as error:
-            if descriptor is not None:
-                os.close(descriptor)
-            raise AnnotationAssistanceError(
-                "marker_panels_unavailable",
-                "Cannot write the shared marker-panel library.",
-                status_code=500,
-            ) from error
-        finally:
-            staging.unlink(missing_ok=True)
-
-
 @dataclass
 class _AnnotationCell:
     identifier: str
@@ -413,7 +243,7 @@ def register_annotation_assistance_routes(
     catalog: Any,
     load_transcripts: Callable[..., tuple[np.ndarray, np.ndarray, np.ndarray]],
 ) -> None:
-    """Register marker-library and read-only automatic analysis routes."""
+    """Register the read-only automatic analysis route."""
 
     from .annotation_server import (
         _categorical_overlay,
@@ -423,10 +253,6 @@ def register_annotation_assistance_routes(
         _resolve_depth,
     )
 
-    store = MarkerPanelStore(
-        marker_panels_path(), lambda: {project.project_id for project in catalog}
-    )
-    app.state.marker_panel_store = store
     # Loaded transcript arrays are cached by identity, so their gene sets can be too.
     observed_gene_cache: dict[int, tuple[np.ndarray, set[str]]] = {}
 
@@ -454,33 +280,6 @@ def register_annotation_assistance_routes(
             status_code=error.status_code,
         )
 
-    @app.get("/api/v1/marker-panels", response_model=MarkerPanelLibrary)
-    def get_marker_panels(request: Request) -> Response:
-        library = store.current(app.state.csrf_token)
-        if request.headers.get("if-none-match") == f'"{library.revision}"':
-            return Response(status_code=304, headers={"ETag": f'"{library.revision}"'})
-        return JSONResponse(
-            library.model_dump(mode="json"),
-            headers={"ETag": f'"{library.revision}"', "Cache-Control": "no-store"},
-        )
-
-    @app.put("/api/v1/marker-panels", response_model=MarkerPanelLibrary)
-    def put_marker_panels(
-        body: MarkerPanelLibraryUpdate,
-        if_match: str | None = Header(default=None, alias="If-Match"),
-    ) -> Response:
-        try:
-            expected = _expected_revision(if_match)
-            saved = store.replace(body, expected, app.state.csrf_token)
-        except ValueError as error:
-            raise AnnotationAssistanceError(
-                "marker_panels_invalid", str(error), status_code=422
-            ) from error
-        return JSONResponse(
-            saved.model_dump(mode="json"),
-            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
-        )
-
     @app.post(
         "/api/v1/annotations/{project_id}/assistance",
         response_model=AnnotationAssistanceResponse,
@@ -505,29 +304,11 @@ def register_annotation_assistance_routes(
                 status_code=422,
             )
         vocabulary = [str(value) for value in cell_type_field.choices]
-        library = store.current(app.state.csrf_token)
-        selected_id = (
-            body.panel_id
-            if "panel_id" in body.model_fields_set
-            else library.assignments.get(project_id)
-        )
-        if body.current_view_panel is not None:
-            selected_id = None
-        source: Literal["request", "project_assignment", "none", "current_view"] = (
-            "request" if body.panel_id else "project_assignment" if selected_id else "none"
-        )
-        panel = next((item for item in library.panels if item.id == selected_id), None)
-        panel_revision = library.revision
-        if body.current_view_panel is not None:
-            panel = body.current_view_panel
-            source = "current_view"
-            panel_revision = hashlib.sha256(
-                json.dumps(panel.model_dump(mode="json"), sort_keys=True).encode()
-            ).hexdigest()
-        if selected_id is not None and panel is None:
-            raise AnnotationAssistanceError(
-                "marker_panel_not_found", "Unknown marker panel.", status_code=404
-            )
+        panel = body.panel
+        source: Literal["request", "none"] = "request" if panel is not None else "none"
+        panel_revision = hashlib.sha256(
+            json.dumps(panel.model_dump(mode="json") if panel else None, sort_keys=True).encode()
+        ).hexdigest()
 
         overlay_id: str | None = None
         depth = None
@@ -590,7 +371,7 @@ def analyze_annotations(
     cell_type_vocabulary: list[str],
     panel: MarkerPanel | None,
     panel_revision: str,
-    panel_source: Literal["request", "project_assignment", "none", "current_view"],
+    panel_source: Literal["request", "none"],
     overlay_id: str | None,
     xs: np.ndarray,
     ys: np.ndarray,
@@ -1146,10 +927,6 @@ def _polarity_evidence(
     )
 
 
-def _revision(payload: MarkerPanelLibraryUpdate) -> str:
-    return _canonical_revision(payload.model_dump(mode="json"))
-
-
 def _canonical_revision(payload: dict[str, Any]) -> str:
     encoded = json.dumps(
         payload,
@@ -1161,30 +938,6 @@ def _canonical_revision(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _expected_revision(value: str | None) -> str:
-    if value is None:
-        raise AnnotationAssistanceError(
-            "marker_panels_revision_required",
-            "Marker-panel writes require If-Match.",
-            status_code=428,
-        )
-    revision = value.strip()
-    if revision.startswith("W/") or revision == "*" or "," in revision:
-        raise AnnotationAssistanceError(
-            "marker_panels_revision_invalid",
-            "If-Match must contain one strong marker-panel revision.",
-            status_code=400,
-        )
-    revision = revision.removeprefix('"').removesuffix('"')
-    if len(revision) != 64 or any(character not in "0123456789abcdef" for character in revision):
-        raise AnnotationAssistanceError(
-            "marker_panels_revision_invalid",
-            "If-Match is not a SHA256 marker-panel revision.",
-            status_code=400,
-        )
-    return revision
-
-
 __all__ = [
     "ALGORITHM_ID",
     "AnnotationAssistanceError",
@@ -1192,10 +945,6 @@ __all__ = [
     "AnnotationAssistanceResponse",
     "MarkerPanel",
     "MarkerPanelEntry",
-    "MarkerPanelLibrary",
-    "MarkerPanelLibraryUpdate",
-    "MarkerPanelStore",
     "analyze_annotations",
-    "marker_panels_path",
     "register_annotation_assistance_routes",
 ]

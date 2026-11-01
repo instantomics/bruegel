@@ -3,7 +3,7 @@ interface CategoryCount {
   scaling_count?: number;
 }
 
-export const MAX_OVERLAY_GENES = 64;
+export const MAX_OVERLAY_GENES = 128;
 
 function categoryScalingCount(category: CategoryCount): number {
   return category.scaling_count ?? category.count;

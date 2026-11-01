@@ -262,3 +262,15 @@ To send an annotator through specific areas, link a project with
 full-resolution image pixels as the annotations (y pointing down), labels are
 optional and URL-encoded. The page outlines every box, zooms to the first, and
 steps through them with its region control or the `[` and `]` keys.
+
+Transcript panels name cell types (or other transcript programmes) with their
+marker genes and drive the annotation sidebar's transcript colours, the live
+cell-type suggestions and the automatic annotation checks. Each panel is one
+TOML file in a `bruegel_panels` directory next to a source's `bruegel.toml`;
+the file name is the panel ID and the file lists the projects it is offered
+to, so a project can have several panels and a panel can serve projects from
+other sources. Fields are defined by `Panel` in
+`src/bruegel/annotation_panels.py`. Bruegel reads the files on every request
+and writes edits from the sidebar or the `/panels/` page back to them; commit
+them in their source repository like any other change. Which genes are hidden
+and how large they are drawn stays in each browser.

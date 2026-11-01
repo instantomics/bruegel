@@ -14,8 +14,6 @@ from bruegel.annotation_assistance import (
     AnnotationAssistanceError,
     MarkerPanel,
     MarkerPanelEntry,
-    MarkerPanelLibraryUpdate,
-    MarkerPanelStore,
     analyze_annotations,
     register_annotation_assistance_routes,
 )
@@ -302,65 +300,6 @@ def test_transcript_limit_is_checked_before_converting_large_string_input(
     assert caught.value.status_code == 413
 
 
-def test_marker_store_persists_atomically_and_rejects_stale_revisions(tmp_path: Path) -> None:
-    path = tmp_path / "config" / "marker_panels.json"
-    store = MarkerPanelStore(path, lambda: {"sample"})
-    initial = store.current("csrf")
-    update = MarkerPanelLibraryUpdate(
-        panels=[MarkerPanel(id="panel", name="Panel")], assignments={"sample": "panel"}
-    )
-    saved = store.replace(update, initial.revision, "csrf")
-
-    assert path.is_file()
-    assert MarkerPanelStore(path, lambda: {"sample"}).current("other").panels == update.panels
-    with pytest.raises(AnnotationAssistanceError) as caught:
-        store.replace(MarkerPanelLibraryUpdate(), initial.revision, "csrf")
-    assert caught.value.status_code == 412
-    assert caught.value.details == {"current_revision": saved.revision}
-
-
-def test_dormant_marker_assignment_survives_subset_updates(tmp_path: Path) -> None:
-    path = tmp_path / "marker_panels.json"
-    panel = MarkerPanel(id="base", name="Base")
-    full_store = MarkerPanelStore(path, lambda: {"a", "b"})
-    initial = full_store.current("csrf")
-    full_store.replace(
-        MarkerPanelLibraryUpdate(
-            panels=[panel],
-            assignments={"a": panel.id, "b": panel.id},
-        ),
-        initial.revision,
-        "csrf",
-    )
-
-    subset_store = MarkerPanelStore(path, lambda: {"a"})
-    subset = subset_store.current("csrf")
-    assert subset.assignments == {"a": "base", "b": "base"}
-    alternative = MarkerPanel(id="alternative", name="Alternative")
-    updated = subset_store.replace(
-        MarkerPanelLibraryUpdate(
-            panels=[panel, alternative],
-            assignments={**subset.assignments, "a": alternative.id},
-        ),
-        subset.revision,
-        "csrf",
-    )
-    assert updated.assignments == {"a": "alternative", "b": "base"}
-
-    with pytest.raises(ValueError, match="unknown projects.*c"):
-        subset_store.replace(
-            MarkerPanelLibraryUpdate(
-                panels=updated.panels,
-                assignments={**updated.assignments, "c": panel.id},
-            ),
-            updated.revision,
-            "csrf",
-        )
-
-    restored = MarkerPanelStore(path, lambda: {"a", "b"}).current("csrf")
-    assert restored.assignments == {"a": "alternative", "b": "base"}
-
-
 def _route_catalog(root: Path) -> ProjectCatalog:
     overlay_path = root / "transcripts.parquet"
     overlay_path.write_bytes(b"fixture")
@@ -438,10 +377,7 @@ def _route_catalog(root: Path) -> ProjectCatalog:
     return ProjectCatalog([project])
 
 
-def test_routes_replace_library_and_analyze_current_unsaved_geojson(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("BRUEGEL_MARKER_PANELS_PATH", str(tmp_path / "shared/panels.json"))
+def test_route_scores_the_requested_panel_on_unsaved_geojson(tmp_path: Path) -> None:
     root = tmp_path / "project"
     root.mkdir()
     app = FastAPI()
@@ -456,81 +392,37 @@ def test_routes_replace_library_and_analyze_current_unsaved_geojson(
         ),
     )
     client = TestClient(app)
-    initial = client.get("/api/v1/marker-panels").json()
-    saved = client.put(
-        "/api/v1/marker-panels",
-        headers={"If-Match": initial["revision"]},
-        json={
-            "schema_version": 1,
-            "panels": [
-                {
-                    "id": "panel",
-                    "name": "Panel",
-                    "entries": [
-                        {
-                            "cell_type": "Alpha",
-                            "positive_genes": ["A"],
-                            "negative_genes": [],
-                        }
-                    ],
-                    "minimum_cell_transcripts": 1,
-                    "minimum_positive_genes": 1,
-                    "ambiguity_margin": 0.25,
-                }
-            ],
-            "assignments": {"sample": "panel"},
-        },
-    )
-    assert saved.status_code == 200, saved.text
-
     document = _collection(_feature("unsaved-cell", "Cell", _polygon(0, 0, 5, 5)))
-    analyzed = client.post(
-        "/api/v1/annotations/sample/assistance",
-        json={
-            "group_id": "annotations",
-            "geojson": document,
-            "document_version": 11,
-            "overlay_id": "transcripts",
-        },
-    )
-    assert analyzed.status_code == 200, analyzed.text
-    body = analyzed.json()
-    assert body["document_version"] == 11
-    assert body["provenance"]["panel_source"] == "project_assignment"
-    assert body["results"][0]["annotation_id"] == "unsaved-cell"
-    assert body["results"][0]["best_supported_type"] == "Alpha"
-    structural = client.post(
-        "/api/v1/annotations/sample/assistance",
-        json={"group_id": "annotations", "geojson": document, "panel_id": None},
-    )
-    assert structural.status_code == 200
-    assert structural.json()["provenance"]["panel_source"] == "none"
-    assert structural.json()["results"][0]["suggestion_state"] == "no_panel"
-    before_library = client.get("/api/v1/marker-panels").json()
-    inline_panel = {
-        "id": "current-view",
-        "name": "Current transcript groups",
+    panel = {
+        "id": "panel",
+        "name": "Panel",
         "minimum_cell_transcripts": 1,
-        "entries": [{"cell_type": "Beta", "positive_genes": ["A"]}],
+        "entries": [{"cell_type": "Alpha", "positive_genes": ["A"]}],
     }
     request = {
         "group_id": "annotations",
         "geojson": document,
-        "current_view_panel": inline_panel,
+        "document_version": 11,
+        "overlay_id": "transcripts",
+        "panel": panel,
     }
-    current = client.post("/api/v1/annotations/sample/assistance", json=request)
-    assert current.status_code == 200, current.text
-    assert current.json()["results"][0]["best_supported_type"] == "Beta"
-    assert current.json()["provenance"]["panel_source"] == "current_view"
-    revision = current.json()["panel_revision"]
-    assert revision != before_library["revision"]
-    assert (
-        client.post("/api/v1/annotations/sample/assistance", json=request).json()["panel_revision"]
-        == revision
+    analyzed = client.post("/api/v1/annotations/sample/assistance", json=request)
+    assert analyzed.status_code == 200, analyzed.text
+    body = analyzed.json()
+    assert body["document_version"] == 11
+    assert body["provenance"]["panel_source"] == "request"
+    assert body["results"][0]["annotation_id"] == "unsaved-cell"
+    assert body["results"][0]["best_supported_type"] == "Alpha"
+    revision = body["panel_revision"]
+    panel["entries"][0]["positive_genes"] = ["B"]
+    changed = client.post("/api/v1/annotations/sample/assistance", json=request).json()
+    assert changed["panel_revision"] != revision
+    assert changed["results"][0]["best_supported_type"] is None
+    structural = client.post(
+        "/api/v1/annotations/sample/assistance",
+        json={"group_id": "annotations", "geojson": document},
     )
-    inline_panel["entries"][0]["positive_genes"] = ["B"]
-    changed = client.post("/api/v1/annotations/sample/assistance", json=request)
-    assert changed.json()["panel_revision"] != revision
-    assert changed.json()["results"][0]["best_supported_type"] is None
-    assert client.get("/api/v1/marker-panels").json() == before_library
+    assert structural.status_code == 200
+    assert structural.json()["provenance"]["panel_source"] == "none"
+    assert structural.json()["results"][0]["suggestion_state"] == "no_panel"
     assert not (root / "output/draft.geojson").exists()

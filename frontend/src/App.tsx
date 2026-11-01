@@ -6,9 +6,7 @@ import {
   basePath,
   calculateCellTranscriptDensity,
   calculateTranscriptEnrichment,
-  deleteColorProfile,
   exportReviewed,
-  getColorProfiles,
   getDirectView,
   getGroup,
   getProject,
@@ -17,7 +15,6 @@ import {
   importGeneratedInitial,
   normalizeGroupPolygons,
   putGroup,
-  putColorProfile,
   restartServer,
   searchExpressionFeatures,
   searchOverlayCategories,
@@ -25,8 +22,12 @@ import {
 } from "./api";
 import { MapEditor, type MapEditorHandle } from "./MapEditor";
 import { ProjectDashboard } from "./ProjectDashboard";
+import { PanelsPage } from "./PanelsPage";
 import { AnnotationAssistance } from "./AnnotationAssistance";
 import { suggestionPending, useCellSuggestion } from "./cellSuggestion";
+import { PanelPicker, usePanelSync } from "./projectPanels";
+import { markerPanelFrom } from "./panelSemantics";
+import { currentViewMarkers } from "./currentViewMarkers";
 import { FloatingDepthControl, LayerDepthControl } from "./DepthControl";
 import { depthProject, loadDepthPreferences, depthUrl, depthLabel, type DepthPreferences, type DepthRange } from "./depth";
 import { ExploreTranscriptControl } from "./ExploreTranscriptControl";
@@ -87,7 +88,6 @@ import type {
   ProfileAnnotationKind,
   ProfileLineWeight,
   ProjectDetail,
-  SavedColorProfile,
   SelectedAnnotation,
   TranscriptEnrichmentReferenceMode,
   TranscriptEnrichmentResponse,
@@ -125,6 +125,10 @@ function routeProjectId(): string | null {
   const route = window.location.pathname.slice(basePath.length);
   const match = route.match(/^\/annotations\/([^/]+)\/?$/);
   return match ? decodeURIComponent(match[1]) : null;
+}
+
+function routePanels(): boolean {
+  return /^\/panels\/?$/.test(window.location.pathname.slice(basePath.length));
 }
 
 function routeDirectDescriptor(): string | null {
@@ -254,6 +258,7 @@ export function App() {
   const projectId = routeProjectId();
   const descriptor = routeDirectDescriptor();
   if (descriptor) return <Workbench projectId="direct-view" descriptor={descriptor} />;
+  if (routePanels()) return <PanelsPage />;
   return projectId ? <Workbench projectId={projectId} /> : <ProjectDashboard />;
 }
 
@@ -834,7 +839,41 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const suggestionsEnabled = Boolean(
     workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
   );
-  const cellSuggestion = useCellSuggestion(project, profileDocument, selection, overlayViewStates, suggestionsEnabled);
+  // The annotation sidebar's transcript groups follow the project's active panel.
+  const panelOverlay = project?.overlays.find((overlay) => overlay.category_search_url && overlay.category_tile_url);
+  const profileCellTypes = useMemo(
+    () => profileDocument ? cellTypeChoices(profileDocument.spec) : [],
+    [profileDocument?.spec]
+  );
+  const panelSync = usePanelSync({
+    projectId,
+    overlay: panelOverlay,
+    groups: (panelOverlay && annotationOverlayStates[panelOverlay.overlay_id]?.groups) || [],
+    setGroups: (update) => {
+      if (!panelOverlay) return;
+      setAnnotationOverlayStates((existing) => ({
+        ...existing,
+        [panelOverlay.overlay_id]: { groups: update(existing[panelOverlay.overlay_id]?.groups ?? []) }
+      }));
+      updateLayer(`overlay:${panelOverlay.overlay_id}`, { visible: true });
+    },
+    cellTypes: profileCellTypes,
+    csrfToken: project?.csrf_token ?? "",
+    enabled: Boolean(project && panelOverlay && overlayPreferencesReady && !descriptor)
+  });
+  // Marker evidence comes from the active panel, or from the sidebar groups named after cell types.
+  const markerPanel = useMemo(() => {
+    if (panelSync.activePanel) return markerPanelFrom(panelSync.activePanel, profileCellTypes);
+    const entries = currentViewMarkers(
+      (panelOverlay && alignedAnnotationOverlayStates[panelOverlay.overlay_id]?.groups) || [],
+      profileCellTypes
+    ).entries;
+    return entries.length ? {
+      id: "current-view", name: "Sidebar transcript groups", entries,
+      minimum_cell_transcripts: 20, minimum_positive_genes: 1, ambiguity_margin: 0.25
+    } : null;
+  }, [panelSync.activePanel, alignedAnnotationOverlayStates, panelOverlay?.overlay_id, profileCellTypes]);
+  const cellSuggestion = useCellSuggestion(project, profileDocument, selection, panelOverlay, markerPanel, suggestionsEnabled);
   const [activeSuggestion, setActiveSuggestion] = useState(0);
   useEffect(() => setActiveSuggestion(0), [cellSuggestion]);
   const suggestionOptions = cellSuggestion?.options ?? [];
@@ -2262,6 +2301,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 )}
                 onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
                 onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+                panelControl={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
+                  ? <PanelPicker sync={panelSync} />
+                  : undefined}
+                storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
+                  ? `panel “${panelSync.activePanel.name}”`
+                  : undefined}
                 onPulse={(groupId) => {
                   updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
                   setPulsingTranscriptGroups((current) => current.some((item) =>
@@ -3239,7 +3284,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           key={JSON.stringify(project.overlays.map(overlay => overlay.selected_depth))}
           project={project}
           document={profileDocument}
-          overlayViewStates={overlayViewStates}
+          panel={markerPanel}
           open={assistanceOpen}
           canEdit={canEditProfile}
           onClose={() => setAssistanceOpen(false)}
@@ -4634,8 +4679,12 @@ function OverlayControl({
   pulsingGroupIds,
   onLayerChange,
   onViewStateChange,
-  onPulse
+  onPulse,
+  panelControl,
+  storageLabel = "saved in this browser"
 }: {
+  panelControl?: React.ReactNode;
+  storageLabel?: string;
   depthControl?: React.ReactNode;
   overlay: OverlayLayerSpec;
   setting?: { visible: boolean; opacity: number };
@@ -4652,11 +4701,6 @@ function OverlayControl({
   const [searching, setSearching] = useState(false);
   const [searchError, setSearchError] = useState<string | null>(null);
   const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
-  const [profileLibrary, setProfileLibrary] = useState<Awaited<ReturnType<typeof getColorProfiles>> | null>(null);
-  const [selectedProfileName, setSelectedProfileName] = useState("");
-  const [newProfileName, setNewProfileName] = useState("");
-  const [profilePending, setProfilePending] = useState(false);
-  const [profileMessage, setProfileMessage] = useState<string | null>(null);
   const [configureOpen, setConfigureOpen] = useState(false);
   const configureTitleId = useId();
   const configureButtonRef = useRef<HTMLButtonElement>(null);
@@ -4668,23 +4712,6 @@ function OverlayControl({
   const activeGroup = groups.find((group) => group.id === activeGroupId) ?? groups[0] ?? null;
   const selectedGenes = groups.flatMap((group) => group.genes);
   const supportsCategories = Boolean(overlay.category_search_url && overlay.category_tile_url);
-
-  useEffect(() => {
-    if (!supportsCategories) return;
-    let active = true;
-    getColorProfiles()
-      .then((library) => {
-        if (!active) return;
-        setProfileLibrary(library);
-        setSelectedProfileName((current) => current || library.profiles[0]?.name || "");
-      })
-      .catch((error) => {
-        if (active) setProfileMessage(messageFrom(error));
-      });
-    return () => {
-      active = false;
-    };
-  }, [supportsCategories]);
 
   useEffect(() => {
     if (!configureOpen) return;
@@ -4875,123 +4902,6 @@ function OverlayControl({
     if (activeGroup?.id === id) setActiveGroupId(remaining[0]?.id ?? null);
   }
 
-  async function saveColorProfile(): Promise<void> {
-    const name = newProfileName.trim();
-    if (!profileLibrary || !/^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$/.test(name)) {
-      setProfileMessage("Use a profile name containing letters, numbers, spaces, dots, underscores, or hyphens.");
-      return;
-    }
-    if (groups.some((group) => !group.name.trim())) {
-      setProfileMessage("Name each color before saving the profile.");
-      return;
-    }
-    if (
-      profileLibrary.profiles.some((profile) => profile.name === name) &&
-      !window.confirm(`Replace the shared color profile “${name}”?`)
-    ) return;
-    setProfilePending(true);
-    setProfileMessage(null);
-    try {
-      const saved = await putColorProfile(
-        name,
-        groups.map((group) => ({
-          name: group.name.trim(),
-          color: group.color,
-          size: group.size,
-          enabled: group.enabled,
-          genes: group.genes.map((gene) => ({
-            name: gene.name,
-            enabled: gene.enabled,
-            size: gene.size
-          }))
-        })),
-        profileLibrary.revision,
-        csrfToken
-      );
-      setProfileLibrary(saved);
-      setSelectedProfileName(name);
-      setProfileMessage(`Saved “${name}” for all Bruegel projects.`);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 412) {
-        getColorProfiles().then(setProfileLibrary).catch(() => undefined);
-      }
-      setProfileMessage(messageFrom(error));
-    } finally {
-      setProfilePending(false);
-    }
-  }
-
-  async function loadColorProfile(profile: SavedColorProfile): Promise<void> {
-    if (!overlay.category_search_url) return;
-    const startingGroups = JSON.stringify(groupsRef.current);
-    setProfilePending(true);
-    setProfileMessage(null);
-    try {
-      const categories = await Promise.all(
-        profile.groups.flatMap((group) => group.genes).map(async (gene) => {
-          const response = await searchOverlayCategories(
-            overlay.category_search_url!,
-            gene.name,
-            new AbortController().signal
-          );
-          return response.categories.find((category) => category.name === gene.name) ?? null;
-        })
-      );
-      let categoryIndex = 0;
-      let missing = 0;
-      const loadedGroups = profile.groups.map((group) => ({
-        id: crypto.randomUUID(),
-        name: group.name,
-        color: group.color,
-        size: group.size,
-        enabled: group.enabled,
-        genes: group.genes.flatMap((gene) => {
-          const category = categories[categoryIndex++];
-          if (!category) {
-            missing += 1;
-            return [];
-          }
-          return [{ ...category, enabled: gene.enabled, size: gene.size ?? group.size }];
-        })
-      }));
-      if (JSON.stringify(groupsRef.current) !== startingGroups) {
-        setProfileMessage("Transcript colors changed while the profile was loading. Load it again to replace them.");
-        return;
-      }
-      onViewStateChange({ groups: loadedGroups });
-      setActiveGroupId(loadedGroups[0]?.id ?? null);
-      onLayerChange({
-        visible: loadedGroups.some(
-          (group) => group.enabled && group.genes.some((gene) => gene.enabled)
-        )
-      });
-      setProfileMessage(`Loaded “${profile.name}”${missing ? `; ${missing} unavailable genes omitted` : ""}.`);
-    } catch (error) {
-      setProfileMessage(messageFrom(error));
-    } finally {
-      setProfilePending(false);
-    }
-  }
-
-  async function removeColorProfile(profile: SavedColorProfile): Promise<void> {
-    if (!profileLibrary || !window.confirm(`Delete the shared color profile “${profile.name}”?`)) return;
-    setProfilePending(true);
-    setProfileMessage(null);
-    try {
-      const saved = await deleteColorProfile(profile.name, profileLibrary.revision, csrfToken);
-      setProfileLibrary(saved);
-      setSelectedProfileName(saved.profiles[0]?.name ?? "");
-      setProfileMessage(`Deleted “${profile.name}”.`);
-    } catch (error) {
-      if (error instanceof ApiError && error.status === 412) {
-        getColorProfiles().then(setProfileLibrary).catch(() => undefined);
-      }
-      setProfileMessage(messageFrom(error));
-    } finally {
-      setProfilePending(false);
-    }
-  }
-
   return (
     <div className={supportsCategories ? "expression-control overlay-category-control" : ""}>
       <LayerControl
@@ -5012,7 +4922,7 @@ function OverlayControl({
       {overlay.available && supportsCategories && (
         <div className="expression-body">
           <div className="overlay-group-heading">
-            <span>{groups.length} colours · {selectedGenes.length} genes · saved in this browser</span>
+            <span>{groups.length} colours · {selectedGenes.length} genes · {storageLabel}</span>
             <button
               ref={configureButtonRef}
               type="button"
@@ -5107,53 +5017,7 @@ function OverlayControl({
                   </button>
                 </header>
                 <div className="overlay-modal-body">
-                  <div className="overlay-profile-library">
-                    <div><strong>Color profiles</strong><small>Shared across projects</small></div>
-                    <select
-                      className="pt-input"
-                      value={selectedProfileName}
-                      disabled={profilePending || !profileLibrary?.profiles.length}
-                      aria-label="Saved color profile"
-                      onChange={(event) => setSelectedProfileName(event.target.value)}
-                    >
-                      {!profileLibrary?.profiles.length && <option value="">No saved profiles</option>}
-                      {profileLibrary?.profiles.map((profile) => (
-                        <option value={profile.name} key={profile.name}>{profile.name}</option>
-                      ))}
-                    </select>
-                    <div>
-                      <button
-                        type="button"
-                        disabled={profilePending || !selectedProfileName}
-                        onClick={() => {
-                          const profile = profileLibrary?.profiles.find((item) => item.name === selectedProfileName);
-                          if (profile) void loadColorProfile(profile);
-                        }}
-                      >Load</button>
-                      <button
-                        type="button"
-                        disabled={profilePending || !selectedProfileName}
-                        onClick={() => {
-                          const profile = profileLibrary?.profiles.find((item) => item.name === selectedProfileName);
-                          if (profile) void removeColorProfile(profile);
-                        }}
-                      >Delete</button>
-                    </div>
-                    <input
-                      className="pt-input"
-                      value={newProfileName}
-                      maxLength={80}
-                      placeholder="New profile name"
-                      aria-label="New color profile name"
-                      onChange={(event) => setNewProfileName(event.target.value)}
-                    />
-                    <button
-                      type="button"
-                      disabled={profilePending || groups.length === 0}
-                      onClick={() => void saveColorProfile()}
-                    >{profilePending ? "Working..." : "Save current"}</button>
-                    {profileMessage && <small role="status">{profileMessage}</small>}
-                  </div>
+                  {panelControl}
                   <div className="overlay-group-heading">
                     <span>{groups.length} colours · {selectedGenes.length} genes</span>
                     <div>

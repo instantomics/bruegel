@@ -1,11 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 
 import { analyzeAnnotations, type MarkerPanel } from "./annotationAssistanceApi";
-import { currentViewMarkers } from "./currentViewMarkers";
-import { cellTypeChoices } from "./displayColors";
-import type { GroupPayload, OverlayViewStates, ProjectDetail, SelectedAnnotation, VectorGroupSpec } from "./types";
+import type { GroupPayload, OverlayLayerSpec, ProjectDetail, SelectedAnnotation, VectorGroupSpec } from "./types";
 
-const AMBIGUITY_MARGIN = 0.25;
 const MAX_OPTIONS = 3;
 
 export interface SuggestionOption {
@@ -22,12 +19,13 @@ export interface CellSuggestion {
   scoredType: string | null;
 }
 
-/** Score the focused profile cell against the sidebar marker groups whenever its outline changes. */
+/** Score the focused profile cell against the active marker panel whenever its outline changes. */
 export function useCellSuggestion(
   project: ProjectDetail | null,
   document: { spec: VectorGroupSpec; payload: GroupPayload; version: number } | undefined,
   selection: SelectedAnnotation | null,
-  overlayViewStates: OverlayViewStates,
+  overlay: OverlayLayerSpec | undefined,
+  panel: MarkerPanel | null,
   enabled: boolean
 ): CellSuggestion | null {
   const [suggestion, setSuggestion] = useState<CellSuggestion | null>(null);
@@ -35,23 +33,12 @@ export function useCellSuggestion(
     selection.properties.annotation_kind === "Cell" && selection.feature.geometry
     ? selection
     : null;
-  const request = useMemo(() => {
-    if (!project || !document || !cell) return null;
-    const cellTypes = cellTypeChoices(document.spec);
-    for (const overlay of project.overlays) {
-      if (!overlay.transcript_enrichment_url) continue;
-      const { entries } = currentViewMarkers(overlayViewStates[overlay.overlay_id]?.groups ?? [], cellTypes);
-      if (!entries.length) continue;
-      const panel: MarkerPanel = {
-        id: "current-view", name: "Current transcript groups", entries,
-        minimum_cell_transcripts: 20, minimum_positive_genes: 1, ambiguity_margin: AMBIGUITY_MARGIN
-      };
-      return { overlay, panel };
-    }
-    return null;
-  }, [project, document?.spec, cell !== null, overlayViewStates]);
+  const request = useMemo(
+    () => overlay && panel?.entries.length ? { overlay, panel } : null,
+    [overlay, panel]
+  );
   const geometryKey = cell ? JSON.stringify(cell.feature.geometry) : "";
-  const markerKey = request ? `${request.overlay.overlay_id}:${JSON.stringify(request.panel.entries)}:${JSON.stringify(request.overlay.selected_depth)}` : "";
+  const markerKey = request ? `${request.overlay.overlay_id}:${JSON.stringify(request.panel)}:${JSON.stringify(request.overlay.selected_depth)}` : "";
 
   useEffect(() => {
     const geometry = cell?.feature.geometry;
@@ -84,7 +71,7 @@ export function useCellSuggestion(
           }]
         },
         document_version: document.version,
-        current_view_panel: request.panel,
+        panel: request.panel,
         overlay_id: request.overlay.overlay_id,
         ...(request.overlay.selected_depth ? { depth: request.overlay.selected_depth } : {})
       },
@@ -101,7 +88,7 @@ export function useCellSuggestion(
       setSuggestion({
         cellId: cell.id,
         options: result.suggestions
-          .filter((item) => result.suggestions[0].score - item.score < AMBIGUITY_MARGIN)
+          .filter((item) => result.suggestions[0].score - item.score < request.panel.ambiguity_margin)
           .slice(0, MAX_OPTIONS)
           .map((item) => ({
             cellType: item.cell_type,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { ApiError, getProjects, restartServer, waitForRestart } from "./api";
+import { ApiError, basePath, getProjects, restartServer, waitForRestart } from "./api";
 import {
   getProjectManagement,
   putProjectManagement,
@@ -238,6 +238,7 @@ export function ProjectDashboard() {
       <header className="dashboard-header">
         <strong>Bruegel</strong>
         <span>Image annotation</span>
+        <a className="dashboard-panels-link" href={`${basePath}/panels/`}>Transcript panels</a>
         {ready?.index.restart_available && (
           <Button className="pm-restart" disabled={restarting} onClick={() => void restart()}>
             {restarting ? "Restarting…" : "Restart server"}

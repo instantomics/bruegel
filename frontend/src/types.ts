@@ -132,24 +132,6 @@ export interface OverlayViewState {
 
 export type OverlayViewStates = Record<string, OverlayViewState>;
 
-export interface SavedColorProfileGroup {
-  name: string;
-  color: string;
-  size: number;
-  enabled: boolean;
-  genes: Array<{ name: string; enabled: boolean; size?: number }>;
-}
-
-export interface SavedColorProfile {
-  name: string;
-  groups: SavedColorProfileGroup[];
-}
-
-export interface ColorProfileLibrary {
-  revision: string;
-  profiles: SavedColorProfile[];
-}
-
 export interface ExpressionLayerSpec {
   expression_id: string;
   label: string;

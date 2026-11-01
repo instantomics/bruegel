@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, Query, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from shapely import intersects_xy, union_all
 from shapely.errors import ShapelyError
 from shapely.geometry import MultiPolygon, Polygon, box, shape
@@ -34,6 +34,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from ._shared_files import open_shared
 from ._tile_cache import TileCache
 from .annotation_assistance import register_annotation_assistance_routes
+from .annotation_panels import register_panel_routes
 from .annotation_profiles import (
     CellNucleusDiagnostic,
     reconcile_cell_nucleus_annotations,
@@ -79,7 +80,7 @@ _CATEGORY_SELECTION_CACHE_SIZE = 16
 _TRANSCRIPT_OVERLAY_CACHE_SIZE = 4
 _FEATURE_CACHE_SIZE = 32
 _RENDERED_TILE_CACHE_BYTES = 64 * 1024 * 1024
-_MAX_SELECTED_CATEGORIES = 64
+_MAX_SELECTED_CATEGORIES = 128
 _MAX_NUCLEUS_PROPOSAL_SELECTION = 10_000
 _NUCLEUS_PROPOSAL_OVERLAP_FRACTION = 0.5
 _HEX_COLOR = re.compile(r"^#[0-9a-fA-F]{6}$")
@@ -390,34 +391,6 @@ class NucleusProposalAcceptResponse(GroupWriteResponse):
 
 class PolygonNormalizationResponse(GroupWriteResponse):
     changed_feature_ids: list[str]
-
-
-class ColorProfileGene(ApiModel):
-    name: str = Field(min_length=1, max_length=256)
-    enabled: bool
-    size: float | None = Field(default=None, ge=1, le=10)
-
-
-class ColorProfileGroup(ApiModel):
-    name: str = Field(min_length=1, max_length=80)
-    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
-    size: float = Field(ge=1, le=10)
-    enabled: bool
-    genes: list[ColorProfileGene] = Field(max_length=_MAX_SELECTED_CATEGORIES)
-
-
-class ColorProfile(ApiModel):
-    name: str = Field(pattern=r"^[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}$")
-    groups: list[ColorProfileGroup] = Field(max_length=_MAX_SELECTED_CATEGORIES)
-
-
-class ColorProfileLibrary(ApiModel):
-    revision: str
-    profiles: list[ColorProfile]
-
-
-class ColorProfilePutRequest(ApiModel):
-    groups: list[ColorProfileGroup] = Field(max_length=_MAX_SELECTED_CATEGORIES)
 
 
 class ExportResponse(ApiModel):
@@ -1033,86 +1006,6 @@ def canonical_revision(payload: dict[str, Any]) -> str:
     return hashlib.sha256(canonical).hexdigest()
 
 
-def _color_profiles_path() -> Path:
-    override = os.environ.get("BRUEGEL_COLOR_PROFILES_PATH")
-    if override:
-        return Path(override).expanduser().resolve()
-    config_home = os.environ.get("XDG_CONFIG_HOME")
-    root = Path(config_home).expanduser() if config_home else Path.home() / ".config"
-    return (root / "bruegel/color_profiles.json").resolve()
-
-
-def _validate_color_profile(profile: ColorProfile) -> None:
-    genes = [gene.name for group in profile.groups for gene in group.genes]
-    if len(genes) > _MAX_SELECTED_CATEGORIES:
-        raise BackendError(
-            "color_profile_invalid",
-            f"A color profile may select at most {_MAX_SELECTED_CATEGORIES} genes.",
-            status_code=422,
-        )
-    if len(genes) != len(set(genes)):
-        raise BackendError(
-            "color_profile_invalid",
-            "A gene may occur only once in a color profile.",
-            status_code=422,
-        )
-
-
-def _read_color_profiles(path: Path) -> list[ColorProfile]:
-    if not path.is_file():
-        return []
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or not isinstance(raw.get("profiles"), list):
-            raise TypeError("root must contain a profiles array")
-        profiles = [ColorProfile.model_validate(item) for item in raw["profiles"]]
-        if len({profile.name for profile in profiles}) != len(profiles):
-            raise ValueError("profile names must be unique")
-        for profile in profiles:
-            _validate_color_profile(profile)
-        return profiles
-    except (OSError, TypeError, ValueError, ValidationError) as error:
-        raise BackendError(
-            "color_profiles_invalid",
-            f"Cannot read the central color profile library: {error}",
-            status_code=500,
-        ) from error
-
-
-def _color_profile_library(path: Path) -> ColorProfileLibrary:
-    profiles = _read_color_profiles(path)
-    payload = {"profiles": [profile.model_dump(mode="json") for profile in profiles]}
-    return ColorProfileLibrary(revision=canonical_revision(payload), profiles=profiles)
-
-
-@contextmanager
-def _color_profile_lock(path: Path) -> Iterator[None]:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(f".{path.name}.lock")
-    descriptor = open_shared(lock_path, os.O_RDWR | os.O_CREAT)
-    try:
-        fcntl.flock(descriptor, fcntl.LOCK_EX)
-        yield
-    finally:
-        fcntl.flock(descriptor, fcntl.LOCK_UN)
-        os.close(descriptor)
-
-
-def _write_color_profiles(path: Path, profiles: list[ColorProfile]) -> None:
-    payload = {"profiles": [profile.model_dump(mode="json") for profile in profiles]}
-    staging = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
-    descriptor = open_shared(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL)
-    try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2, sort_keys=True)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(staging, path)
-    finally:
-        staging.unlink(missing_ok=True)
-
-
 def create_annotation_app(
     roots: list[str | Path] | None = None,
     *,
@@ -1154,7 +1047,6 @@ def create_annotation_app(
     app.state.catalog = catalog
     app.state.external_origin = _normalize_external_origin(external_origin)
     app.state.view_roots = tuple(Path(root).resolve() for root in (view_roots or roots or []))
-    app.state.color_profiles_path = _color_profiles_path()
     normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
 
     @app.middleware("http")
@@ -1236,85 +1128,6 @@ def create_annotation_app(
     @app.get("/healthz")
     def health() -> dict[str, str]:
         return {"status": "ok"}
-
-    @app.get("/api/v1/color-profiles", response_model=ColorProfileLibrary)
-    def get_color_profiles(request: Request) -> Response:
-        library = _color_profile_library(app.state.color_profiles_path)
-        if _etag_matches(request, library.revision):
-            return Response(status_code=304, headers={"ETag": f'"{library.revision}"'})
-        return JSONResponse(
-            library.model_dump(mode="json"),
-            headers={"ETag": f'"{library.revision}"', "Cache-Control": "no-store"},
-        )
-
-    @app.put("/api/v1/color-profiles/{profile_name}", response_model=ColorProfileLibrary)
-    def put_color_profile(
-        profile_name: str,
-        body: ColorProfilePutRequest,
-        if_match: str | None = Header(default=None, alias="If-Match"),
-    ) -> Response:
-        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}", profile_name):
-            raise BackendError(
-                "color_profile_name_invalid",
-                "Profile names may contain letters, numbers, spaces, dots, underscores, and hyphens.",
-                status_code=422,
-            )
-        profile = ColorProfile(name=profile_name, groups=body.groups)
-        _validate_color_profile(profile)
-        path = app.state.color_profiles_path
-        with _color_profile_lock(path):
-            library = _color_profile_library(path)
-            expected_revision = _expected_revision(if_match)
-            if expected_revision != library.revision:
-                raise BackendError(
-                    "color_profiles_changed",
-                    "The central color profile library changed. Reload it and try again.",
-                    status_code=412,
-                    details={"current_revision": library.revision},
-                )
-            profiles = list(library.profiles)
-            position = next(
-                (index for index, item in enumerate(profiles) if item.name == profile_name),
-                None,
-            )
-            if position is None:
-                profiles.append(profile)
-            else:
-                profiles[position] = profile
-            _write_color_profiles(path, profiles)
-            saved = _color_profile_library(path)
-        return JSONResponse(
-            saved.model_dump(mode="json"),
-            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
-        )
-
-    @app.delete("/api/v1/color-profiles/{profile_name}", response_model=ColorProfileLibrary)
-    def delete_color_profile(
-        profile_name: str,
-        if_match: str | None = Header(default=None, alias="If-Match"),
-    ) -> Response:
-        path = app.state.color_profiles_path
-        with _color_profile_lock(path):
-            library = _color_profile_library(path)
-            expected_revision = _expected_revision(if_match)
-            if expected_revision != library.revision:
-                raise BackendError(
-                    "color_profiles_changed",
-                    "The central color profile library changed. Reload it and try again.",
-                    status_code=412,
-                    details={"current_revision": library.revision},
-                )
-            profiles = [item for item in library.profiles if item.name != profile_name]
-            if len(profiles) == len(library.profiles):
-                raise BackendError(
-                    "color_profile_not_found", "Unknown color profile.", status_code=404
-                )
-            _write_color_profiles(path, profiles)
-            saved = _color_profile_library(path)
-        return JSONResponse(
-            saved.model_dump(mode="json"),
-            headers={"ETag": f'"{saved.revision}"', "Cache-Control": "no-store"},
-        )
 
     @app.post("/api/v1/restart")
     def restart() -> dict[str, bool]:
@@ -2293,12 +2106,14 @@ def create_annotation_app(
         )
 
     register_project_management_routes(app, catalog)
+    register_panel_routes(app, catalog)
     register_annotation_assistance_routes(app, catalog, cached_transcript_overlay)
 
     @app.get("/")
     @app.get("/annotations/")
     @app.get("/annotations/{project_id}/")
     @app.get("/view/")
+    @app.get("/panels/")
     def frontend(project_id: str = "") -> HTMLResponse:
         if project_id:
             _project(catalog, project_id)

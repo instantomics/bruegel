@@ -41,7 +41,6 @@ def test_mean_projection_precedes_common_contrast_and_never_normalizes_per_tile(
 def test_depth_filtering_is_shared_by_tiles_counts_enrichment_and_marker_checks(
     tmp_path, monkeypatch
 ):
-    monkeypatch.setenv("BRUEGEL_MARKER_PANELS_PATH", str(tmp_path / "panels.json"))
     monkeypatch.setenv("BRUEGEL_PROJECT_METADATA_PATH", str(tmp_path / "projects.json"))
     original = next(iter(_route_catalog(tmp_path)))
     axis = DepthAxis(positions=[0.0, 1.0, 2.0], transcript_edges=[-0.5, 0.5, 1.5, 2.5])
@@ -100,7 +99,7 @@ def test_depth_filtering_is_shared_by_tiles_counts_enrichment_and_marker_checks(
     request = {
         "group_id": "annotations",
         "geojson": _collection(_feature("cell", "Cell", cell["geometry"])),
-        "current_view_panel": {
+        "panel": {
             "id": "view",
             "name": "View",
             "minimum_cell_transcripts": 1,

@@ -18,19 +18,6 @@ export interface MarkerPanel {
   ambiguity_margin: number;
 }
 
-export interface MarkerPanelLibrary {
-  schema_version: 1;
-  panels: MarkerPanel[];
-  assignments: Record<string, string>;
-  revision: string;
-  csrf_token: string;
-}
-
-export type MarkerPanelLibraryUpdate = Pick<
-  MarkerPanelLibrary,
-  "schema_version" | "panels" | "assignments"
->;
-
 export interface AutomaticFlag {
   code: string;
   message: string;
@@ -106,24 +93,12 @@ export interface AnnotationAssistanceResponse {
     panel_id: string | null;
     panel_name: string | null;
     panel_revision: string;
-    panel_source: "request" | "project_assignment" | "none" | "current_view";
+    panel_source: "request" | "none";
     overlay_id: string | null;
     score_definition: string;
   };
   resource_limits: Record<string, number>;
   results: CellAssistanceResult[];
-}
-
-export interface ColorProfileSeed {
-  name: string;
-  groups: Array<{
-    name: string;
-    genes: Array<{ name: string; enabled: boolean }>;
-  }>;
-}
-
-interface ColorProfileLibrary {
-  profiles: ColorProfileSeed[];
 }
 
 async function readResponse<T>(response: Response): Promise<T> {
@@ -149,42 +124,13 @@ async function readResponse<T>(response: Response): Promise<T> {
   return payload as T;
 }
 
-export function getMarkerPanels(signal?: AbortSignal): Promise<MarkerPanelLibrary> {
-  return fetch(`${basePath}/api/v1/marker-panels`, {
-    headers: { Accept: "application/json" },
-    cache: "no-store",
-    signal
-  }).then(readResponse<MarkerPanelLibrary>);
-}
-
-export async function putMarkerPanels(
-  update: MarkerPanelLibraryUpdate,
-  revision: string,
-  csrfToken: string,
-  signal?: AbortSignal
-): Promise<MarkerPanelLibrary> {
-  const response = await fetch(`${basePath}/api/v1/marker-panels`, {
-    method: "PUT",
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      "If-Match": revision,
-      "X-Bruegel-CSRF": csrfToken
-    },
-    body: JSON.stringify(update),
-    signal
-  });
-  return readResponse<MarkerPanelLibrary>(response);
-}
-
 export async function analyzeAnnotations(
   projectId: string,
   request: {
     group_id: string;
     geojson: FeatureCollection<Geometry, GeoJsonProperties>;
     document_version: number;
-    panel_id?: string | null;
-    current_view_panel?: MarkerPanel;
+    panel?: MarkerPanel;
     depth?: DepthRange;
     overlay_id?: string;
   },
@@ -205,14 +151,4 @@ export async function analyzeAnnotations(
     }
   );
   return readResponse<AnnotationAssistanceResponse>(response);
-}
-
-export function getColorProfileSeeds(signal?: AbortSignal): Promise<ColorProfileSeed[]> {
-  return fetch(`${basePath}/api/v1/color-profiles`, {
-    headers: { Accept: "application/json" },
-    cache: "no-store",
-    signal
-  })
-    .then(readResponse<ColorProfileLibrary>)
-    .then((library) => library.profiles);
 }

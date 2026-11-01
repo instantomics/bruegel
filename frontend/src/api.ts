@@ -2,7 +2,6 @@ import type { FeatureCollection, GeoJsonProperties, Geometry } from "geojson";
 import type {
   AnnotationRegion,
   CellTranscriptDensityResponse,
-  ColorProfileLibrary,
   ExpressionSearchResponse,
   GroupPayload,
   NucleusProposalAcceptResponse,
@@ -10,12 +9,12 @@ import type {
   PolygonNormalizationResponse,
   ProjectDetail,
   ProjectIndex,
-  SavedColorProfileGroup,
   TranscriptEnrichmentReferenceMode,
   TranscriptEnrichmentResponse,
   TypingComparisonResult,
   TypeAreaComparisonResult
 } from "./types";
+import type { Panel, StoredPanel } from "./panelSemantics";
 
 export const basePath =
   document.querySelector<HTMLMetaElement>('meta[name="bruegel-base-path"]')?.content ?? "";
@@ -236,46 +235,56 @@ async function requestCellTranscriptDensity(
   return readResponse<CellTranscriptDensityResponse>(response);
 }
 
-export function getColorProfiles(): Promise<ColorProfileLibrary> {
-  return fetch(publicUrl("/api/v1/color-profiles"), {
-    headers: { Accept: "application/json" },
-    cache: "no-store"
-  }).then(readResponse<ColorProfileLibrary>);
+export interface PanelLibrary {
+  panels: StoredPanel[];
+  sources: Array<{ id: string; path: string }>;
+  projects: Array<{ project_id: string; title: string; source: string }>;
+  csrf_token: string;
 }
 
-export async function putColorProfile(
-  name: string,
-  groups: SavedColorProfileGroup[],
-  revision: string,
+export function getPanelLibrary(signal?: AbortSignal): Promise<PanelLibrary> {
+  return fetch(publicUrl("/api/v1/panels"), {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal
+  }).then(readResponse<PanelLibrary>);
+}
+
+export function getProjectPanels(projectId: string, signal?: AbortSignal): Promise<StoredPanel[]> {
+  return fetch(publicUrl(`/api/v1/annotations/${encodeURIComponent(projectId)}/panels`), {
+    headers: { Accept: "application/json" },
+    cache: "no-store",
+    signal
+  }).then(readResponse<{ panels: StoredPanel[] }>).then((payload) => payload.panels);
+}
+
+/** Replace a panel at its loaded revision, or create it in a source when revision is null. */
+export async function putPanel(
+  panelId: string,
+  panel: Panel,
+  revision: string | null,
+  source: string | null,
   csrfToken: string
-): Promise<ColorProfileLibrary> {
-  const response = await fetch(publicUrl(`/api/v1/color-profiles/${encodeURIComponent(name)}`), {
+): Promise<StoredPanel> {
+  const response = await fetch(publicUrl(`/api/v1/panels/${encodeURIComponent(panelId)}`), {
     method: "PUT",
     headers: {
       Accept: "application/json",
       "Content-Type": "application/json",
-      "If-Match": revision,
+      ...(revision ? { "If-Match": `"${revision}"` } : {}),
       "X-Bruegel-CSRF": csrfToken
     },
-    body: JSON.stringify({ groups })
+    body: JSON.stringify(revision ? { panel } : { panel, source })
   });
-  return readResponse<ColorProfileLibrary>(response);
+  return readResponse<StoredPanel>(response);
 }
 
-export async function deleteColorProfile(
-  name: string,
-  revision: string,
-  csrfToken: string
-): Promise<ColorProfileLibrary> {
-  const response = await fetch(publicUrl(`/api/v1/color-profiles/${encodeURIComponent(name)}`), {
+export async function deletePanel(panelId: string, revision: string, csrfToken: string): Promise<void> {
+  const response = await fetch(publicUrl(`/api/v1/panels/${encodeURIComponent(panelId)}`), {
     method: "DELETE",
-    headers: {
-      Accept: "application/json",
-      "If-Match": revision,
-      "X-Bruegel-CSRF": csrfToken
-    }
+    headers: { Accept: "application/json", "If-Match": `"${revision}"`, "X-Bruegel-CSRF": csrfToken }
   });
-  return readResponse<ColorProfileLibrary>(response);
+  await readResponse<null>(response);
 }
 
 export async function importGeneratedInitial(

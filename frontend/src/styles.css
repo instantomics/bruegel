@@ -1679,6 +1679,22 @@ code,
   font-size: 12px;
 }
 
+.tool-help-list strong kbd {
+  margin-left: 6px;
+  padding: 0 4px;
+  color: var(--pt-text, #20252b);
+  background: var(--pt-surface, #fff);
+  border: 1px solid var(--pt-border, #d9dde2);
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: normal;
+}
+
+.tool-shortcut {
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+}
+
 .tool-help-list small {
   display: block;
   color: var(--pt-text-muted, #68717d);

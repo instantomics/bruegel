@@ -92,7 +92,7 @@ interface MapEditorProps {
   splitNucleusMode: boolean;
   fillEmptyRegionType: string | null;
   expandToGapMode: boolean;
-  mergeWithMode: boolean;
+  combineWithMode: "union" | "difference" | null;
   polygonOperation: PolygonOperation | null;
   vertexMode: "edit" | "delete" | null;
   // Screen pixels along the outline over which a dragged vertex pulls its neighbours.
@@ -482,7 +482,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     splitNucleusMode,
     fillEmptyRegionType,
     expandToGapMode,
-    mergeWithMode,
+    combineWithMode,
     polygonOperation,
     vertexMode,
     vertexPull,
@@ -2790,19 +2790,20 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     };
   }, [expandToGapMode, lockedGroupIdsKey]);
 
-  // Each click merges the cell or standalone nucleus under it into the focused cell straight away.
+  // Each click unites or subtracts the cell or standalone nucleus under it with the focused cell straight away.
   useEffect(() => {
     const map = mapRef.current;
     const groupId = profileGroupId;
-    if (!map || !groupId || !mergeWithMode || !groupIsEditable(groupId)) return;
+    if (!map || !groupId || !combineWithMode || !groupIsEditable(groupId)) return;
+    const operation = combineWithMode;
     const select = selectRef.current;
     select?.setActive(false);
     onOperationErrorRef.current(null);
 
-    function mergeAt(event: { pixel: number[] }): void {
+    function combineAt(event: { pixel: number[] }): void {
       const subject = focusedProfileCell();
       if (!subject) {
-        onOperationErrorRef.current("Select the cell to merge into first.");
+        onOperationErrorRef.current("Select the cell to combine with first.");
         return;
       }
       const hits: VectorFeature[] = [];
@@ -2814,18 +2815,18 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         hits.find((feature) => feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id")) ??
         hits.find((feature) => feature.get("annotation_kind") === "Cell" && feature !== subject);
       if (!operand) {
-        onOperationErrorRef.current("Click another cell or a standalone nucleus to merge it into the focused cell.");
+        onOperationErrorRef.current("Click another cell or a standalone nucleus to combine it with the focused cell.");
         return;
       }
-      combineIntoCell(subject, [operand], "union");
+      combineIntoCell(subject, [operand], operation);
     }
 
-    map.on("singleclick", mergeAt);
+    map.on("singleclick", combineAt);
     return () => {
-      map.un("singleclick", mergeAt);
+      map.un("singleclick", combineAt);
       select?.setActive(true);
     };
-  }, [mergeWithMode, lockedGroupIdsKey]);
+  }, [combineWithMode, lockedGroupIdsKey]);
 
   useEffect(() => {
     const map = mapRef.current;

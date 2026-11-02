@@ -86,7 +86,7 @@ TypeAreaComparisonResult,
 TypingComparisonResult
 } from "./types";
 import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,initialExpressionViewStates,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
-import { RestartButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection } from "./workbenchWidgets";
+import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection } from "./workbenchWidgets";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls } from "./layerControls";
 import { TranscriptEnrichmentModal } from "./TranscriptEnrichmentModal";
@@ -189,7 +189,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [emptyRegionType, setEmptyRegionType] = useState<string | null>(null);
   const [fillEmptyRegionType, setFillEmptyRegionType] = useState<string | null>(null);
   const [expandToGapMode, setExpandToGapMode] = useState(false);
-  const [mergeWithMode, setMergeWithMode] = useState(false);
+  // A click mode that unites or subtracts each clicked cell or standalone nucleus with the focused cell.
+  const [combineWithMode, setCombineWithMode] = useState<"union" | "difference" | null>(null);
   const [vertexMode, setVertexMode] = useState<"edit" | "delete" | null>(null);
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
@@ -317,7 +318,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setEmptyRegionType(profileGroup ? emptyRegionTypeChoices(profileGroup)[0] ?? null : null);
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
-        setMergeWithMode(false);
+        setCombineWithMode(null);
         setExpressionViewStates(initialExpressionViewStates(detail));
         setAnnotationOverlayStates(restoredOverlayStates);
         setExplorationOverlayStates(restoredExplorationStates);
@@ -1029,7 +1030,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setSplitNucleusMode(false);
       setFillEmptyRegionType(null);
       setExpandToGapMode(false);
-      setMergeWithMode(false);
+      setCombineWithMode(null);
       setVertexMode(null);
       setOperationError(null);
       return;
@@ -1063,7 +1064,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           setTypeCommand(null);
           return;
         }
-        if (drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || expandToGapMode || mergeWithMode || vertexMode || annotationMode || bulkSelectMode) {
+        if (drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || expandToGapMode || combineWithMode || vertexMode || annotationMode || bulkSelectMode) {
           cancelActiveTool();
           return;
         }
@@ -1184,7 +1185,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setSplitNucleusMode(false);
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
-        setMergeWithMode(false);
+        setCombineWithMode(null);
         setVertexMode(null);
         setOperationError(null);
         mapEditorRef.current?.removeFocusedOverlaps();
@@ -1255,9 +1256,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         toggleVertexMode("edit");
         return;
       }
-      if (key === "u" && isProfile && (mergeWithMode || canMergeWith)) {
+      if (key === "u" && isProfile && (combineWithMode || canCombineSelectedCells || canCombineWith)) {
         event.preventDefault();
-        toggleMergeWithMode();
+        combineCells(event.shiftKey ? "difference" : "union");
+        return;
+      }
+      if ((key === "d" || key === "i") && isProfile && selectedEditablePolygon) {
+        event.preventDefault();
+        toggleProfilePolygonOperation(key === "i" ? "intersection" : event.shiftKey ? "difference" : "union");
         return;
       }
       if (key === "l" && selections.length > 0) {
@@ -1303,14 +1309,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setSplitNucleusMode(false);
       setFillEmptyRegionType(null);
       setExpandToGapMode(false);
-      setMergeWithMode(false);
+      setCombineWithMode(null);
       setVertexMode(null);
       setOperationError(null);
       updateLayer(`group:${active.spec.group_id}`, { visible: true });
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, mergeWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
+  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, combineWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection, diagnostics?: AnnotationDiagnostic[]): void {
     const existing = documentsRef.current;
@@ -1464,7 +1470,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setAnnotationMode(null);
     setPolygonOperation(null);
     setExpandToGapMode(false);
-    setMergeWithMode(false);
+    setCombineWithMode(null);
     setVertexMode(null);
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
@@ -1500,7 +1506,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
     setExpandToGapMode(false);
-    setMergeWithMode(false);
+    setCombineWithMode(null);
     setVertexMode(null);
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
@@ -1807,7 +1813,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     onlySelectedProfileCellId &&
     selectedProfileNucleusCount > 0
   );
-  const canMergeWith = Boolean(canEditProfile && focusedProfileCellId);
+  const canCombineWith = Boolean(canEditProfile && focusedProfileCellId);
   const canExpandFocusedCell = Boolean(
     canEditProfile &&
     focusedProfileCellId
@@ -1875,8 +1881,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path, then apply the split with ✓."
     : expandToGapMode
       ? "Click an enclosed gap touching the focused cell to expand the cell into it."
-    : mergeWithMode
-      ? "Click cells or standalone nuclei to merge each into the focused cell; Esc when done."
+    : combineWithMode
+      ? `Click cells or standalone nuclei to ${combineWithMode === "union" ? "merge each into" : "cut each out of"} the focused cell; Esc when done.`
     : polygonOperation
       ? `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
       : fillEmptyRegionType
@@ -1908,15 +1914,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
     setExpandToGapMode(false);
-    setMergeWithMode(false);
+    setCombineWithMode(null);
     setVertexMode(null);
     setOperationError(null);
   }
 
-  function toggleMergeWithMode(): void {
-    const next = !mergeWithMode;
+  // Several selected units combine at once; a single focused cell starts clicking others into it.
+  function combineCells(operation: "union" | "difference"): void {
+    const wasActive = combineWithMode === operation;
     cancelActiveTool();
-    setMergeWithMode(next);
+    if (wasActive) return;
+    if (canCombineSelectedCells) mapEditorRef.current?.combineSelectedCells(operation);
+    else setCombineWithMode(operation);
   }
 
   function changeWorkingMode(mode: WorkingMode): void {
@@ -2344,66 +2353,80 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <div className="profile-tool-cluster" aria-label="Selection tools">
                   <span className="profile-tool-label">Select</span>
                   <div className="profile-tool-actions">
-                    <Button
-                      active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !expandToGapMode && !mergeWithMode && !vertexMode}
-                      title="Select and edit one biological unit (V)"
-                      aria-keyshortcuts="V"
+                    <ToolButton
+                      icon="select"
+                      label="Single"
+                      shortcut="V"
+                      help="Select and edit one biological unit"
+                      active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !expandToGapMode && !combineWithMode && !vertexMode}
                       onClick={() => {
                         cancelActiveTool();
                       }}
-                    ><ToolIcon name="select" />Single</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="bulk"
+                      label="Multiple"
+                      help="Select multiple cells, nuclei, empty regions, or Cellpose proposals"
                       active={bulkSelectMode}
                       aria-pressed={bulkSelectMode}
-                      title="Select multiple cells, nuclei, empty regions, or Cellpose proposals"
                       onClick={() => {
                         cancelActiveTool();
                         setBulkSelectMode(!bulkSelectMode);
                       }}
-                    ><ToolIcon name="bulk" />Multiple</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="lasso"
+                      label="Lasso"
+                      shortcut="R"
+                      help="Freehand-select fully contained cells"
                       active={lassoMode}
-                      title="Freehand-select fully contained cells (R)"
-                      aria-keyshortcuts="R"
                       onClick={() => {
                         cancelActiveTool();
                         setLassoMode(!lassoMode);
                       }}
-                    ><ToolIcon name="lasso" />Lasso</Button>
+                    />
                   </div>
                 </div>
 
                 <div className="profile-tool-cluster" aria-label="Drawing tools">
                   <span className="profile-tool-label">Draw</span>
                   <div className="profile-tool-actions">
-                    <Button
+                    <ToolButton
+                      icon="cell"
+                      label="Cell"
+                      shortcut="C"
+                      help="Draw a new cell polygon"
                       active={annotationMode === "cell"}
                       disabled={!canEditProfile}
-                      title="Draw a new cell polygon (C)"
-                      aria-keyshortcuts="C"
                       onClick={() => activateAnnotationMode("cell", false)}
-                    ><ToolIcon name="cell" />Cell</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="nucleus"
+                      label="Nucleus"
+                      shortcut="N"
+                      help="Draw a new nucleus polygon"
                       active={annotationMode === "nucleus"}
                       disabled={!canEditProfile}
-                      title="Draw a new nucleus polygon (N)"
-                      aria-keyshortcuts="N"
                       onClick={() => activateAnnotationMode("nucleus", false)}
-                    ><ToolIcon name="nucleus" />Nucleus</Button>
+                    />
                     {emptyRegionTypes.length > 0 && (
-                        <Button
-                          active={annotationMode === "empty"}
-                          disabled={!canEditProfile}
-                          title="Draw a new empty-region polygon (E)"
-                          aria-keyshortcuts="E"
-                          onClick={() => activateAnnotationMode("empty", false)}
-                        ><ToolIcon name="empty" />Empty</Button>
+                      <ToolButton
+                        icon="empty"
+                        label="Empty"
+                        shortcut="E"
+                        help="Draw a new empty-region polygon"
+                        active={annotationMode === "empty"}
+                        disabled={!canEditProfile}
+                        onClick={() => activateAnnotationMode("empty", false)}
+                      />
                     )}
                     {zoneDocument && (
-                      <Button
+                      <ToolButton
+                        icon="zone"
+                        label="Zone"
+                        help="Draw a histological zone, then choose which zone it is in the inspector"
                         active={Boolean(drawMode === "polygon" && !annotationMode && activeGroupId === zoneGroupId)}
                         disabled={!zoneDocument.spec.editable || zoneDocument.status === "conflict"}
-                        title="Draw a histological zone, then choose which zone it is in the inspector"
                         onClick={() => {
                           cancelActiveTool();
                           mapEditorRef.current?.clearSelection();
@@ -2411,203 +2434,255 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                           setDrawMode("polygon");
                           updateLayer(`group:${zoneDocument.spec.group_id}`, { visible: true });
                         }}
-                      ><ToolIcon name="zone" />Zone</Button>
+                      />
                     )}
                     {supportsTypeRegions && (
-                      <Button
+                      <ToolButton
+                        icon="region"
+                        label="Region"
+                        help="Draw a typed area without asserting individual cell boundaries"
                         active={annotationMode === "type_region"}
                         disabled={!canEditProfile}
-                        title="Draw a typed area without asserting individual cell boundaries"
                         onClick={() => activateAnnotationMode("type_region", false)}
-                      ><ToolIcon name="region" />Region</Button>
+                      />
                     )}
-                    <Button
+                    <ToolButton
+                      icon="freehand"
+                      label="Freehand"
+                      shortcut="H"
+                      help="Trace outlines by dragging instead of clicking each point"
                       active={drawingPreferences.freehand}
                       aria-pressed={drawingPreferences.freehand}
-                      title="Trace outlines by dragging instead of clicking each point (H)"
-                      aria-keyshortcuts="H"
                       onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
-                    ><ToolIcon name="freehand" />Freehand</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="autotrim"
+                      label="Auto-trim"
+                      shortcut="A"
+                      help="Cut each new outline back where it overlaps existing cells, nuclei or empty regions"
                       active={drawingPreferences.autoTrim}
                       aria-pressed={drawingPreferences.autoTrim}
-                      title="Cut each new outline back where it overlaps existing cells, nuclei or empty regions (A)"
-                      aria-keyshortcuts="A"
                       onClick={() => setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }))}
-                    ><ToolIcon name="autotrim" />Auto-trim</Button>
+                    />
                   </div>
                 </div>
 
                 <div className="profile-tool-cluster" aria-label="Cell tools">
                   <span className="profile-tool-label">Cells</span>
                   <div className="profile-tool-actions">
-                    <Button
+                    <ToolButton
+                      icon="from-nucleus"
+                      label="From nucleus"
+                      help="Select one standalone nucleus to create and pair a cell with the same boundary"
                       disabled={!canCreateCellFromNucleus}
-                      title="Select one standalone nucleus to create and pair a cell with the same boundary"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.createCellFromFocusedNucleus();
                       }}
-                    ><ToolIcon name="from-nucleus" />From nucleus</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="include"
+                      label="Include"
+                      help="Expand one selected cell to include its linked or separately selected nuclei"
                       disabled={!canIncludeSelectedNuclei}
-                      title="Expand one selected cell to include its linked or separately selected nuclei"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.includeSelectedNuclei();
                       }}
-                    ><ToolIcon name="include" />Include</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="expand"
+                      label="Grow"
+                      help="Select one cell to grow it outward by 5 pixels without crossing cells or empty regions"
                       disabled={!canExpandFocusedCell}
-                      title="Select one cell to grow it outward by 5 pixels without crossing cells or empty regions"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.expandFocusedCell();
                       }}
-                    ><ToolIcon name="expand" />Grow</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="grow-to"
+                      label="Fill"
+                      help="Select one cell, activate this tool, then click an enclosed gap touching it"
                       active={expandToGapMode}
                       disabled={!canExpandFocusedCell}
-                      title="Select one cell, activate this tool, then click an enclosed gap touching it"
                       onClick={() => {
                         cancelActiveTool();
                         setExpandToGapMode(!expandToGapMode);
                       }}
-                    ><ToolIcon name="grow-to" />Fill</Button>
-                    <Button
-                      disabled={!canCombineSelectedCells}
-                      title="Select a cell with other cells or standalone nuclei; the focused (or first selected) cell absorbs the other cells, keeping its identity and type, and grows over the nuclei, which become its nuclei"
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.combineSelectedCells("union");
-                      }}
-                    ><ToolIcon name="union" />Merge</Button>
-                    <Button
-                      active={mergeWithMode}
-                      disabled={!mergeWithMode && !canMergeWith}
-                      title="Select one cell, then click other cells or standalone nuclei to merge each into it; the cell keeps its identity and type (U)"
-                      aria-keyshortcuts="U"
-                      onClick={toggleMergeWithMode}
-                    ><ToolIcon name="merge-with" />Merge with</Button>
-                    <Button
-                      disabled={!canCombineSelectedCells}
-                      title="Select a cell with other cells or standalone nuclei; subtract them from the focused (or first selected) cell"
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.combineSelectedCells("difference");
-                      }}
-                    ><ToolIcon name="subtract" />Subtract</Button>
+                    />
+                  </div>
+                </div>
+
+                <div className="profile-tool-cluster" aria-label="Combine tools">
+                  <span className="profile-tool-label">Combine</span>
+                  <div className="profile-tool-actions">
+                    <ToolButton
+                      icon="union"
+                      label="Union"
+                      shortcut="U"
+                      help="With several cells or standalone nuclei selected, merge them into the focused (or first selected) cell; with one cell selected, click others to merge each into it. The cell keeps its identity and type and takes over their nuclei"
+                      active={combineWithMode === "union"}
+                      disabled={!combineWithMode && !canCombineSelectedCells && !canCombineWith}
+                      onClick={() => combineCells("union")}
+                    />
+                    <ToolButton
+                      icon="subtract"
+                      label="Subtract"
+                      shortcut="Shift+U"
+                      help="With several cells or standalone nuclei selected, cut them out of the focused (or first selected) cell; with one cell selected, click others to cut each out of it"
+                      active={combineWithMode === "difference"}
+                      disabled={!combineWithMode && !canCombineSelectedCells && !canCombineWith}
+                      onClick={() => combineCells("difference")}
+                    />
+                    <ToolButton
+                      icon="add"
+                      label="Add"
+                      shortcut="D"
+                      help="Select one editable polygon, then draw an area to add to it"
+                      active={polygonOperation === "union"}
+                      disabled={!selectedEditablePolygon}
+                      onClick={() => toggleProfilePolygonOperation("union")}
+                    />
+                    <ToolButton
+                      icon="cut"
+                      label="Cut"
+                      shortcut="Shift+D"
+                      help="Select one editable polygon, then draw an area to cut out of it"
+                      active={polygonOperation === "difference"}
+                      disabled={!selectedEditablePolygon}
+                      onClick={() => toggleProfilePolygonOperation("difference")}
+                    />
+                    <ToolButton
+                      icon="intersect"
+                      label="Intersect"
+                      shortcut="I"
+                      help="Select one editable polygon, then draw an area whose overlap should be kept"
+                      active={polygonOperation === "intersection"}
+                      disabled={!selectedEditablePolygon}
+                      onClick={() => toggleProfilePolygonOperation("intersection")}
+                    />
                   </div>
                 </div>
 
                 <div className="profile-tool-cluster" aria-label="Polygon tools">
                   <span className="profile-tool-label">Shape</span>
                   <div className="profile-tool-actions">
-                    {emptyRegionTypes.length > 0 && <Button
-                      active={Boolean(fillEmptyRegionType)}
-                      disabled={!canEditProfile || !emptyRegionType}
-                      title="Click a completely enclosed gap to create an empty region (F)"
-                      aria-keyshortcuts="F"
-                      onClick={() => {
-                        cancelActiveTool();
-                        setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
-                      }}
-                    ><ToolIcon name="fill" />Fill gap</Button>}
-                    <Button
+                    {emptyRegionTypes.length > 0 && (
+                      <ToolButton
+                        icon="fill"
+                        label="Fill gap"
+                        shortcut="F"
+                        help="Click a completely enclosed gap to create an empty region"
+                        active={Boolean(fillEmptyRegionType)}
+                        disabled={!canEditProfile || !emptyRegionType}
+                        onClick={() => {
+                          cancelActiveTool();
+                          setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
+                        }}
+                      />
+                    )}
+                    <ToolButton
+                      icon="trim"
+                      label="Trim"
+                      shortcut="X"
+                      help="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries"
                       disabled={!canRemoveFocusedOverlaps}
-                      title="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries (X)"
-                      aria-keyshortcuts="X"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.removeFocusedOverlaps();
                       }}
-                    ><ToolIcon name="trim" />Trim</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="split"
+                      label="Split"
+                      shortcut="S"
+                      help="Select one cell or nucleus, then draw staged cut paths"
                       active={splitNucleusMode}
                       disabled={!selectedSplittableBoundary}
-                      title="Select one cell or nucleus, then draw staged cut paths (S)"
-                      aria-keyshortcuts="S"
                       onClick={() => {
                         cancelActiveTool();
                         setSplitNucleusMode(!splitNucleusMode);
                       }}
-                    ><ToolIcon name="split" />Split</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="by-cells"
+                      label="By cells"
+                      help="Select one nucleus that lies across several cells; cut it along the cell boundaries so each cell gets its own piece as its nucleus"
                       disabled={!(canEditProfile && selectedEditableNucleus && selection?.groupId === profileDocument?.spec.group_id)}
-                      title="Select one nucleus that lies across several cells; cut it along the cell boundaries so each cell gets its own piece as its nucleus"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.splitFocusedNucleusByCells();
                       }}
-                    ><ToolIcon name="by-cells" />By cells</Button>
-                    <Button
-                      active={polygonOperation === "union"}
-                      disabled={!selectedEditablePolygon}
-                      title="Select one editable polygon, then draw an area to add to it"
-                      onClick={() => toggleProfilePolygonOperation("union")}
-                    ><ToolIcon name="add" />Add</Button>
-                    <Button
-                      active={polygonOperation === "intersection"}
-                      disabled={!selectedEditablePolygon}
-                      title="Select one editable polygon, then draw an area whose overlap should be kept"
-                      onClick={() => toggleProfilePolygonOperation("intersection")}
-                    ><ToolIcon name="intersect" />Intersect</Button>
-                    <Button
-                      active={polygonOperation === "difference"}
-                      disabled={!selectedEditablePolygon}
-                      title="Select one editable polygon, then draw an area to cut out of it"
-                      onClick={() => toggleProfilePolygonOperation("difference")}
-                    ><ToolIcon name="cut" />Cut</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="vertices"
+                      label="Vertices"
+                      shortcut="M"
+                      help="Move, add, or remove the vertices of the selected shape"
                       active={vertexMode === "edit"}
-                      title="Move, add, or remove the vertices of the selected shape (M)"
-                      aria-keyshortcuts="M"
                       onClick={() => toggleVertexMode("edit")}
-                    ><ToolIcon name="vertices" />Vertices</Button>
-                    <Button
+                    />
+                    <ToolButton
+                      icon="vertex"
+                      label="Delete vertex"
+                      help="Select one editable polygon, then click a vertex to remove it"
                       active={vertexMode === "delete"}
                       disabled={!selectedEditablePolygon}
-                      title="Select one editable polygon, then click a vertex to remove it"
                       onClick={() => toggleVertexMode("delete")}
-                    ><ToolIcon name="vertex" />Delete vertex</Button>
+                    />
                   </div>
                 </div>
 
                 <div className="profile-tool-cluster" aria-label="History and deletion tools">
                   <span className="profile-tool-label">Edit</span>
                   <div className="profile-tool-actions">
-                    <Button
+                    <ToolButton
+                      icon="delete"
+                      label="Delete"
+                      shortcut="Delete"
+                      help="Delete the selected biological units or empty regions (Backspace also works)"
                       tone="danger"
                       disabled={editableSelectionCount === 0}
-                      title="Delete the selected biological units or empty regions (Delete or Backspace)"
-                      aria-keyshortcuts="Delete Backspace"
                       onClick={() => {
                         cancelActiveTool();
                         mapEditorRef.current?.deleteSelected();
                       }}
-                    ><ToolIcon name="delete" />Delete</Button>
-                    <Button disabled={!canUndo} title="Undo (Ctrl/Command+Z)" onClick={() => moveThroughHistory("undo")}>
-                      <ToolIcon name="undo" />Undo
-                    </Button>
-                    <Button disabled={!canRedo} title="Redo (Ctrl/Command+Shift+Z)" onClick={() => moveThroughHistory("redo")}>
-                      <ToolIcon name="redo" />Redo
-                    </Button>
+                    />
+                    <ToolButton
+                      icon="undo"
+                      label="Undo"
+                      shortcut="Ctrl+Z"
+                      help="Undo the last edit (Command+Z on a Mac)"
+                      disabled={!canUndo}
+                      onClick={() => moveThroughHistory("undo")}
+                    />
+                    <ToolButton
+                      icon="redo"
+                      label="Redo"
+                      shortcut="Ctrl+Shift+Z"
+                      help="Redo the last undone edit (Command+Shift+Z on a Mac)"
+                      disabled={!canRedo}
+                      onClick={() => moveThroughHistory("redo")}
+                    />
                   </div>
                 </div>
 
                 <div className="profile-tool-cluster" aria-label="Information tools">
                   <span className="profile-tool-label">Info</span>
                   <div className="profile-tool-actions">
-                    <Button
+                    <ToolButton
+                      icon="genes"
+                      label="Top genes"
+                      shortcut="G"
+                      help="List the genes most enriched in the selected shape"
                       disabled={!(
                         selection?.feature.geometry &&
                         ["Polygon", "MultiPolygon"].includes(selection.feature.geometry.type) &&
                         transcriptOverlay?.transcript_enrichment_url
                       )}
-                      title="List the genes most enriched in the selected shape (G)"
-                      aria-keyshortcuts="G"
                       onClick={() => setCellGenesOpen(true)}
-                    ><ToolIcon name="genes" />Top genes</Button>
+                    />
                     <Button
                       className="tool-help-button"
                       title="What each tool does"
@@ -2617,7 +2692,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         setToolHelp([...toolbar?.querySelectorAll<HTMLButtonElement>(".pt-button:not(.tool-help-button)") ?? []].map((button) => ({
                           icon: button.querySelector("svg")?.outerHTML ?? "",
                           name: button.textContent?.trim() ?? "",
-                          description: button.title
+                          description: button.dataset.help ?? button.title,
+                          shortcut: button.getAttribute("aria-keyshortcuts") ?? undefined
                         })));
                       }}
                     ><ToolIcon name="help" />Help</Button>
@@ -2815,7 +2891,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               splitNucleusMode={splitNucleusMode}
               fillEmptyRegionType={fillEmptyRegionType}
               expandToGapMode={expandToGapMode}
-              mergeWithMode={mergeWithMode}
+              combineWithMode={combineWithMode}
               polygonOperation={polygonOperation}
               vertexMode={vertexMode}
               vertexPull={drawingPreferences.vertexPull}
@@ -2910,7 +2986,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </div>
             )}
             {canEditProfile && untypedCount > 0 && !drawMode && !polygonOperation && !splitNucleusMode &&
-              !lassoMode && !fillEmptyRegionType && !expandToGapMode && !mergeWithMode && !vertexMode && (
+              !lassoMode && !fillEmptyRegionType && !expandToGapMode && !combineWithMode && !vertexMode && (
               <div className="map-fab-group">
                 <button
                   type="button"

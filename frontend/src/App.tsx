@@ -2501,6 +2501,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
                     />
                     <ToolButton
+                      icon="autoinclude"
+                      label="Auto-include"
+                      help={`Grow each new or grown cell over nuclei lying at least ${Math.round(drawingPreferences.includeShare * 100)}% inside it, and grow a cell over a new nucleus lying that far inside it`}
+                      active={drawingPreferences.autoInclude}
+                      aria-pressed={drawingPreferences.autoInclude}
+                      onClick={() => setDrawingPreferences((current) => ({ ...current, autoInclude: !current.autoInclude }))}
+                    />
+                    <ToolButton
                       icon="autotrim"
                       label="Auto-trim"
                       shortcut="A"

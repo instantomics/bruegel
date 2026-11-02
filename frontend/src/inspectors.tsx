@@ -360,6 +360,19 @@ export function ProfileInspector({
           />
           <output>{drawing.smoothing ? `${drawing.smoothing} px` : "Off"}</output>
         </label>
+        <label className="profile-drawing-control">
+          <span>Auto-include nuclei lying inside a cell by at least</span>
+          <input
+            type="range"
+            aria-label="Auto-include nuclei lying inside a cell by at least, in percent"
+            min="0.1"
+            max="0.95"
+            step="0.05"
+            value={drawing.includeShare}
+            onChange={(event) => onDrawing({ ...drawing, includeShare: Number(event.target.value) })}
+          />
+          <output>{drawing.autoInclude ? `${Math.round(drawing.includeShare * 100)}%` : "Off"}</output>
+        </label>
         <small>Applied to each new outline. Crossing loops are always removed; distances are screen pixels at the zoom you draw.</small>
       </section>}
     </div>

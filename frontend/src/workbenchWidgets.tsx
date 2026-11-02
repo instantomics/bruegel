@@ -73,6 +73,11 @@ const TOOL_ICONS = {
   pulse: ["M2 10h3l2-5 3 10 3-8 2 3h3"],
   trim: ["M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5"],
   autotrim: ["M3 4h11v11H3Zm7 6h7v7h-7ZM14 2l1 2 2 1-2 1-1 2-1-2-2-1 2-1Z"],
+  autoinclude: [
+    "M2.5 7.5 6 4.5l5 1 2.5 4-1.5 6-5 3-4.5-3.5Z",
+    { d: ellipse(13.5, 12.5, 3.5, 2.8), dashed: true },
+    "M15.5 1.5l.8 1.7 1.7.8-1.7.8-.8 1.7-.8-1.7-1.7-.8 1.7-.8Z"
+  ],
   // Pathfinder-style: the filled part is what remains.
   union: [{ d: "M3 3h9v5h5v9H8v-5H3Z", filled: true }],
   subtract: [{ d: "M3 3h10v5H8v5H3Z", filled: true }, "M8 8h9v9H8Z"],

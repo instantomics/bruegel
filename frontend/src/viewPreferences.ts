@@ -330,10 +330,13 @@ export interface DrawingPreferences {
   smoothing: number;
   // Screen pixels along the outline over which a dragged vertex pulls its neighbours; 0 moves it alone.
   vertexPull: number;
+  // Grow a new or grown cell over nuclei lying at least `includeShare` (0 to 1) inside it.
+  autoInclude: boolean;
+  includeShare: number;
 }
 
 const DRAWING_PREFERENCES_KEY = "bruegel.ui.drawing.v2";
-export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, autoTrim: true, trimWidth: 4, smoothing: 3, vertexPull: 40 };
+export const DEFAULT_DRAWING_PREFERENCES: DrawingPreferences = { freehand: false, autoTrim: true, trimWidth: 4, smoothing: 3, vertexPull: 40, autoInclude: true, includeShare: 0.5 };
 export const MAX_VERTEX_PULL = 200;
 
 function screenDistance(value: unknown, fallback: number, maximum = 20): number {
@@ -348,7 +351,11 @@ export function loadDrawingPreferences(): DrawingPreferences {
       autoTrim: typeof parsed.autoTrim === "boolean" ? parsed.autoTrim : DEFAULT_DRAWING_PREFERENCES.autoTrim,
       trimWidth: screenDistance(parsed.trimWidth, DEFAULT_DRAWING_PREFERENCES.trimWidth),
       smoothing: screenDistance(parsed.smoothing, DEFAULT_DRAWING_PREFERENCES.smoothing),
-      vertexPull: screenDistance(parsed.vertexPull, DEFAULT_DRAWING_PREFERENCES.vertexPull, MAX_VERTEX_PULL)
+      vertexPull: screenDistance(parsed.vertexPull, DEFAULT_DRAWING_PREFERENCES.vertexPull, MAX_VERTEX_PULL),
+      autoInclude: typeof parsed.autoInclude === "boolean" ? parsed.autoInclude : DEFAULT_DRAWING_PREFERENCES.autoInclude,
+      includeShare: typeof parsed.includeShare === "number" && parsed.includeShare >= 0.1 && parsed.includeShare <= 0.95
+        ? parsed.includeShare
+        : DEFAULT_DRAWING_PREFERENCES.includeShare
     };
   } catch { return DEFAULT_DRAWING_PREFERENCES; }
 }

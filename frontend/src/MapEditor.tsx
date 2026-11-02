@@ -797,6 +797,75 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     draw.on(["drawend", "drawabort"], () => { sketchingRef.current = false; });
   }
 
+  /** The share of a nucleus that lies inside a cell, from 0 to 1. */
+  function nucleusShareIn(cell: VectorFeature, nucleus: VectorFeature): number {
+    const cellGeometry = cell.getGeometry();
+    const nucleusGeometry = nucleus.getGeometry();
+    if (!cellGeometry || !nucleusGeometry) return 0;
+    return nucleusCellOverlap(
+      geojsonFormat.writeGeometryObject(cellGeometry) as GeoJsonGeometry,
+      geojsonFormat.writeGeometryObject(nucleusGeometry) as GeoJsonGeometry
+    );
+  }
+
+  function growOver(cell: VectorFeature, nuclei: VectorFeature[]): void {
+    const geometry = cell.getGeometry();
+    const coordinates = geometry ? polygonCoordinates(geometry) : null;
+    const nucleusCoordinates = nuclei.flatMap((nucleus) => {
+      const nucleusGeometry = nucleus.getGeometry();
+      const polygons = nucleusGeometry ? polygonCoordinates(nucleusGeometry) : null;
+      return polygons ? [polygons] : [];
+    });
+    if (!coordinates || nucleusCoordinates.length === 0) return;
+    try {
+      const result = combinePolygonCoordinates(coordinates, nucleusCoordinates, "union");
+      cell.setGeometry(result.length === 1
+        ? new OlPolygon(result[0] as number[][][])
+        : new OlMultiPolygon(result as number[][][][]));
+    } catch {
+      // A cell the clipping library cannot grow is left as it is; Include reports why.
+    }
+  }
+
+  /**
+   * Auto-include: a new or grown cell grows over the nuclei lying at least the chosen share inside
+   * it that are standalone or its own (or those of the cells it absorbed), and a new nucleus is
+   * taken in by the cell it lies most inside, so no nucleus is left sticking out of its cell.
+   */
+  function includeOverlappingNuclei(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[]): void {
+    const { autoInclude, includeShare } = profileDrawingRef.current;
+    const geometry = feature.getGeometry();
+    if (!autoInclude || !geometry) return;
+    const nearby = source.getFeaturesInExtent(geometry.getExtent()) as VectorFeature[];
+    if (feature.get("annotation_kind") === "Cell") {
+      const own = new Set([featureIdentifier(feature), ...absorbedCellIds]);
+      growOver(feature, nearby.filter((nucleus) => {
+        const parent = nucleus.get("parent_cell_id");
+        if (nucleus.get("annotation_kind") !== "Nucleus" || (parent && !own.has(String(parent)))) return false;
+        const share = nucleusShareIn(feature, nucleus);
+        return share >= includeShare && share < 1;
+      }));
+    } else if (feature.get("annotation_kind") === "Nucleus") {
+      const [best] = nearby
+        .filter((cell) => cell.get("annotation_kind") === "Cell")
+        .map((cell) => ({ cell, share: nucleusShareIn(cell, feature) }))
+        .filter(({ share }) => share >= includeShare)
+        .sort((left, right) => right.share - left.share);
+      if (!best || best.share >= 1) return;
+      growOver(best.cell, [feature]);
+      if (profileDrawingRef.current.autoTrim) trimNewBoundary(source, best.cell);
+    }
+  }
+
+  /** The clean-up every new or grown boundary gets: nuclei included, then overlaps trimmed. */
+  function finishBoundary(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[] = []): void {
+    const trim = profileDrawingRef.current.autoTrim;
+    // A nucleus takes its final shape before a cell grows over it; a cell first grows, then stops at its neighbours.
+    if (feature.get("annotation_kind") === "Nucleus" && trim) trimNewBoundary(source, feature);
+    includeOverlappingNuclei(source, feature, absorbedCellIds);
+    if (feature.get("annotation_kind") !== "Nucleus" && trim) trimNewBoundary(source, feature, absorbedCellIds);
+  }
+
   function snapshotProfileSource(groupId: string): void {
     if (groupId !== profileGroupId) return;
     const snapshot = reconcileSnapshotRef.current;
@@ -1140,8 +1209,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       if (operation === "union") {
         const absorbed = operands.filter((operand) => operand.get("annotation_kind") === "Cell");
         for (const operand of absorbed) source.removeFeature(operand);
-        // The grown cell stops at neighbouring boundaries, as a new outline does.
-        if (profileDrawingRef.current.autoTrim) trimNewBoundary(source, subject, absorbed.map(featureIdentifier));
+        // The grown cell is cleaned up as a new outline is.
+        finishBoundary(source, subject, absorbed.map(featureIdentifier));
       }
       focusedFeatureRef.current = subject;
       onOperationErrorRef.current(null);
@@ -2613,7 +2682,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       });
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
-      if (profileOutline && profileDrawingRef.current.autoTrim) trimNewBoundary(source, event.feature);
+      if (profileOutline) finishBoundary(source, event.feature);
       queueMicrotask(() => {
         setSelectedFeatures([event.feature], event.feature);
         emitGroup(groupId);
@@ -2714,10 +2783,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             ? new OlPolygon(result[0] as number[][][])
             : new OlMultiPolygon(result as number[][][][])
         );
-        // An added area stops at neighbouring boundaries, as a new outline does.
-        if (polygonOperation === "union" && groupId === profileGroupId && profileDrawingRef.current.autoTrim) {
-          trimNewBoundary(source, selected);
-        }
+        // A shape grown by an added area is cleaned up as a new outline is.
+        if (polygonOperation === "union" && groupId === profileGroupId) finishBoundary(source, selected);
         emitGroup(groupId, true);
       } catch (error) {
         onOperationErrorRef.current(

@@ -58,11 +58,16 @@ export function emptyRegionTypeChoices(spec: VectorGroupSpec): string[] {
 
 const typeColorCache = new WeakMap<VectorGroupSpec, Map<string, string>>();
 
-/** Named types keep their colour; the others take palette colours no other type in the vocabulary uses. */
 function vocabularyColors(spec: VectorGroupSpec): Map<string, string> {
   const cached = typeColorCache.get(spec);
   if (cached) return cached;
-  const choices = cellTypeChoices(spec);
+  const colors = cellTypeVocabularyColors(cellTypeChoices(spec));
+  typeColorCache.set(spec, colors);
+  return colors;
+}
+
+/** Named types keep their colour; the others take palette colours no other type in the vocabulary uses. */
+export function cellTypeVocabularyColors(choices: string[]): Map<string, string> {
   const colors = new Map<string, string>();
   for (const choice of choices) {
     const named = NAMED_CELL_TYPE_COLORS[choice];
@@ -74,7 +79,6 @@ function vocabularyColors(spec: VectorGroupSpec): Map<string, string> {
   for (const choice of choices.filter((item) => !colors.has(item))) {
     colors.set(choice, free[next++ % free.length]);
   }
-  typeColorCache.set(spec, colors);
   return colors;
 }
 

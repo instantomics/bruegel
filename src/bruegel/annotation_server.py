@@ -127,6 +127,26 @@ class EvaluationViews(ApiModel):
     views: list[EvaluationView]
 
 
+class AnnotationProgress(ApiModel):
+    """How far a cell-and-nucleus field has been annotated, for the project overview."""
+
+    cells: int
+    typed_cells: int
+    nuclei: int
+    nuclei_without_cell: int
+    empty_regions: int
+    type_regions: int
+    # Share of the field's area inside cells or empty regions.
+    area_fraction: float
+    # Cellpose nucleus proposals whose centre lies inside a drawn cell, when proposals exist.
+    proposals: int | None
+    proposals_in_cells: int | None
+    # Cell-type vocabulary in display order, so the overview colours types as the editor does.
+    cell_types: list[str]
+    type_counts: dict[str, int]
+    edited_at: float | None
+
+
 class ProjectSummary(ApiModel):
     project_id: str
     title: str
@@ -136,6 +156,7 @@ class ProjectSummary(ApiModel):
     overlay_count: int
     expression_count: int
     group_count: int
+    progress: AnnotationProgress | None
     href: str
 
 
@@ -1116,6 +1137,97 @@ class FilesystemGroupStore:
             os.close(descriptor)
 
 
+class _ProgressSummaries:
+    """Annotation progress per project, recomputed only when its groups change."""
+
+    def __init__(self, store: FilesystemGroupStore) -> None:
+        self._store = store
+        self._cache: dict[str, tuple[tuple[str, ...], AnnotationProgress]] = {}
+
+    def summarize(self, project: AnnotationProject) -> AnnotationProgress | None:
+        profile = project.config.annotation_profile
+        if profile is None:
+            return None
+        group = _group(project, profile.group_id)
+        current = self._store.current(project, group)
+        proposal_group = (
+            _group(project, profile.nucleus_proposal_group_id)
+            if profile.nucleus_proposal_group_id is not None
+            else None
+        )
+        proposals = (
+            self._store.current(project, proposal_group) if proposal_group is not None else None
+        )
+        key = (current.revision, proposals.revision if proposals is not None else "")
+        cached = self._cache.get(project.project_id)
+        if cached is None or cached[0] != key:
+            cached = (key, _annotation_progress(project, group, current.payload, proposals))
+            self._cache[project.project_id] = cached
+        edited_at = (
+            group.draft_path.stat().st_mtime
+            if group.draft_path is not None and group.draft_path.is_file()
+            else None
+        )
+        return cached[1].model_copy(update={"edited_at": edited_at})
+
+
+def _annotation_progress(
+    project: AnnotationProject,
+    group: ResolvedVectorGroup,
+    payload: dict[str, Any],
+    proposals: _CurrentGroup | None,
+) -> AnnotationProgress:
+    by_kind: dict[str, list[dict[str, Any]]] = {}
+    for feature in payload.get("features", []):
+        kind = str((feature.get("properties") or {}).get("annotation_kind"))
+        by_kind.setdefault(kind, []).append(feature)
+    cells = by_kind.get("Cell", [])
+    nuclei = by_kind.get("Nucleus", [])
+    empty = by_kind.get("Empty", [])
+    type_counts: dict[str, int] = {}
+    for cell in cells:
+        cell_type = cell["properties"].get("cell_type")
+        if cell_type is not None:
+            type_counts[str(cell_type)] = type_counts.get(str(cell_type), 0) + 1
+    cell_area = union_all([shape(feature["geometry"]) for feature in cells])
+    covered = union_all([cell_area, *(shape(feature["geometry"]) for feature in empty)])
+    xmin, ymin, xmax, ymax = project.config.coordinate_extent
+    field_area = (xmax - xmin) * (ymax - ymin)
+    proposal_count = proposals_in_cells = None
+    if proposals is not None:
+        centres = [
+            shape(feature["geometry"]).representative_point()
+            for feature in proposals.payload.get("features", [])
+        ]
+        proposal_count = len(centres)
+        proposals_in_cells = (
+            int(intersects_xy(cell_area, [(point.x, point.y) for point in centres]).sum())
+            if centres
+            else 0
+        )
+    cell_type_field = next(
+        (field for field in group.config.fields if field.name == "cell_type"), None
+    )
+    return AnnotationProgress(
+        cells=len(cells),
+        typed_cells=sum(type_counts.values()),
+        nuclei=len(nuclei),
+        nuclei_without_cell=sum(
+            1 for item in nuclei if not item["properties"].get("parent_cell_id")
+        ),
+        empty_regions=len(empty),
+        type_regions=len(by_kind.get("Type region", [])),
+        area_fraction=min(1.0, covered.area / field_area) if field_area > 0 else 0.0,
+        proposals=proposal_count,
+        proposals_in_cells=proposals_in_cells,
+        cell_types=[str(choice) for choice in (cell_type_field.choices or [])]
+        if cell_type_field is not None
+        else [],
+        type_counts=type_counts,
+        edited_at=None,
+    )
+
+
 def _file_stamp(path: Path) -> tuple[int, ...]:
     status = path.stat()
     return (status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
@@ -1147,6 +1259,7 @@ def create_annotation_app(
         catalog = discover_annotation_projects(list(roots or []))
     csrf_token = secrets.token_urlsafe(32)
     store = FilesystemGroupStore()
+    progress = _ProgressSummaries(store)
     overlay_cache: OrderedDict[
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
     ] = OrderedDict()
@@ -1296,6 +1409,7 @@ def create_annotation_app(
                 overlay_count=len(project.overlays),
                 expression_count=len(project.expressions),
                 group_count=len(project.groups),
+                progress=progress.summarize(project),
                 href=f"{normalized_prefix}/annotations/{project.project_id}/",
             )
             for project in catalog

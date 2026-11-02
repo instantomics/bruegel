@@ -12,7 +12,8 @@ import {
   type ProjectManagementLibrary,
   type ProjectManagementUpdate
 } from "./projectManagement";
-import type { ProjectIndex, ProjectSummary } from "./types";
+import { cellTypeVocabularyColors } from "./displayColors";
+import type { AnnotationProgress, ProjectIndex, ProjectSummary } from "./types";
 import { Badge, Button, Notice } from "./ui";
 import { organizeProjects, reconcileProjectAssignments, type OrganizationChange } from "./projectMetadataSemantics";
 import "./projectManagement.css";
@@ -49,6 +50,27 @@ function labelValueText(value: ProjectLabelValue): string {
   if (Array.isArray(value)) return value.join(", ");
   if (typeof value === "boolean") return value ? "Yes" : "No";
   return String(value);
+}
+
+/** Share of Cellpose nuclei inside a drawn cell, or of the field inside cells when there are no proposals. */
+function completeness(progress: AnnotationProgress | null): number | null {
+  if (!progress) return null;
+  if (progress.proposals) return (progress.proposals_in_cells ?? 0) / progress.proposals;
+  return progress.area_fraction;
+}
+
+function percent(value: number): string {
+  return `${Math.round(value * 100)}%`;
+}
+
+const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+
+function editedText(seconds: number | null): string {
+  if (seconds === null) return "–";
+  const minutes = (seconds * 1000 - Date.now()) / 60000;
+  if (minutes > -60) return relativeTime.format(Math.round(minutes), "minute");
+  if (minutes > -60 * 24) return relativeTime.format(Math.round(minutes / 60), "hour");
+  return relativeTime.format(Math.round(minutes / (60 * 24)), "day");
 }
 
 function defaultLabelFilter(definition: LabelDefinition | undefined): string {
@@ -160,7 +182,11 @@ export function ProjectDashboard() {
         project.dataset_id ?? "",
         ...metadataText
       ].some((value) => value.toLocaleLowerCase().includes(query));
-    }).sort((a, b) => (sortBy === "id" ? a.project_id.localeCompare(b.project_id) : a.title.localeCompare(b.title)));
+    }).sort((a, b) => sortBy === "progress"
+      ? (completeness(b.progress) ?? -1) - (completeness(a.progress) ?? -1)
+      : sortBy === "edited"
+        ? (b.progress?.edited_at ?? 0) - (a.progress?.edited_at ?? 0)
+        : a.title.localeCompare(b.title));
   }, [collectionFilter, labelFilterId, labelFilterValue, library, projects, search, selectedLabel, sortBy]);
 
   useEffect(() => {
@@ -253,7 +279,6 @@ export function ProjectDashboard() {
               <h1 id="projects-heading">Fields</h1>
               {ready && <Badge>{visibleProjects.length} of {projects.length}</Badge>}
             </div>
-            <p>Organize projects in shared collections and apply consistent typed labels.</p>
           </div>
           {ready && (
             <Button onClick={() => setManagingDefinitions(true)}>Manage collections &amp; labels</Button>
@@ -296,12 +321,7 @@ export function ProjectDashboard() {
             </nav>
             <div className="pm-folder-content">
             <div className="pm-breadcrumb"><button onClick={() => openCollection("")}>All fields</button>{collectionFilter && <><span>/</span><strong>{activeCollection?.name ?? (collectionFilter === "__unassigned__" ? "Unfiled" : "Unknown collection")}</strong></>}</div>
-            {!collectionFilter && !search && !labelFilterId && library.collections.length > 0 && <div className="pm-folder-grid">
-              {library.collections.map((collection) => <button key={collection.id} onClick={() => openCollection(collection.id)}>
-                <FolderIcon color={collection.color} /><strong>{collection.name}</strong>
-                <span>{projects.filter((p) => library.assignments[p.project_id]?.collection_ids.includes(collection.id)).length} fields</span>
-              </button>)}
-            </div>}
+            <CollectionSummary projects={visibleProjects} />
             <div className="pm-filters" aria-label="Project filters">
               <label className="pm-search-field">
                 <span>Search</span>
@@ -341,11 +361,11 @@ export function ProjectDashboard() {
                 <option value="">No grouping</option>
                 {library.label_definitions.map((label) => <option key={label.id} value={label.id}>{label.name}</option>)}
               </select></label>
-              <label><span>Sort by</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value)}><option value="title">Title</option><option value="id">Field ID</option></select></label>
+              <label><span>Sort by</span><select value={sortBy} onChange={(event) => setSortBy(event.target.value)}><option value="title">Title</option><option value="progress">Nuclei covered</option><option value="edited">Last edited</option></select></label>
             </div>
             <div className="pm-selection-bar">
               <label><input type="checkbox" aria-label="Select all visible fields" checked={visibleProjects.length > 0 && visibleProjects.every((p) => selectedIds.has(p.project_id))} onChange={(event) => setSelectedIds(new Set(event.target.checked ? visibleProjects.map((p) => p.project_id) : []))} /> Select all</label>
-              <span>{selectedIds.size ? `${selectedIds.size} selected` : `${visibleProjects.length} fields`}</span>
+              {selectedIds.size > 0 && <span>{selectedIds.size} selected</span>}
               {selectedIds.size > 0 && <><Button onClick={() => { setSaveError(null); setOrganizing(true); }}>Organize selected…</Button><Button onClick={() => setSelectedIds(new Set())}>Clear selection</Button></>}
               {(search || labelFilterId) && <Button onClick={() => { setSearch(""); setLabelFilterId(""); setLabelFilterValue(""); }}>Clear filters</Button>}
             </div>
@@ -365,12 +385,18 @@ export function ProjectDashboard() {
             <div className="pm-project-list">
               {projectGroups.map(([heading, items]) => <section key={heading}>
                 {groupByLabel && <h3 className="pm-group-heading">{heading} <Badge>{items.length}</Badge></h3>}
+                {items.length > 0 && <div className="pm-project-columns" aria-hidden="true">
+                  <span /><span>Field</span>
+                  <span title="Share of Cellpose nuclei that lie inside a drawn cell (or share of the field inside cells when a field has no Cellpose proposals)">Nuclei covered</span>
+                  <span>Cells</span><span>Typed</span><span>Nuclei</span><span>Cell types</span><span>Edited</span><span />
+                </div>}
                 {items.map((project) => (
                 <ProjectRow
                   key={project.project_id}
                   project={project}
                   assignment={library.assignments[project.project_id] ?? EMPTY_ASSIGNMENT}
-                  collections={library.collections}
+                  collections={library.collections.filter((item) => item.id !== collectionFilter)}
+                  titlePrefix={activeCollection ? `${activeCollection.name} - ` : ""}
                   labels={library.label_definitions}
                   selected={selectedIds.has(project.project_id)}
                   onSelect={(checked) => setSelectedIds((current) => {
@@ -552,10 +578,36 @@ function LabelFilter({
   );
 }
 
+function CollectionSummary({ projects }: { projects: ManagedProject[] }) {
+  const tracked = projects.filter((project) => project.progress);
+  if (!tracked.length) return null;
+  const started = tracked.filter((project) => project.progress!.cells > 0).length;
+  const cells = tracked.reduce((total, project) => total + project.progress!.cells, 0);
+  const typed = tracked.reduce((total, project) => total + project.progress!.typed_cells, 0);
+  return <p className="pm-collection-summary">
+    <strong>{started}</strong> of {tracked.length} fields started · <strong>{cells.toLocaleString()}</strong> cells
+    {cells > typed && <> · <strong>{(cells - typed).toLocaleString()}</strong> untyped</>}
+  </p>;
+}
+
+function TypeComposition({ progress }: { progress: AnnotationProgress }) {
+  const colors = cellTypeVocabularyColors(progress.cell_types);
+  const counts = Object.entries(progress.type_counts).sort(([, a], [, b]) => b - a);
+  if (!counts.length) return <span className="pm-muted-cell">–</span>;
+  const summary = counts.map(([type, count]) => `${type}: ${count}`).join("\n");
+  return <span className="pm-composition" title={summary}>
+    <span className="pm-composition-bar">
+      {counts.map(([type, count]) => <i key={type} style={{ flexGrow: count, backgroundColor: colors.get(type) ?? "#8a929c" }} />)}
+    </span>
+    <span>{counts.length}</span>
+  </span>;
+}
+
 function ProjectRow({
   project,
   assignment,
   collections,
+  titlePrefix,
   labels,
   onEdit,
   selected, onSelect, onCollection, onLabel
@@ -563,6 +615,7 @@ function ProjectRow({
   project: ManagedProject;
   assignment: ProjectAssignment;
   collections: CollectionDefinition[];
+  titlePrefix: string;
   labels: LabelDefinition[];
   onEdit: () => void;
   selected: boolean;
@@ -572,28 +625,22 @@ function ProjectRow({
 }) {
   const collectionMap = new Map(collections.map((item) => [item.id, item]));
   const labelMap = new Map(labels.map((item) => [item.id, item]));
+  const progress = project.progress;
+  const done = completeness(progress);
+  const title = titlePrefix && project.title.startsWith(titlePrefix) ? project.title.slice(titlePrefix.length) : project.title;
+  const coverageTitle = progress?.proposals
+    ? `${progress.proposals_in_cells} of ${progress.proposals} Cellpose nuclei lie inside a drawn cell`
+    : "Share of the field inside drawn cells or empty regions";
   return (
     <article className={`pm-project-row ${selected ? "pm-selected" : ""}`}>
       <input type="checkbox" checked={selected} aria-label={`Select ${project.title}`} onChange={(event) => onSelect(event.target.checked)} />
       <div className="pm-project-main">
-        <a href={project.href}>{project.title}</a>
-        <span>{project.description || "No description"}</span>
-        <div className="pm-identity">
-          <code>{project.project_id}</code>
-          {project.dataset_id && <span>Dataset: {project.dataset_id}</span>}
-        </div>
-      </div>
-      <div className="pm-project-metadata">
+        <a href={project.href} title={project.title}>{title}</a>
         <div className="pm-badges">
           {assignment.collection_ids.map((id) => {
             const collection = collectionMap.get(id);
             return collection ? (
-              <button
-                onClick={() => onCollection(id)}
-                className="pm-collection-badge"
-                style={{ borderColor: collection.color ?? undefined }}
-                key={id}
-              >
+              <button onClick={() => onCollection(id)} className="pm-collection-badge" key={id}>
                 {collection.color && <i style={{ backgroundColor: collection.color }} />}
                 {collection.name}
               </button>
@@ -605,21 +652,27 @@ function ProjectRow({
               <button className="pm-label-badge" key={id} onClick={() => onLabel(id, value)}>{definition.name}: {labelValueText(value)}</button>
             ) : null;
           })}
-          {assignment.collection_ids.length === 0 && Object.keys(assignment.labels).length === 0 && (
-            <span className="pm-no-metadata">No project metadata</span>
-          )}
-        </div>
-        <div className="pm-project-stats">
-          <span>{project.group_count} {project.group_count === 1 ? "annotation group" : "annotation groups"}</span>
-          <Badge tone={project.raster_available ? "success" : "warning"}>
-            {project.raster_available ? "Raster ready" : "Raster unavailable"}
-          </Badge>
         </div>
       </div>
-      <div className="pm-project-actions">
-        <Button onClick={onEdit}>Collections &amp; labels</Button>
-        <a href={project.href}>Open project</a>
-      </div>
+      {!progress || done === null ? <span className="pm-no-progress">No cell annotation profile</span>
+        : progress.cells === 0 && progress.nuclei === 0 ? <span className="pm-no-progress">Not started</span> : <>
+        <span className="pm-coverage" title={coverageTitle}>
+          <span className="pm-coverage-bar"><i style={{ width: percent(done) }} /></span>
+          <span>{progress.proposals ? percent(done) : `${percent(done)} area`}</span>
+        </span>
+        <span className="pm-number">{progress.cells || "–"}</span>
+        <span className={`pm-number ${progress.typed_cells < progress.cells ? "pm-attention" : ""}`}
+          title={`${progress.typed_cells} of ${progress.cells} cells have a type`}>
+          {progress.cells ? percent(progress.typed_cells / progress.cells) : "–"}
+        </span>
+        <span className="pm-number" title={`${progress.nuclei_without_cell} nuclei are not inside a drawn cell`}>
+          {progress.nuclei || "–"}
+          {progress.nuclei_without_cell > 0 && <small>{progress.nuclei_without_cell} without cell</small>}
+        </span>
+        <TypeComposition progress={progress} />
+        <span className="pm-muted-cell">{editedText(progress.edited_at)}</span>
+      </>}
+      <Button className="pm-row-edit" aria-label={`Collections and labels for ${project.title}`} title="Collections and labels" onClick={onEdit}>Labels</Button>
     </article>
   );
 }

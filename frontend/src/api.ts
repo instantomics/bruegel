@@ -65,14 +65,7 @@ async function readResponse<T>(response: Response): Promise<T> {
 
 export function getProjects(): Promise<ProjectIndex> {
   return fetch(publicUrl("/api/v1/annotations"), { headers: { Accept: "application/json" } })
-    .then(readResponse<ProjectIndex>)
-    .then((result) => ({
-      ...result,
-      projects: result.projects.map((project) => ({
-        ...project,
-        raster_available: project.raster_available ?? (project.raster_count ?? 0) > 0
-      }))
-    }));
+    .then(readResponse<ProjectIndex>);
 }
 
 export function getProject(projectId: string): Promise<ProjectDetail> {

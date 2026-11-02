@@ -4,15 +4,28 @@ import type { DepthAxis, DepthRange } from "./depth";
 export type JsonPrimitive = string | number | boolean | null;
 export type AnnotationValue = JsonPrimitive | JsonPrimitive[];
 
+export interface AnnotationProgress {
+  cells: number;
+  typed_cells: number;
+  nuclei: number;
+  nuclei_without_cell: number;
+  empty_regions: number;
+  type_regions: number;
+  area_fraction: number;
+  proposals: number | null;
+  proposals_in_cells: number | null;
+  cell_types: string[];
+  type_counts: Record<string, number>;
+  edited_at: number | null;
+}
+
 export interface ProjectSummary {
   project_id: string;
   dataset_id: string;
   title: string;
   description: string;
-  raster_available: boolean;
-  raster_count?: number;
-  overlay_count?: number;
   group_count: number;
+  progress: AnnotationProgress | null;
   href: string;
 }
 

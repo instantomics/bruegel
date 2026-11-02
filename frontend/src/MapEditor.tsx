@@ -42,7 +42,7 @@ ringPullWeights,
 splitPolygonCoordinates
 } from "./geometryOperations";
 import { categoryEntries } from "./overlaySemantics";
-import { MIN_NUCLEUS_CELL_OVERLAP,nucleusCellOverlap } from "./profileSemantics";
+import { MIN_NUCLEUS_CELL_OVERLAP,geometryArea,nucleusCellOverlap } from "./profileSemantics";
 import { cellDensityColor } from "./cellViewSemantics";
 import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
@@ -1500,21 +1500,53 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         !(subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) &&
         !(subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
       );
-      if (overlaps.length === 0) {
-        onOperationErrorRef.current("This boundary does not overlap another editable cell, nucleus, or empty region.");
-        return;
-      }
+      // A nucleus belongs inside its cell: trimming a nucleus also cuts off what sticks out of its
+      // cell, and trimming a cell does so for its own nuclei, even where nothing else lies.
+      const parentCell = subjectKind === "Nucleus" && parentCellId
+        ? source.getFeatures().find((feature) => feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
+        : undefined;
+      const parentGeometry = parentCell?.getGeometry();
+      const parentCoordinates = parentGeometry ? polygonCoordinates(parentGeometry) : null;
+      const area = (coordinates: polygonClipping.MultiPolygon) =>
+        geometryArea({ type: "MultiPolygon", coordinates: coordinates as number[][][][] });
+      // Clipping slightly reshapes edges it does not cut; only a real loss of area counts as trimmed.
+      const shrank = (before: polygonClipping.MultiPolygon, after: polygonClipping.MultiPolygon) =>
+        area(after) < area(before) * (1 - 1e-6);
+      const asGeometry = (coordinates: polygonClipping.MultiPolygon) => coordinates.length === 1
+        ? new OlPolygon(coordinates[0] as number[][][])
+        : new OlMultiPolygon(coordinates as number[][][][]);
       try {
-        const result = combinePolygonCoordinates(subjectCoordinates, overlaps, "difference");
-        if (result.length === 0) {
+        let trimmed = subjectCoordinates;
+        if (overlaps.length > 0) trimmed = combinePolygonCoordinates(trimmed, overlaps, "difference");
+        if (parentCoordinates) trimmed = clipPolygons("intersection", trimmed, parentCoordinates);
+        if (trimmed.length === 0) {
           onOperationErrorRef.current("Removing all overlaps would erase the focused boundary.");
           return;
         }
-        subject.setGeometry(
-          result.length === 1
-            ? new OlPolygon(result[0] as number[][][])
-            : new OlMultiPolygon(result as number[][][][])
-        );
+        let changed = false;
+        if (shrank(subjectCoordinates, trimmed)) {
+          subject.setGeometry(asGeometry(trimmed));
+          changed = true;
+        }
+        if (subjectKind === "Cell") {
+          for (const nucleus of source.getFeatures()) {
+            if (nucleus.get("annotation_kind") !== "Nucleus" || String(nucleus.get("parent_cell_id") ?? "") !== subjectId) continue;
+            const nucleusGeometry = nucleus.getGeometry();
+            const nucleusCoordinates = nucleusGeometry ? polygonCoordinates(nucleusGeometry) : null;
+            if (!nucleusCoordinates) continue;
+            const inside = clipPolygons("intersection", nucleusCoordinates, trimmed);
+            if (inside.length > 0 && shrank(nucleusCoordinates, inside)) {
+              nucleus.setGeometry(asGeometry(inside));
+              changed = true;
+            }
+          }
+        }
+        if (!changed) {
+          onOperationErrorRef.current(subjectKind === "Empty"
+            ? "This empty region does not overlap another editable cell, nucleus, or empty region."
+            : "Nothing to trim: this boundary overlaps no other editable cell, nucleus, or empty region, and no nucleus sticks out of its cell.");
+          return;
+        }
         focusedFeatureRef.current = subject;
         onOperationErrorRef.current(null);
         emitGroup(profileGroupId, true);

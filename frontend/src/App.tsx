@@ -2639,7 +2639,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       icon="trim"
                       label="Trim"
                       shortcut="X"
-                      help="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries"
+                      help="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries; a nucleus, or a cell's own nuclei, is also cut back to lie inside its cell"
                       disabled={!canRemoveFocusedOverlaps}
                       onClick={() => {
                         cancelActiveTool();

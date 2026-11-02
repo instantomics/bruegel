@@ -92,6 +92,7 @@ interface MapEditorProps {
   splitNucleusMode: boolean;
   fillEmptyRegionType: string | null;
   expandToGapMode: boolean;
+  mergeWithMode: boolean;
   polygonOperation: PolygonOperation | null;
   vertexMode: "edit" | "delete" | null;
   // Screen pixels along the outline over which a dragged vertex pulls its neighbours.
@@ -481,6 +482,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     splitNucleusMode,
     fillEmptyRegionType,
     expandToGapMode,
+    mergeWithMode,
     polygonOperation,
     vertexMode,
     vertexPull,
@@ -1039,6 +1041,51 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     emitGroup(profileGroupId);
   }
 
+  /**
+   * The cell absorbs the operand cells, keeping its identity and type, and grows over operand
+   * standalone nuclei, which stay nuclei and become its own; or it has them all cut away.
+   */
+  function combineIntoCell(subject: VectorFeature, operands: VectorFeature[], operation: "union" | "difference"): void {
+    const groupId = String(subject.get("_bruegel_group") ?? "");
+    const source = sourcesRef.current.get(groupId);
+    if (!source) return;
+    const subjectGeometry = subject.getGeometry();
+    const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
+    const operandCoordinates = operands.flatMap((feature) => {
+      const geometry = feature.getGeometry();
+      const coordinates = geometry ? polygonCoordinates(geometry) : null;
+      return coordinates ? [coordinates] : [];
+    });
+    if (!subjectCoordinates || operandCoordinates.length !== operands.length) {
+      onOperationErrorRef.current("All cells and nuclei to combine must have polygon geometry.");
+      return;
+    }
+    try {
+      const result = combinePolygonCoordinates(subjectCoordinates, operandCoordinates, operation);
+      if (result.length === 0) {
+        onOperationErrorRef.current("Subtracting those shapes would remove the focused cell completely.");
+        return;
+      }
+      subject.setGeometry(
+        result.length === 1
+          ? new OlPolygon(result[0] as number[][][])
+          : new OlMultiPolygon(result as number[][][][])
+      );
+      if (operation === "union") {
+        for (const operand of operands) {
+          if (operand.get("annotation_kind") === "Cell") source.removeFeature(operand);
+        }
+      }
+      focusedFeatureRef.current = subject;
+      onOperationErrorRef.current(null);
+      emitGroup(groupId, true);
+    } catch (error) {
+      onOperationErrorRef.current(
+        error instanceof Error ? error.message : "The selected cell operation failed."
+      );
+    }
+  }
+
   function focusedProfileCell(): VectorFeature | null {
     if (!profileGroupId) return null;
     const source = sourcesRef.current.get(profileGroupId);
@@ -1086,8 +1133,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     },
     combineSelectedCells(operation) {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
-      const source = sourcesRef.current.get(profileGroupId);
-      if (!source) return;
       const selected = [...new Set(selectedFeatures().filter((feature) =>
         feature.get("_bruegel_group") === profileGroupId
       ))];
@@ -1104,41 +1149,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         onOperationErrorRef.current("Select a cell and at least one other cell or standalone nucleus.");
         return;
       }
-      const subjectGeometry = subject.getGeometry();
-      const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
-      const operandCoordinates = operands.flatMap((feature) => {
-        const geometry = feature.getGeometry();
-        const coordinates = geometry ? polygonCoordinates(geometry) : null;
-        return coordinates ? [coordinates] : [];
-      });
-      if (!subjectCoordinates || operandCoordinates.length !== operands.length) {
-        onOperationErrorRef.current("All selected cells and nuclei must have polygon geometry.");
-        return;
-      }
-      try {
-        const result = combinePolygonCoordinates(subjectCoordinates, operandCoordinates, operation);
-        if (result.length === 0) {
-          onOperationErrorRef.current("Subtracting those shapes would remove the focused cell completely.");
-          return;
-        }
-        subject.setGeometry(
-          result.length === 1
-            ? new OlPolygon(result[0] as number[][][])
-            : new OlMultiPolygon(result as number[][][][])
-        );
-        if (operation === "union") {
-          for (const operand of operands) {
-            if (operand.get("annotation_kind") === "Cell") source.removeFeature(operand);
-          }
-        }
-        focusedFeatureRef.current = subject;
-        onOperationErrorRef.current(null);
-        emitGroup(profileGroupId, true);
-      } catch (error) {
-        onOperationErrorRef.current(
-          error instanceof Error ? error.message : "The selected cell operation failed."
-        );
-      }
+      combineIntoCell(subject, operands, operation);
     },
     splitFocusedNucleusByCells() {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
@@ -2778,6 +2789,43 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       select?.setActive(true);
     };
   }, [expandToGapMode, lockedGroupIdsKey]);
+
+  // Each click merges the cell or standalone nucleus under it into the focused cell straight away.
+  useEffect(() => {
+    const map = mapRef.current;
+    const groupId = profileGroupId;
+    if (!map || !groupId || !mergeWithMode || !groupIsEditable(groupId)) return;
+    const select = selectRef.current;
+    select?.setActive(false);
+    onOperationErrorRef.current(null);
+
+    function mergeAt(event: { pixel: number[] }): void {
+      const subject = focusedProfileCell();
+      if (!subject) {
+        onOperationErrorRef.current("Select the cell to merge into first.");
+        return;
+      }
+      const hits: VectorFeature[] = [];
+      map!.forEachFeatureAtPixel(event.pixel, (feature) => {
+        hits.push(feature as VectorFeature);
+      }, { layerFilter: (layer) => layer.get("bruegelGroupId") === groupId, hitTolerance: 2 });
+      // A standalone nucleus lies on top of whatever cell it sits in, so it wins the click.
+      const operand =
+        hits.find((feature) => feature.get("annotation_kind") === "Nucleus" && !feature.get("parent_cell_id")) ??
+        hits.find((feature) => feature.get("annotation_kind") === "Cell" && feature !== subject);
+      if (!operand) {
+        onOperationErrorRef.current("Click another cell or a standalone nucleus to merge it into the focused cell.");
+        return;
+      }
+      combineIntoCell(subject, [operand], "union");
+    }
+
+    map.on("singleclick", mergeAt);
+    return () => {
+      map.un("singleclick", mergeAt);
+      select?.setActive(true);
+    };
+  }, [mergeWithMode, lockedGroupIdsKey]);
 
   useEffect(() => {
     const map = mapRef.current;

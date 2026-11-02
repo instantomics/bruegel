@@ -45,13 +45,27 @@ export function RestartButton({
   );
 }
 
-export function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "empty" | "region" | "fill" | "focus" | "include" | "expand" | "lasso" | "freehand" | "pulse" | "trim" | "autotrim" | "union" | "subtract" | "split" | "undo" | "redo" | "vertex" | "vertices" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
-  if (name === "cell" || name === "nucleus") {
+const CELL_OUTLINE = "M3 5.5 7 2l6 1 4 5-2 7-6 3-6-4Z";
+
+export function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus" | "from-nucleus" | "by-cells" | "empty" | "region" | "zone" | "fill" | "focus" | "include" | "expand" | "lasso" | "freehand" | "pulse" | "trim" | "autotrim" | "union" | "merge-with" | "subtract" | "split" | "undo" | "redo" | "vertex" | "vertices" | "delete" | "grow-to" | "add" | "cut" | "intersect" | "apply" | "genes" | "help" | "next" }) {
+  // Icons that combine a cell outline with a dashed nucleus.
+  if (name === "cell" || name === "nucleus" || name === "from-nucleus" || name === "by-cells" || name === "include") {
     return (
-      <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true">
-        {name === "cell"
-          ? <path d="M3 5.5 7 2l6 1 4 5-2 7-6 3-6-4Z" fill="none" stroke="currentColor" strokeWidth="1.7" />
-          : <ellipse cx="10" cy="10" rx="6" ry="5" fill="none" stroke="currentColor" strokeWidth="1.7" strokeDasharray="3 2" />}
+      <svg className="tool-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+        {name === "cell" && <path d={CELL_OUTLINE} />}
+        {name === "nucleus" && <ellipse cx="10" cy="10" rx="6" ry="5" strokeDasharray="3 2" />}
+        {name === "from-nucleus" && <>
+          <path d={CELL_OUTLINE} />
+          <ellipse cx="9.5" cy="10" rx="3" ry="2.5" strokeDasharray="2 1.5" />
+        </>}
+        {name === "include" && <>
+          <path d="M2.5 6 6 3l5 1 2.5 4-1.5 6-5 3-4.5-3.5Z" />
+          <ellipse cx="14" cy="11" rx="4" ry="3.2" strokeDasharray="2 1.5" />
+        </>}
+        {name === "by-cells" && <>
+          <ellipse cx="10" cy="10" rx="7.5" ry="5" strokeDasharray="3 2" />
+          <path d="M10 1.5c-1.5 4 1.5 7 0 17" />
+        </>}
       </svg>
     );
   }
@@ -60,17 +74,18 @@ export function ToolIcon({ name }: { name: "select" | "bulk" | "cell" | "nucleus
     bulk: "M3.5 3.5h8v8h-8Zm5 5h8v8h-8Z",
     empty: "M4 5.5 8 2l6 1 3 5-2 7-6 3-6-4Zm3 2 6 6m0-6-6 6",
     region: "M3 4h14v12H3Zm1 7 6-6m-3 10 8-8m-4 8 5-5",
+    zone: "M2.5 6c3-2.5 5 1 8-.5s4-2.5 7-1M2.5 10.5c3-2.5 5 1 8-.5s4-2.5 7-1M2.5 15c3-2.5 5 1 8-.5s4-2.5 7-1",
     fill: "M4 15h12M6 12l4-9 4 9Zm2-3h4",
     focus: "M3 6V3h3m8 0h3v3m0 8v3h-3M6 17H3v-3m3-4h8",
-    include: "M3 6h8v8H3Zm7 2h7v7h-7Zm3.5 1.5v4m-2-2h4",
     expand: "M7 7 3 3m0 0v4m0-4h4m6 4 4-4m0 0v4m0-4h-4M7 13l-4 4m0 0v-4m0 4h4m6-4 4 4m0 0v-4m0 4h-4",
     freehand: "M3 15c1.5-3 3-8.5 5.5-8.5S9.5 13 12 13s2.5-8 5-8",
     lasso: "M15.5 13.5c2-1.5 2-5-1-7-3.5-2.5-9-1-10.5 2-1.5 3 2 5.5 6 5.5 3 0 5-1 5.5-2.5M15.5 13.5c-1 1-3 .5-3.5-.5-.5-1 1-2 2.5-1.5 1 .3 1.5 1.2 1 2Z",
     pulse: "M2 10h3l2-5 3 10 3-8 2 3h3",
     trim: "M3 4h11v11H3Zm7 6h7v7h-7Zm-5 7L17 5",
     autotrim: "M3 4h11v11H3Zm7 6h7v7h-7ZM14 2l1 2 2 1-2 1-1 2-1-2-2-1 2-1Z",
-    union: "M3 5h9v9H3Zm5 1h9v9H8Z",
-    subtract: "M3 5h10v10H3Zm5 3h9v9H8Z",
+    union: "M3 4h9v4h5v8H8v-4H3Z",
+    "merge-with": "M2.5 5.5h8v9h-8ZM18 10h-5m2-2.5L12.5 10l2.5 2.5",
+    subtract: "M3 4h11v5H9v5H3Zm9 11h5",
     split: "M5 3c5 1 5 13 10 14M3 10h14",
     undo: "M8 5 3.5 9 8 13M4 9h7c3 0 5 1.5 5 5",
     redo: "M12 5 16.5 9 12 13M16 9H9c-3 0-5 1.5-5 5",

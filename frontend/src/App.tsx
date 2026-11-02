@@ -189,6 +189,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [emptyRegionType, setEmptyRegionType] = useState<string | null>(null);
   const [fillEmptyRegionType, setFillEmptyRegionType] = useState<string | null>(null);
   const [expandToGapMode, setExpandToGapMode] = useState(false);
+  const [mergeWithMode, setMergeWithMode] = useState(false);
   const [vertexMode, setVertexMode] = useState<"edit" | "delete" | null>(null);
   const [bulkSelectMode, setBulkSelectMode] = useState(false);
   const [operationError, setOperationError] = useState<string | null>(null);
@@ -316,6 +317,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setEmptyRegionType(profileGroup ? emptyRegionTypeChoices(profileGroup)[0] ?? null : null);
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
+        setMergeWithMode(false);
         setExpressionViewStates(initialExpressionViewStates(detail));
         setAnnotationOverlayStates(restoredOverlayStates);
         setExplorationOverlayStates(restoredExplorationStates);
@@ -1027,6 +1029,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setSplitNucleusMode(false);
       setFillEmptyRegionType(null);
       setExpandToGapMode(false);
+      setMergeWithMode(false);
       setVertexMode(null);
       setOperationError(null);
       return;
@@ -1060,7 +1063,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           setTypeCommand(null);
           return;
         }
-        if (drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || expandToGapMode || vertexMode || annotationMode || bulkSelectMode) {
+        if (drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || expandToGapMode || mergeWithMode || vertexMode || annotationMode || bulkSelectMode) {
           cancelActiveTool();
           return;
         }
@@ -1181,6 +1184,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setSplitNucleusMode(false);
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
+        setMergeWithMode(false);
         setVertexMode(null);
         setOperationError(null);
         mapEditorRef.current?.removeFocusedOverlaps();
@@ -1251,6 +1255,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         toggleVertexMode("edit");
         return;
       }
+      if (key === "u" && isProfile && (mergeWithMode || canMergeWith)) {
+        event.preventDefault();
+        toggleMergeWithMode();
+        return;
+      }
       if (key === "l" && selections.length > 0) {
         event.preventDefault();
         mapEditorRef.current?.zoomToSelected();
@@ -1294,13 +1303,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setSplitNucleusMode(false);
       setFillEmptyRegionType(null);
       setExpandToGapMode(false);
+      setMergeWithMode(false);
       setVertexMode(null);
       setOperationError(null);
       updateLayer(`group:${active.spec.group_id}`, { visible: true });
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
+  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, mergeWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection, diagnostics?: AnnotationDiagnostic[]): void {
     const existing = documentsRef.current;
@@ -1454,6 +1464,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setAnnotationMode(null);
     setPolygonOperation(null);
     setExpandToGapMode(false);
+    setMergeWithMode(false);
     setVertexMode(null);
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
@@ -1489,6 +1500,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
     setExpandToGapMode(false);
+    setMergeWithMode(false);
     setVertexMode(null);
     mapEditorRef.current?.selectFeature(document.spec.group_id, nextId);
   }
@@ -1795,6 +1807,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     onlySelectedProfileCellId &&
     selectedProfileNucleusCount > 0
   );
+  const canMergeWith = Boolean(canEditProfile && focusedProfileCellId);
   const canExpandFocusedCell = Boolean(
     canEditProfile &&
     focusedProfileCellId
@@ -1862,6 +1875,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path, then apply the split with ✓."
     : expandToGapMode
       ? "Click an enclosed gap touching the focused cell to expand the cell into it."
+    : mergeWithMode
+      ? "Click cells or standalone nuclei to merge each into the focused cell; Esc when done."
     : polygonOperation
       ? `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
       : fillEmptyRegionType
@@ -1893,8 +1908,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setSplitNucleusMode(false);
     setFillEmptyRegionType(null);
     setExpandToGapMode(false);
+    setMergeWithMode(false);
     setVertexMode(null);
     setOperationError(null);
+  }
+
+  function toggleMergeWithMode(): void {
+    const next = !mergeWithMode;
+    cancelActiveTool();
+    setMergeWithMode(next);
   }
 
   function changeWorkingMode(mode: WorkingMode): void {
@@ -2323,7 +2345,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   <span className="profile-tool-label">Select</span>
                   <div className="profile-tool-actions">
                     <Button
-                      active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !expandToGapMode && !vertexMode}
+                      active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !expandToGapMode && !mergeWithMode && !vertexMode}
                       title="Select and edit one biological unit (V)"
                       aria-keyshortcuts="V"
                       onClick={() => {
@@ -2389,7 +2411,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                           setDrawMode("polygon");
                           updateLayer(`group:${zoneDocument.spec.group_id}`, { visible: true });
                         }}
-                      ><ToolIcon name="region" />Zone</Button>
+                      ><ToolIcon name="zone" />Zone</Button>
                     )}
                     {supportsTypeRegions && (
                       <Button
@@ -2426,7 +2448,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.createCellFromFocusedNucleus();
                       }}
-                    ><ToolIcon name="cell" />From nucleus</Button>
+                    ><ToolIcon name="from-nucleus" />From nucleus</Button>
                     <Button
                       disabled={!canIncludeSelectedNuclei}
                       title="Expand one selected cell to include its linked or separately selected nuclei"
@@ -2460,6 +2482,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         mapEditorRef.current?.combineSelectedCells("union");
                       }}
                     ><ToolIcon name="union" />Merge</Button>
+                    <Button
+                      active={mergeWithMode}
+                      disabled={!mergeWithMode && !canMergeWith}
+                      title="Select one cell, then click other cells or standalone nuclei to merge each into it; the cell keeps its identity and type (U)"
+                      aria-keyshortcuts="U"
+                      onClick={toggleMergeWithMode}
+                    ><ToolIcon name="merge-with" />Merge with</Button>
                     <Button
                       disabled={!canCombineSelectedCells}
                       title="Select a cell with other cells or standalone nuclei; subtract them from the focused (or first selected) cell"
@@ -2510,7 +2539,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                         cancelActiveTool();
                         mapEditorRef.current?.splitFocusedNucleusByCells();
                       }}
-                    ><ToolIcon name="split" />By cells</Button>
+                    ><ToolIcon name="by-cells" />By cells</Button>
                     <Button
                       active={polygonOperation === "union"}
                       disabled={!selectedEditablePolygon}
@@ -2786,6 +2815,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               splitNucleusMode={splitNucleusMode}
               fillEmptyRegionType={fillEmptyRegionType}
               expandToGapMode={expandToGapMode}
+              mergeWithMode={mergeWithMode}
               polygonOperation={polygonOperation}
               vertexMode={vertexMode}
               vertexPull={drawingPreferences.vertexPull}
@@ -2880,7 +2910,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </div>
             )}
             {canEditProfile && untypedCount > 0 && !drawMode && !polygonOperation && !splitNucleusMode &&
-              !lassoMode && !fillEmptyRegionType && !expandToGapMode && !vertexMode && (
+              !lassoMode && !fillEmptyRegionType && !expandToGapMode && !mergeWithMode && !vertexMode && (
               <div className="map-fab-group">
                 <button
                   type="button"

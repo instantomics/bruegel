@@ -134,7 +134,8 @@ export interface MapEditorHandle {
   undoLastSplitCut: () => void;
   applySplitCuts: () => void;
   finishDrawing: () => void;
-  removeLastDrawPoint: () => void;
+  /** Takes back the last point of an unfinished outline; false when there is none. */
+  removeLastDrawPoint: () => boolean;
   combineSelectedCells: (operation: "union" | "difference") => void;
   splitFocusedNucleusByCells: () => void;
   createCellFromFocusedNucleus: () => void;
@@ -299,6 +300,9 @@ function overlayTileStateKey(
   return overlayTileUrl(overlay, state, levelCount, [0, 0, 0], ringRadius) ?? `${overlay.overlay_id}:empty`;
 }
 
+// Nuclei are drawn, and so clicked, above the cells that contain them.
+const NUCLEUS_Z_INDEX = 2;
+
 function vectorStyle(
   spec: VectorGroupSpec,
   profile: boolean,
@@ -325,6 +329,8 @@ function vectorStyle(
     stroke: new Stroke({ color: "rgba(255,255,255,.8)", width: 2.5 }),
     fill: new Fill({ color: "rgba(255,255,255,.1)" })
   });
+  const nucleusHoverStyle = hoverStyle.clone();
+  nucleusHoverStyle.setZIndex(NUCLEUS_Z_INDEX);
   return (feature) => {
     if (zoneGroup) {
       const zone = feature.get("zone");
@@ -369,6 +375,7 @@ function vectorStyle(
     if (!style) {
       const strokeWidth = profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7;
       style = new Style({
+        zIndex: profile && kind === "Nucleus" ? NUCLEUS_Z_INDEX : undefined,
         stroke: new Stroke({
           color,
           width: strokeWidth,
@@ -395,7 +402,8 @@ function vectorStyle(
     const base = !comparisonColors && (missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic"))
       ? [incompleteStyle, style]
       : [style];
-    return feature.get("_bruegel_hover") ? [...base, hoverStyle] : base;
+    if (!feature.get("_bruegel_hover")) return base;
+    return [...base, profile && kind === "Nucleus" ? nucleusHoverStyle : hoverStyle];
   };
 }
 
@@ -580,6 +588,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const splitCutsRef = useRef<VectorSource<VectorFeature> | null>(null);
   const applySplitCutsRef = useRef<(() => void) | null>(null);
   const activeDrawRef = useRef<Draw | null>(null);
+  // Whether the active Draw has an unfinished outline whose last point can be taken back.
+  const sketchingRef = useRef(false);
   // Set by a touch long-press so the tap it ends with adds to the selection instead of replacing it.
   const longPressRef = useRef(false);
   const profileDisplayModeRef = useRef(profileDisplayMode);
@@ -633,7 +643,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       })
     });
     const nucleusHalo = new Style({
-      stroke: new Stroke({ color: "rgba(255,255,255,.95)", width: 5, lineDash: [7, 5] })
+      stroke: new Stroke({ color: "rgba(255,255,255,.95)", width: 5, lineDash: [7, 5] }),
+      zIndex: NUCLEUS_Z_INDEX
     });
     return (feature) => {
       const groupId = String(feature.get("_bruegel_group") ?? "");
@@ -738,25 +749,41 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   // A new outline gives way to what is already annotated. A new cell keeps unpaired nuclei it encloses, and a
   // new nucleus may sit inside a cell; pieces cut off from the main body are dropped.
-  function trimNewBoundary(source: VectorSource, feature: VectorFeature): void {
+  /**
+   * Cuts a new or grown boundary back where it overlaps other cells, nuclei or empty regions. A cell
+   * keeps its own nuclei and those of the cells it absorbed (`absorbedCellIds`). A single outline
+   * keeps only its largest piece; a shape that was already in several parts keeps every piece.
+   */
+  function trimNewBoundary(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[] = []): void {
     const kind = String(feature.get("annotation_kind"));
     const geometry = feature.getGeometry();
     const coordinates = geometry ? polygonCoordinates(geometry) : null;
     if (!PROFILE_BOUNDARY_KINDS.has(kind) || !coordinates) return;
+    const ownCells = new Set([featureIdentifier(feature), ...absorbedCellIds]);
     const overlaps = overlappingBoundaries(source, feature, coordinates, (other) => {
       const otherKind = String(other.get("annotation_kind"));
-      if (kind === "Cell") return otherKind !== "Nucleus" || Boolean(other.get("parent_cell_id"));
+      const parent = other.get("parent_cell_id");
+      if (kind === "Cell") return otherKind !== "Nucleus" || (Boolean(parent) && !ownCells.has(String(parent)));
       if (kind === "Nucleus") return otherKind !== "Cell";
       return true;
     });
     if (overlaps.length === 0) return;
     try {
       const pieces = combinePolygonCoordinates(coordinates, overlaps, "difference");
+      if (coordinates.length > 1 && pieces.length > 1) {
+        feature.setGeometry(new OlMultiPolygon(pieces as number[][][][]));
+        return;
+      }
       const largest = largestPolygon(pieces);
       if (largest) feature.setGeometry(new OlPolygon(largest));
     } catch {
       // An outline the clipping library cannot resolve is kept as drawn; Trim (X) reports why.
     }
+  }
+
+  function trackSketch(draw: Draw): void {
+    draw.on("drawstart", () => { sketchingRef.current = true; });
+    draw.on(["drawend", "drawabort"], () => { sketchingRef.current = false; });
   }
 
   function snapshotProfileSource(groupId: string): void {
@@ -1100,9 +1127,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           : new OlMultiPolygon(result as number[][][][])
       );
       if (operation === "union") {
-        for (const operand of operands) {
-          if (operand.get("annotation_kind") === "Cell") source.removeFeature(operand);
-        }
+        const absorbed = operands.filter((operand) => operand.get("annotation_kind") === "Cell");
+        for (const operand of absorbed) source.removeFeature(operand);
+        // The grown cell stops at neighbouring boundaries, as a new outline does.
+        if (profileDrawingRef.current.autoTrim) trimNewBoundary(source, subject, absorbed.map(featureIdentifier));
       }
       focusedFeatureRef.current = subject;
       onOperationErrorRef.current(null);
@@ -1157,7 +1185,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       activeDrawRef.current?.finishDrawing();
     },
     removeLastDrawPoint() {
-      activeDrawRef.current?.removeLastPoint();
+      if (!sketchingRef.current || !activeDrawRef.current) return false;
+      activeDrawRef.current.removeLastPoint();
+      return true;
     },
     combineSelectedCells(operation) {
       if (!profileGroupId || !groupIsEditable(profileGroupId)) return;
@@ -1769,7 +1799,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const hover = new Select({
       condition: pointerMove,
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
-      filter: (feature) => feature.get("annotation_kind") === "Cell",
+      filter: (feature) => ["Cell", "Nucleus"].includes(String(feature.get("annotation_kind"))),
       hitTolerance: 4,
       style: null
     });
@@ -1783,12 +1813,15 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         feature.changed();
       }
     });
+    // Zones fill large areas; they would otherwise catch every click meant for a cell.
+    const selectable = (layer: { get: (key: string) => unknown } | null | undefined) =>
+      Boolean(layer?.get("bruegelGroupId")) &&
+      (layer?.get("bruegelGroupId") !== zoneGroupIdRef.current || activeGroupRef.current === zoneGroupIdRef.current);
+    const selectTolerance = coarsePointer ? 14 : 7;
     const select = new Select({
       layers: (layer) => Boolean(layer.get("bruegelGroupId")),
-      // Zones fill large areas; they would otherwise catch every click meant for a cell.
-      filter: (_feature, layer) =>
-        layer?.get("bruegelGroupId") !== zoneGroupIdRef.current || activeGroupRef.current === zoneGroupIdRef.current,
-      hitTolerance: coarsePointer ? 14 : 7,
+      filter: (_feature, layer) => selectable(layer),
+      hitTolerance: selectTolerance,
       toggleCondition: (event) => shiftKeyOnly(event) || bulkSelectModeRef.current || longPressRef.current,
       style: profileGroupId ? profileSelectStyle() : undefined
     });
@@ -1914,6 +1947,20 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       zIndex: 40,
       // Its own canvas: it is drawn above WebGL overlays, whose canvas a 2D layer cannot share.
       className: "bruegel-vertex-handles"
+    });
+    // Clicking the focused shape again selects the next shape down under the pointer, wrapping back
+    // to the top, so a nucleus under a cell or a cell under a neighbour's edge can always be reached.
+    // Listeners run before interactions, so Select is kept out of this one click.
+    map.on("singleclick", (event) => {
+      const focused = focusedFeatureRef.current;
+      if (!select.getActive() || !focused || shiftKeyOnly(event) || bulkSelectModeRef.current) return;
+      const hits = map.getFeaturesAtPixel(event.pixel, { layerFilter: selectable, hitTolerance: selectTolerance }) as VectorFeature[];
+      const index = hits.indexOf(focused);
+      if (index < 0 || hits.length < 2) return;
+      const next = hits[(index + 1) % hits.length];
+      select.setActive(false);
+      queueMicrotask(() => select.setActive(true));
+      setSelectedFeatures([next], next);
     });
     select.on("select", (event) => {
       const focused = (event.selected.at(-1) as VectorFeature | undefined) ?? null;
@@ -2563,8 +2610,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.addInteraction(draw);
     if (snap) map.addInteraction(snap);
     activeDrawRef.current = draw;
+    trackSketch(draw);
     return () => {
-      if (activeDrawRef.current === draw) activeDrawRef.current = null;
+      if (activeDrawRef.current === draw) {
+        activeDrawRef.current = null;
+        sketchingRef.current = false;
+      }
       map.removeInteraction(draw);
       if (snap) map.removeInteraction(snap);
       space.dispose();
@@ -2651,6 +2702,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             ? new OlPolygon(result[0] as number[][][])
             : new OlMultiPolygon(result as number[][][][])
         );
+        // An added area stops at neighbouring boundaries, as a new outline does.
+        if (polygonOperation === "union" && groupId === profileGroupId && profileDrawingRef.current.autoTrim) {
+          trimNewBoundary(source, selected);
+        }
         emitGroup(groupId, true);
       } catch (error) {
         onOperationErrorRef.current(
@@ -2661,8 +2716,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.addInteraction(draw);
     if (snap) map.addInteraction(snap);
     activeDrawRef.current = draw;
+    trackSketch(draw);
     return () => {
-      if (activeDrawRef.current === draw) activeDrawRef.current = null;
+      if (activeDrawRef.current === draw) {
+        activeDrawRef.current = null;
+        sketchingRef.current = false;
+      }
       map.removeInteraction(draw);
       if (snap) map.removeInteraction(snap);
       space.dispose();

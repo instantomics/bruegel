@@ -1073,6 +1073,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       }
       const control = target?.closest("input, select, textarea, button, [contenteditable='true']");
       if (control && control !== pointerButtonRef.current) return;
+      // Inside an unfinished outline, Backspace and Ctrl/Command+Z take back its last point.
+      const undoKey = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && key === "z";
+      if ((key === "backspace" || undoKey) && mapEditorRef.current?.removeLastDrawPoint()) {
+        event.preventDefault();
+        return;
+      }
+      // Backspace never deletes the selection while drawing, however often it is pressed.
+      if (key === "backspace" && (drawMode || polygonOperation)) {
+        event.preventDefault();
+        return;
+      }
       if ((key === "delete" || key === "backspace") && !event.defaultPrevented && !splitNucleusMode) {
         if (selections.length === 0) return;
         event.preventDefault();

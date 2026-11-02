@@ -399,6 +399,34 @@ function vectorStyle(
   };
 }
 
+/** Holding Space lets a drag pan the map instead of drawing. */
+function holdSpaceToPan(target: HTMLElement): { held: () => boolean; dispose: () => void } {
+  let held = false;
+  const onSpace = (event: KeyboardEvent) => {
+    if (event.code !== "Space") return;
+    if ((event.target as HTMLElement | null)?.closest("input, select, textarea, [contenteditable='true']")) return;
+    event.preventDefault();
+    held = event.type === "keydown";
+    target.classList.toggle("space-pan", held);
+  };
+  const release = () => {
+    held = false;
+    target.classList.remove("space-pan");
+  };
+  window.addEventListener("keydown", onSpace, true);
+  window.addEventListener("keyup", onSpace, true);
+  window.addEventListener("blur", release);
+  return {
+    held: () => held,
+    dispose: () => {
+      window.removeEventListener("keydown", onSpace, true);
+      window.removeEventListener("keyup", onSpace, true);
+      window.removeEventListener("blur", release);
+      release();
+    }
+  };
+}
+
 function cleanClone(feature: VectorFeature): VectorFeature {
   const clone = feature.clone();
   clone.setId(feature.getId());
@@ -1940,6 +1968,46 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       pullCursor.setGeometry(new OlPoint(coordinate));
       if (!handleSource.hasFeature(pullCursor)) handleSource.addFeature(pullCursor);
     };
+    // The nearest vertex of the shape within reach of the pointer, else the nearest edge, as Modify chooses.
+    type RingHit = { polygonIndex: number; ringIndex: number; index: number; distance: number; point?: Coordinate };
+    const ringHitAt = (feature: VectorFeature, pixel: number[], coordinate: Coordinate) => {
+      const geometry = feature.getGeometry();
+      const polygons = geometry instanceof OlPolygon
+        ? [geometry.getCoordinates()]
+        : geometry instanceof OlMultiPolygon ? geometry.getCoordinates() : null;
+      if (!polygons) return null;
+      const tolerance = coarsePointer ? 22 : 10;
+      const pixelDistance = (point: Coordinate) => {
+        const [x, y] = map.getPixelFromCoordinate(point);
+        return Math.hypot(x - pixel[0], y - pixel[1]);
+      };
+      let vertex: RingHit | null = null;
+      let edge: RingHit | null = null;
+      for (const [polygonIndex, rings] of polygons.entries()) {
+        for (const [ringIndex, ring] of rings.entries()) {
+          for (let index = 0; index < ring.length - 1; index += 1) {
+            const distance = pixelDistance(ring[index]);
+            if (distance <= tolerance && (!vertex || distance < vertex.distance)) {
+              vertex = { polygonIndex, ringIndex, index, distance };
+            }
+            const point = closestOnSegment(coordinate, [ring[index], ring[index + 1]]);
+            const edgeDistance = pixelDistance(point);
+            if (edgeDistance <= tolerance && (!edge || edgeDistance < edge.distance)) {
+              edge = { polygonIndex, ringIndex, index, distance: edgeDistance, point };
+            }
+          }
+        }
+      }
+      return vertex || edge ? { polygons, vertex, edge } : null;
+    };
+    // Tells the cursor whether the pointer is over a vertex or an edge of the shape being edited.
+    const showVertexHit = (event: { pixel: number[]; coordinate: Coordinate } | null) => {
+      const feature = modifyFeaturesRef.current.item(0);
+      const hit = event && feature && vertexModeRef.current ? ringHitAt(feature, event.pixel, event.coordinate) : null;
+      const kind = hit?.vertex ? "vertex" : hit?.edge ? "edge" : "";
+      const element = map.getTargetElement();
+      if (element.dataset.hit !== kind) element.dataset.hit = kind;
+    };
     const pullDrag = new PointerInteraction({
       handleDownEvent: (event) => {
         const feature = modifyFeaturesRef.current.item(0);
@@ -1949,35 +2017,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           !feature || vertexModeRef.current !== "edit" || radius <= 0 ||
           !groupIsEditable(groupId) || !primaryAction(event) || altKeyOnly(event)
         ) return false;
-        const geometry = feature.getGeometry();
-        const polygons = geometry instanceof OlPolygon
-          ? [geometry.getCoordinates()]
-          : geometry instanceof OlMultiPolygon ? geometry.getCoordinates() : null;
-        if (!polygons) return false;
-        const tolerance = coarsePointer ? 22 : 10;
-        const pixelDistance = (coordinate: Coordinate) => {
-          const [x, y] = map.getPixelFromCoordinate(coordinate);
-          return Math.hypot(x - event.pixel[0], y - event.pixel[1]);
-        };
-        // The nearest vertex within reach, else the nearest edge, as Modify chooses.
-        type Hit = { polygonIndex: number; ringIndex: number; index: number; distance: number; point?: Coordinate };
-        let vertex: Hit | null = null;
-        let edge: Hit | null = null;
-        for (const [polygonIndex, rings] of polygons.entries()) {
-          for (const [ringIndex, ring] of rings.entries()) {
-            for (let index = 0; index < ring.length - 1; index += 1) {
-              const distance = pixelDistance(ring[index]);
-              if (distance <= tolerance && (!vertex || distance < vertex.distance)) {
-                vertex = { polygonIndex, ringIndex, index, distance };
-              }
-              const point = closestOnSegment(event.coordinate, [ring[index], ring[index + 1]]);
-              const edgeDistance = pixelDistance(point);
-              if (edgeDistance <= tolerance && (!edge || edgeDistance < edge.distance)) {
-                edge = { polygonIndex, ringIndex, index, distance: edgeDistance, point };
-              }
-            }
-          }
-        }
+        const hit = ringHitAt(feature, event.pixel, event.coordinate);
+        if (!hit) return false;
+        const { polygons, vertex, edge } = hit;
         const target = vertex ?? edge;
         if (!target) return false;
         const ring = polygons[target.polygonIndex][target.ringIndex];
@@ -2026,7 +2068,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         }
         return false;
       },
-      handleMoveEvent: (event) => moveCursor(vertexModeRef.current === "edit" ? event.coordinate : null)
+      handleMoveEvent: (event) => {
+        moveCursor(vertexModeRef.current === "edit" ? event.coordinate : null);
+        showVertexHit(event);
+      }
     });
     map.addInteraction(hover);
     map.addInteraction(select);
@@ -2041,6 +2086,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     });
     const clearPointerState = () => {
       moveCursor(null);
+      showVertexHit(null);
       for (const feature of hover.getFeatures().getArray()) {
         feature.unset("_bruegel_hover", true);
         feature.changed();
@@ -2475,25 +2521,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
     const profileOutline = groupId === profileGroupId && olType === "Polygon";
     const freehand = profileOutline && profileDrawing.freehand;
-    // Holding Space lets a drag pan the map instead of drawing.
-    let spaceHeld = false;
-    const target = map.getTargetElement();
-    const onSpace = (event: KeyboardEvent) => {
-      if (event.code !== "Space") return;
-      if ((event.target as HTMLElement | null)?.closest("input, select, textarea, [contenteditable='true']")) return;
-      event.preventDefault();
-      spaceHeld = event.type === "keydown";
-      target.classList.toggle("space-pan", spaceHeld);
-    };
-    const releaseSpace = () => {
-      spaceHeld = false;
-      target.classList.remove("space-pan");
-    };
+    const space = holdSpaceToPan(map.getTargetElement());
     const draw = new Draw({
       source,
       type: olType,
       stopClick: true,
-      freehandCondition: freehand ? () => !spaceHeld : (event) => shiftKeyOnly(event) && !spaceHeld
+      freehandCondition: freehand ? () => !space.held() : (event) => shiftKeyOnly(event) && !space.held()
     });
     // Snapping pulls a traced outline onto every neighbouring edge it passes; only clicks snap.
     const snap = freehand ? null : new Snap({ source });
@@ -2530,17 +2563,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.addInteraction(draw);
     if (snap) map.addInteraction(snap);
     activeDrawRef.current = draw;
-    window.addEventListener("keydown", onSpace, true);
-    window.addEventListener("keyup", onSpace, true);
-    window.addEventListener("blur", releaseSpace);
     return () => {
       if (activeDrawRef.current === draw) activeDrawRef.current = null;
       map.removeInteraction(draw);
       if (snap) map.removeInteraction(snap);
-      window.removeEventListener("keydown", onSpace, true);
-      window.removeEventListener("keyup", onSpace, true);
-      window.removeEventListener("blur", releaseSpace);
-      releaseSpace();
+      space.dispose();
     };
   }, [activeGroupId, drawMode, lockedGroupIdsKey, profileGroupId, profileDrawing.freehand]);
 
@@ -2585,12 +2612,28 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!selected || !source || !groupIsEditable(groupId) || !subject) return;
     if (!polygonCoordinates(subject)) return;
 
-    const draw = new Draw({ type: "Polygon" });
-    const snap = new Snap({ source });
+    // Areas are traced like new outlines: freehand when that is on, and cleaned up the same way.
+    const freehand = Boolean(profileGroupId) && profileDrawing.freehand;
+    const space = holdSpaceToPan(map.getTargetElement());
+    const draw = new Draw({
+      type: "Polygon",
+      freehandCondition: freehand ? () => !space.held() : (event) => shiftKeyOnly(event) && !space.held()
+    });
+    const snap = freehand ? null : new Snap({ source });
     draw.on("drawstart", () => onOperationErrorRef.current(null));
     draw.on("drawend", (event) => {
       const currentSubject = selected.getGeometry();
-      const operand = event.feature.getGeometry();
+      let operand = event.feature.getGeometry();
+      const resolution = map.getView().getResolution();
+      if (freehand && operand instanceof OlPolygon && resolution) {
+        const { trimWidth, smoothing } = profileDrawingRef.current;
+        try {
+          const cleaned = cleanDrawnOutline(operand.getCoordinates()[0], trimWidth * resolution, smoothing * resolution);
+          if (cleaned) operand = new OlPolygon(cleaned);
+        } catch {
+          // An outline the clipping library cannot resolve is used as drawn.
+        }
+      }
       if (!currentSubject || !operand) return;
       const subjectCoordinates = polygonCoordinates(currentSubject);
       const operandCoordinates = polygonCoordinates(operand);
@@ -2616,14 +2659,15 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       }
     });
     map.addInteraction(draw);
-    map.addInteraction(snap);
+    if (snap) map.addInteraction(snap);
     activeDrawRef.current = draw;
     return () => {
       if (activeDrawRef.current === draw) activeDrawRef.current = null;
       map.removeInteraction(draw);
-      map.removeInteraction(snap);
+      if (snap) map.removeInteraction(snap);
+      space.dispose();
     };
-  }, [polygonOperation, lockedGroupIdsKey]);
+  }, [polygonOperation, lockedGroupIdsKey, profileDrawing.freehand]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2654,8 +2698,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       zIndex: 50
     });
     const draw = new Draw({ source: cuts, type: "LineString" });
-    const select = selectRef.current;
-    select?.setActive(false);
     onOperationErrorRef.current(null);
     map.addLayer(cutLayer);
     map.addInteraction(draw);
@@ -2725,7 +2767,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       map.removeLayer(cutLayer);
       if (splitCutsRef.current === cuts) splitCutsRef.current = null;
-      select?.setActive(true);
     };
   }, [splitNucleusMode, lockedGroupIdsKey]);
 
@@ -2744,8 +2785,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       !subjectCoordinates ||
       !groupIsEditable(profileGroupId)
     ) return;
-    const select = selectRef.current;
-    select?.setActive(false);
     onOperationErrorRef.current(null);
 
     function expandToGap(event: { coordinate: number[] }): void {
@@ -2786,7 +2825,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.on("singleclick", expandToGap);
     return () => {
       map.un("singleclick", expandToGap);
-      select?.setActive(true);
     };
   }, [expandToGapMode, lockedGroupIdsKey]);
 
@@ -2796,8 +2834,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const groupId = profileGroupId;
     if (!map || !groupId || !combineWithMode || !groupIsEditable(groupId)) return;
     const operation = combineWithMode;
-    const select = selectRef.current;
-    select?.setActive(false);
     onOperationErrorRef.current(null);
 
     function combineAt(event: { pixel: number[] }): void {
@@ -2824,7 +2860,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.on("singleclick", combineAt);
     return () => {
       map.un("singleclick", combineAt);
-      select?.setActive(true);
     };
   }, [combineWithMode, lockedGroupIdsKey]);
 
@@ -2838,8 +2873,6 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       !source ||
       !groupIsEditable(groupId)
     ) return;
-    const select = selectRef.current;
-    select?.setActive(false);
     onOperationErrorRef.current(null);
 
     function fillRegion(event: { coordinate: number[] }): void {
@@ -2888,15 +2921,30 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.on("singleclick", fillRegion);
     return () => {
       map.un("singleclick", fillRegion);
-      select?.setActive(true);
     };
   }, [fillEmptyRegionType, lockedGroupIdsKey, profileGroupId, project.coordinate_extent]);
+
+  // While a tool takes clicks, a click never also selects the shape under it.
+  const toolTakesClicks = Boolean(
+    drawMode || lassoMode || polygonOperation || splitNucleusMode || fillEmptyRegionType || expandToGapMode || combineWithMode
+  );
+  useEffect(() => {
+    selectRef.current?.setActive(!toolTakesClicks);
+  }, [toolTakesClicks]);
+  const cursorTool = combineWithMode
+    ? `combine-${combineWithMode}`
+    : fillEmptyRegionType || expandToGapMode
+      ? "fill"
+      : drawMode || lassoMode || polygonOperation || splitNucleusMode
+        ? "draw"
+        : vertexMode ? `vertex-${vertexMode}` : undefined;
 
   return (
     <>
       <div
         ref={targetRef}
         className="map-target"
+        data-tool={cursorTool}
         aria-label="Annotation image map"
         tabIndex={0}
       />

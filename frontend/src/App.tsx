@@ -1884,7 +1884,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     : combineWithMode
       ? `Click cells or standalone nuclei to ${combineWithMode === "union" ? "merge each into" : "cut each out of"} the focused cell; Esc when done.`
     : polygonOperation
-      ? `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
+      ? isProfile && drawingPreferences.freehand
+        ? `Press and trace the area to ${polygonOperation === "union" ? "add to" : polygonOperation === "difference" ? "cut out of" : "keep of"} the focused annotation; release to finish. Hold Space to pan.`
+        : `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
       : fillEmptyRegionType
         ? `Click a gap enclosed by cells or empty regions to mark it as ${fillEmptyRegionType}.`
         : vertexMode === "delete"
@@ -2450,7 +2452,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       icon="freehand"
                       label="Freehand"
                       shortcut="H"
-                      help="Trace outlines by dragging instead of clicking each point"
+                      help="Trace new outlines, and areas to add, cut or intersect, by dragging instead of clicking each point"
                       active={drawingPreferences.freehand}
                       aria-pressed={drawingPreferences.freehand}
                       onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}

@@ -48,6 +48,7 @@ import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
 import { zoneChoices,zoneColor } from "./zones";
 import type { DrawingPreferences } from "./viewPreferences";
+import { profileClass,type ProfileClassView } from "./profileClasses";
 import type {
 AnnotationDiagnostic,
 AnnotationValue,
@@ -103,6 +104,7 @@ interface MapEditorProps {
   // The profile's zone polygons: drawn as outlined areas and only selectable while their group is active.
   zoneGroupId?: string | null;
   profileDisplayMode: ProfileDisplayMode;
+  profileClassView: ProfileClassView;
   profileLineWeight: ProfileLineWeight;
   // How new outlines in the profile group are drawn and cleaned up.
   profileDrawing: DrawingPreferences;
@@ -313,7 +315,8 @@ function vectorStyle(
   cellViewDensities: Record<string, number>,
   cellViewDensityMaximum: number,
   comparisonColors?: Record<string, ComparisonFeatureStyle>,
-  zoneGroup = false
+  zoneGroup = false,
+  classView?: ProfileClassView
 ): (feature: FeatureLike) => Style | Style[] {
   const styles = new globalThis.Map<string, Style>();
   const zones = zoneGroup ? zoneChoices(spec) : [];
@@ -356,6 +359,10 @@ function vectorStyle(
     const comparison = comparisonColors?.[featureIdentifier(feature as VectorFeature)];
     if (comparisonColors && !comparison) return [];
     const kind = feature.get("annotation_kind");
+    const featureClass = profile && classView ? profileClass(kind, feature.get("cell_type")) : null;
+    if (featureClass && classView!.hidden.has(featureClass)) return [];
+    const highlighting = Boolean(featureClass && classView!.highlighted.size > 0);
+    const faded = highlighting && !classView!.highlighted.has(featureClass!);
     const segmentationRegion = profile ? kind === "Cell"
       : ["Polygon", "MultiPolygon"].includes(feature.getGeometry()?.getType() ?? "");
     const color = comparison?.color ?? (emphasized && segmentationRegion && cellViewColorBy === "gene_density"
@@ -370,22 +377,25 @@ function vectorStyle(
           kind !== "Nucleus" || Boolean(feature.get("parent_cell_id"))
         )
       : annotationColor(spec, kind, feature.get("cell_type")));
-    const styleKey = `${color}:${profile ? String(kind) : "generic"}:${comparison?.status ?? ""}:${comparison?.display ?? ""}`;
+    const emphasis = faded ? "faded" : highlighting ? "highlighted" : "";
+    const styleKey = `${color}:${profile ? String(kind) : "generic"}:${comparison?.status ?? ""}:${comparison?.display ?? ""}:${emphasis}`;
     let style = styles.get(styleKey);
     if (!style) {
       const strokeWidth = profile && lineWeight === "bold" ? 3.5 : spec.editable ? 2.2 : 1.7;
       style = new Style({
         zIndex: profile && kind === "Nucleus" ? NUCLEUS_Z_INDEX : undefined,
         stroke: new Stroke({
-          color,
-          width: strokeWidth,
+          color: faded ? `${color}40` : color,
+          width: faded ? 1 : strokeWidth,
           offset: profile && kind === "Cell" ? strokeWidth / 2 : undefined,
           lineDash: comparison?.display === "types" ? undefined : comparisonColors ? (spec.comparison ? [7, 5] : undefined)
             : profile && kind === "Type region" ? [2, 4]
             : profile && kind === "Nucleus" ? [7, 5] : spec.editable ? undefined : [7, 5]
         }),
         fill: new Fill({ color: comparison?.display === "types" ? `${color}dd`
-          : comparison ? comparisonFill(comparison.status, color) : `${color}${emphasized && segmentationRegion ? "b8" : "24"}` }),
+          : comparison ? comparisonFill(comparison.status, color)
+          : faded ? `${color}00`
+          : `${color}${emphasized && segmentationRegion ? "b8" : highlighting ? "66" : "24"}` }),
         image: new CircleStyle({
           radius: spec.editable ? 5 : 4,
           fill: new Fill({ color }),
@@ -399,7 +409,7 @@ function vectorStyle(
     );
     const profileIncomplete = profile && (kind === "Cell" || kind === "Type region") &&
       !feature.get("cell_type") && !(feature.get("cell_type_candidates") as unknown[] | undefined)?.length;
-    const base = !comparisonColors && (missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic"))
+    const base = !comparisonColors && !faded && (missingRequiredFields(spec, properties).length > 0 || profileIncomplete || feature.get("_bruegel_diagnostic"))
       ? [incompleteStyle, style]
       : [style];
     if (!feature.get("_bruegel_hover")) return base;
@@ -526,6 +536,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     lockedGroupIds,
     profileGroupId,
     profileDisplayMode,
+    profileClassView,
     profileLineWeight,
     profileDrawing,
     emphasizedGroupId,
@@ -2253,7 +2264,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const inputs = [
         layer, group.spec, profileGroupId, profileDisplayMode, profileLineWeight, emphasizedGroupId,
         cellViewColorBy, cellViewDensityRevision, cellViewDensityMaximum, comparisonStyles?.[group.spec.group_id],
-        zoneGroupId
+        zoneGroupId, profileClassView
       ];
       const applied = appliedStyleInputsRef.current.get(group.spec.group_id);
       if (applied && applied.length === inputs.length && applied.every((value, index) => value === inputs[index])) continue;
@@ -2269,11 +2280,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
           cellViewDensities,
           cellViewDensityMaximum,
           comparisonStyles?.[group.spec.group_id],
-          group.spec.group_id === zoneGroupId
+          group.spec.group_id === zoneGroupId,
+          group.spec.group_id === profileGroupId ? profileClassView : undefined
         ));
       }
     }
-  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles, zoneGroupId]);
+  }, [cellViewColorBy, cellViewDensityRevision, emphasizedGroupId, groups, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles, zoneGroupId, profileClassView]);
 
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());

@@ -88,7 +88,10 @@ TypingComparisonResult
 import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,initialExpressionViewStates,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
 import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection } from "./workbenchWidgets";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
-import { OverlayControl,ExpressionControl,LayerControl,CellViewControls } from "./layerControls";
+import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
+import {
+DEFAULT_PROFILE_CLASS_VIEW,EMPTY_CLASS,NUCLEUS_CLASS,UNTYPED_CLASS,cellTypeClass,profileClass,type ProfileClassView
+} from "./profileClasses";
 import { TranscriptEnrichmentModal } from "./TranscriptEnrichmentModal";
 
 export function App() {
@@ -169,6 +172,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [annotationMode, setAnnotationMode] = useState<AnnotationMode | null>(null);
   const [defaultCellType, setDefaultCellType] = useState<string | null>("Uncertain");
   const [profileDisplayMode, setProfileDisplayMode] = useState<ProfileDisplayMode>("type");
+  // Kept for this visit only, so a hidden cell type is never silently missing next time.
+  const [profileClassView, setProfileClassView] = useState<ProfileClassView>(DEFAULT_PROFILE_CLASS_VIEW);
   const [profileLineWeight, setProfileLineWeight] = useState<ProfileLineWeight>("standard");
   const [drawingPreferences, setDrawingPreferences] = useState<DrawingPreferences>(loadDrawingPreferences);
   const emphasizedGroupId = workingMode !== "comparison" && displayView === "segmentation" ? segmentationGroupId : null;
@@ -299,6 +304,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               )
         );
         setProfileDisplayMode(profilePreferences.colorMode);
+        setProfileClassView(DEFAULT_PROFILE_CLASS_VIEW);
         setProfileLineWeight(profilePreferences.lineWeight);
         setWorkingMode(viewerPreferences.mode);
         setDisplayView(viewerPreferences.view);
@@ -688,6 +694,29 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
     : undefined;
   const isProfile = Boolean(project?.annotation_profile && profileDocument);
+  const profileClassRows = useMemo((): ProfileClassRow[] => {
+    if (!profileDocument) return [];
+    const spec = profileDocument.spec;
+    const counts = new Map<string, number>();
+    for (const feature of profileDocument.payload.geojson.features) {
+      const key = profileClass(feature.properties?.annotation_kind, feature.properties?.cell_type);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    const types = [...cellTypeChoices(spec)];
+    for (const key of counts.keys()) {
+      if (key.startsWith("type:") && !types.includes(key.slice(5))) types.push(key.slice(5));
+    }
+    return [
+      ...types.map((type) => ({
+        key: cellTypeClass(type), label: type, color: cellTypeColor(spec, type), count: counts.get(cellTypeClass(type)) ?? 0
+      })),
+      { key: UNTYPED_CLASS, label: "Untyped", color: spec.color, count: counts.get(UNTYPED_CLASS) ?? 0 },
+      { key: NUCLEUS_CLASS, label: "Nuclei", color: "#858b92", count: counts.get(NUCLEUS_CLASS) ?? 0, outline: true },
+      ...(emptyRegionTypeChoices(spec).length > 0 || counts.has(EMPTY_CLASS)
+        ? [{ key: EMPTY_CLASS, label: "Empty regions", color: "#6f6f6f", count: counts.get(EMPTY_CLASS) ?? 0 }]
+        : [])
+    ];
+  }, [profileDocument]);
   const suggestionsEnabled = Boolean(
     workingMode === "annotation" && profileDocument?.spec.editable && profileDocument.status !== "conflict"
   );
@@ -2302,6 +2331,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     }}
                     onChange={(change) => updateLayer(`group:${spec.group_id}`, change)}
                   />
+                  {spec.group_id === profileDocument?.spec.group_id && workingMode !== "comparison" && (
+                    <ProfileClassLegend rows={profileClassRows} view={profileClassView} onChange={setProfileClassView} />
+                  )}
                   {loadState?.status === "error" && (
                     <div className="operation-error" role="alert">
                       <span>{loadState.error}</span>
@@ -2913,6 +2945,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               zoneGroupId={zoneGroupId}
               onViewCenterChange={zoneGroupId ? setViewCenter : undefined}
               profileDisplayMode={profileDisplayMode}
+              profileClassView={profileClassView}
               profileLineWeight={profileLineWeight}
               profileDrawing={drawingPreferences}
               emphasizedGroupId={emphasizedGroupId}

@@ -15,6 +15,7 @@ OverlayLayerSpec,
 OverlayViewState,VectorGroupSpec
 } from "./types";
 import { Caret,ToolIcon,EyeIcon } from "./workbenchWidgets";
+import { DEFAULT_PROFILE_CLASS_VIEW,type ProfileClassView } from "./profileClasses";
 
 export function CellViewControls({
   overlay,
@@ -785,6 +786,89 @@ export function LayerControl({
           <output>{Math.round(opacity * 100)}</output>
         </label>
       )}
+    </div>
+  );
+}
+
+export interface ProfileClassRow {
+  key: string;
+  label: string;
+  color: string;
+  count: number;
+  // Nuclei are drawn as dashed outlines rather than filled shapes.
+  outline?: boolean;
+}
+
+function toggled(set: ReadonlySet<string>, key: string): Set<string> {
+  const next = new Set(set);
+  if (!next.delete(key)) next.add(key);
+  return next;
+}
+
+function without(set: ReadonlySet<string>, key: string): Set<string> {
+  const next = new Set(set);
+  next.delete(key);
+  return next;
+}
+
+/** Per cell type (and for nuclei and empty regions): highlight it, show only it, or hide it on the map. */
+export function ProfileClassLegend({ rows, view, onChange }: {
+  rows: ProfileClassRow[];
+  view: ProfileClassView;
+  onChange: (view: ProfileClassView) => void;
+}) {
+  const filtered = view.hidden.size > 0 || view.highlighted.size > 0;
+  return (
+    <div className="expression-body">
+      <div className="overlay-group-heading">
+        <span>{view.highlighted.size > 0 ? `${view.highlighted.size} highlighted` : "Click a class to highlight it"}{view.hidden.size > 0 ? ` · ${view.hidden.size} hidden` : ""}</span>
+        <div>
+          {filtered && <button type="button" onClick={() => onChange(DEFAULT_PROFILE_CLASS_VIEW)}>Show all</button>}
+        </div>
+      </div>
+      <div className="transcript-legend cell-class-legend" aria-label="Cell classes">
+        {rows.map((row) => {
+          const hidden = view.hidden.has(row.key);
+          const highlighted = view.highlighted.has(row.key);
+          const only = highlighted && view.highlighted.size === 1;
+          return (
+            <div className={`transcript-legend-row ${hidden || row.count === 0 ? "disabled" : ""} ${highlighted ? "highlighted" : ""}`} key={row.key}>
+              <div className="transcript-legend-main">
+                <button
+                  type="button"
+                  className="transcript-legend-name"
+                  aria-pressed={only}
+                  title={only ? "Stop highlighting" : `Highlight only ${row.label}`}
+                  onClick={() => onChange({
+                    hidden: without(view.hidden, row.key),
+                    highlighted: only ? new Set() : new Set([row.key])
+                  })}
+                >
+                  <i className={row.outline ? "outline" : ""} style={row.outline ? { borderColor: row.color } : { backgroundColor: row.color }} />
+                  <span>{row.label}</span>
+                  <small>{row.count.toLocaleString()}</small>
+                </button>
+                <button
+                  type="button"
+                  className={`eye-button pulse-button ${highlighted ? "active" : ""}`}
+                  aria-label={`${highlighted ? "Stop highlighting" : "Also highlight"} ${row.label}`}
+                  aria-pressed={highlighted}
+                  title={`${highlighted ? "Stop highlighting" : "Also highlight"} ${row.label}`}
+                  onClick={() => onChange({ hidden: without(view.hidden, row.key), highlighted: toggled(view.highlighted, row.key) })}
+                ><ToolIcon name="focus" /></button>
+                <button
+                  type="button"
+                  className="eye-button"
+                  aria-label={`${hidden ? "Show" : "Hide"} ${row.label}`}
+                  aria-pressed={!hidden}
+                  title={`${hidden ? "Show" : "Hide"} ${row.label}`}
+                  onClick={() => onChange({ hidden: toggled(view.hidden, row.key), highlighted: without(view.highlighted, row.key) })}
+                ><EyeIcon visible={!hidden} /></button>
+              </div>
+            </div>
+          );
+        })}
+      </div>
     </div>
   );
 }

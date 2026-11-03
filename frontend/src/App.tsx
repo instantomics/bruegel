@@ -1925,8 +1925,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       ? `Click cells or standalone nuclei to ${combineWithMode === "union" ? "merge each into" : "cut each out of"} the focused cell; Esc when done.`
     : polygonOperation
       ? isProfile && drawingPreferences.freehand
-        ? `Press and trace the area to ${polygonOperation === "union" ? "add to" : polygonOperation === "difference" ? "cut out of" : "keep of"} the focused annotation; release to finish. Hold Space to pan.`
-        : `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish.`
+        ? `Press and trace the area to ${polygonOperation === "union" ? "add to" : polygonOperation === "difference" ? "cut out of" : "keep of"} the focused annotation; release to finish${polygonOperation === "union" ? ", holding Shift to eat into the shapes underneath" : ""}. Hold Space to pan.`
+        : `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish${polygonOperation === "union" ? ", holding Shift to eat into the shapes underneath" : ""}.`
       : fillEmptyRegionType
         ? `Click a gap enclosed by cells or empty regions to mark it as ${fillEmptyRegionType}.`
         : vertexMode === "delete"
@@ -1939,8 +1939,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
                 ? drawingPreferences.freehand
-                  ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish. Hold Space to pan.`
-                  : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish.`
+                  ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish, holding Shift to eat into the shapes underneath. Hold Space to pan.`
+                  : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish, holding Shift to eat into the shapes underneath.`
                 : null;
   const touchScreen = window.matchMedia("(pointer: coarse)").matches;
   const toolHint = touchScreen && activeToolHint
@@ -2512,7 +2512,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       icon="autotrim"
                       label="Auto-trim"
                       shortcut="A"
-                      help="Cut each new outline back where it overlaps existing cells, nuclei or empty regions"
+                      help="Cut each new outline back where it overlaps existing cells, nuclei or empty regions; hold Shift as you finish an outline to have it eat into them instead"
                       active={drawingPreferences.autoTrim}
                       aria-pressed={drawingPreferences.autoTrim}
                       onClick={() => setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }))}

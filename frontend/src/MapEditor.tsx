@@ -10,6 +10,7 @@ import OlMultiPolygon from "ol/geom/MultiPolygon";
 import OlPoint from "ol/geom/Point";
 import OlPolygon from "ol/geom/Polygon";
 import OlMap from "ol/Map";
+import type MapBrowserEvent from "ol/MapBrowserEvent";
 import Overlay from "ol/Overlay";
 import type { EventsKey } from "ol/events";
 import { unByKey } from "ol/Observable";
@@ -19,7 +20,7 @@ import { defaults as defaultControls } from "ol/control";
 import { defaults as defaultInteractions,Draw,Modify,Select,Snap } from "ol/interaction";
 import PointerInteraction from "ol/interaction/Pointer";
 import { closestOnSegment,type Coordinate } from "ol/coordinate";
-import { altKeyOnly,pointerMove,primaryAction,shiftKeyOnly,singleClick } from "ol/events/condition";
+import { altKeyOnly,noModifierKeys,pointerMove,primaryAction,shiftKeyOnly,singleClick } from "ol/events/condition";
 import { createEmpty,extend,intersects,type Extent } from "ol/extent";
 import VectorLayer from "ol/layer/Vector";
 import Projection from "ol/proj/Projection";
@@ -445,6 +446,54 @@ function holdSpaceToPan(target: HTMLElement): { held: () => boolean; dispose: ()
   };
 }
 
+/**
+ * Whether Shift is held, read from keys and from every pointer event before the map sees it, so it
+ * is right at the moment an outline is finished. While held, the target is marked for the eat cursor.
+ */
+function trackShift(target: HTMLElement): { held: () => boolean; dispose: () => void } {
+  let held = false;
+  const update = (event: KeyboardEvent | PointerEvent) => {
+    held = event.shiftKey;
+    target.classList.toggle("eat-armed", held);
+  };
+  const release = () => {
+    held = false;
+    target.classList.remove("eat-armed");
+  };
+  const events = ["keydown", "keyup", "pointerdown", "pointermove", "pointerup"] as const;
+  for (const type of events) window.addEventListener(type, update, true);
+  window.addEventListener("blur", release);
+  return {
+    held: () => held,
+    dispose: () => {
+      for (const type of events) window.removeEventListener(type, update, true);
+      window.removeEventListener("blur", release);
+      release();
+    }
+  };
+}
+
+/**
+ * When to trace freehand. With Freehand on, always (unless Space pans). With it off, a Shift-drag
+ * that starts an outline traces it to the end, while Shift during a clicked outline is left free
+ * for finishing it (see Eat), since Draw re-reads the condition on every pointer event.
+ */
+function freehandTracing(freehand: boolean, space: { held: () => boolean }, sketching: { current: boolean }) {
+  let tracing = false;
+  let last = false;
+  return {
+    // Draw ignores clicks with any modifier by default; Shift must still place and finish points.
+    clickCondition: (event: MapBrowserEvent) => noModifierKeys(event) || shiftKeyOnly(event),
+    condition: (event: MapBrowserEvent) => {
+      last = !space.held() && (freehand || (sketching.current ? tracing : shiftKeyOnly(event)));
+      return last;
+    },
+    drawStarted: () => {
+      tracing = last;
+    }
+  };
+}
+
 function cleanClone(feature: VectorFeature): VectorFeature {
   const clone = feature.clone();
   clone.setId(feature.getId());
@@ -832,7 +881,12 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
    * it that are standalone or its own (or those of the cells it absorbed), and a new nucleus is
    * taken in by the cell it lies most inside, so no nucleus is left sticking out of its cell.
    */
-  function includeOverlappingNuclei(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[]): void {
+  function includeOverlappingNuclei(
+    source: VectorSource,
+    feature: VectorFeature,
+    absorbedCellIds: string[],
+    takeFromOtherCells = false
+  ): void {
     const { autoInclude, includeShare } = profileDrawingRef.current;
     const geometry = feature.getGeometry();
     if (!autoInclude || !geometry) return;
@@ -841,7 +895,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const own = new Set([featureIdentifier(feature), ...absorbedCellIds]);
       growOver(feature, nearby.filter((nucleus) => {
         const parent = nucleus.get("parent_cell_id");
-        if (nucleus.get("annotation_kind") !== "Nucleus" || (parent && !own.has(String(parent)))) return false;
+        if (nucleus.get("annotation_kind") !== "Nucleus" || (parent && !own.has(String(parent)) && !takeFromOtherCells)) return false;
         const share = nucleusShareIn(feature, nucleus);
         return share >= includeShare && share < 1;
       }));
@@ -857,13 +911,59 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }
   }
 
-  /** The clean-up every new or grown boundary gets: nuclei included, then overlaps trimmed. */
-  function finishBoundary(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[] = []): void {
+  /**
+   * Eat: the boundary takes the area it covers from the cells, nuclei and empty regions it overlaps,
+   * instead of being cut back by them. A new nucleus only takes from other nuclei, since nuclei lie
+   * over cells; a cell keeps its own nuclei and every nucleus it now covers whole. Shapes left with
+   * nothing are removed, and a shape cut in two keeps its largest piece.
+   */
+  function eatOverlaps(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[]): void {
+    const kind = String(feature.get("annotation_kind"));
+    const geometry = feature.getGeometry();
+    const coordinates = geometry ? polygonCoordinates(geometry) : null;
+    if (!PROFILE_BOUNDARY_KINDS.has(kind) || !geometry || !coordinates) return;
+    const own = new Set([featureIdentifier(feature), ...absorbedCellIds]);
+    for (const other of source.getFeaturesInExtent(geometry.getExtent()) as VectorFeature[]) {
+      const otherKind = String(other.get("annotation_kind"));
+      if (other === feature || !PROFILE_BOUNDARY_KINDS.has(otherKind)) continue;
+      if (kind === "Nucleus" && otherKind !== "Nucleus") continue;
+      if (kind === "Cell" && otherKind === "Nucleus" && (
+        own.has(String(other.get("parent_cell_id") ?? "")) || nucleusShareIn(feature, other) >= 0.999
+      )) continue;
+      const otherGeometry = other.getGeometry();
+      const otherCoordinates = otherGeometry ? polygonCoordinates(otherGeometry) : null;
+      if (!otherGeometry || !otherCoordinates || !intersects(otherGeometry.getExtent(), geometry.getExtent())) continue;
+      try {
+        if (clipPolygons("intersection", otherCoordinates, coordinates).length === 0) continue;
+        const rest = clipPolygons("difference", otherCoordinates, coordinates);
+        if (rest.length === 0) {
+          source.removeFeature(other);
+        } else if (otherCoordinates.length > 1 && rest.length > 1) {
+          other.setGeometry(new OlMultiPolygon(rest as number[][][][]));
+        } else {
+          const largest = largestPolygon(rest);
+          if (largest) other.setGeometry(new OlPolygon(largest));
+        }
+      } catch {
+        // A shape the clipping library cannot cut keeps its outline; Trim (X) reports why.
+      }
+    }
+  }
+
+  /**
+   * The clean-up every new or grown boundary gets: nuclei included, then overlaps trimmed, or with
+   * `eat` the overlapped shapes cut back instead. Eating also takes in nuclei of other cells.
+   */
+  function finishBoundary(source: VectorSource, feature: VectorFeature, absorbedCellIds: string[] = [], eat = false): void {
     const trim = profileDrawingRef.current.autoTrim;
-    // A nucleus takes its final shape before a cell grows over it; a cell first grows, then stops at its neighbours.
-    if (feature.get("annotation_kind") === "Nucleus" && trim) trimNewBoundary(source, feature);
-    includeOverlappingNuclei(source, feature, absorbedCellIds);
-    if (feature.get("annotation_kind") !== "Nucleus" && trim) trimNewBoundary(source, feature, absorbedCellIds);
+    const settle = (absorbed: string[]) => {
+      if (eat) eatOverlaps(source, feature, absorbed);
+      else if (trim) trimNewBoundary(source, feature, absorbed);
+    };
+    // A nucleus takes its final shape before a cell grows over it; a cell first grows, then settles with its neighbours.
+    if (feature.get("annotation_kind") === "Nucleus") settle([]);
+    includeOverlappingNuclei(source, feature, absorbedCellIds, eat);
+    if (feature.get("annotation_kind") !== "Nucleus") settle(absorbedCellIds);
   }
 
   function snapshotProfileSource(groupId: string): void {
@@ -2682,12 +2782,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const profileOutline = groupId === profileGroupId && olType === "Polygon";
     const freehand = profileOutline && profileDrawing.freehand;
     const space = holdSpaceToPan(map.getTargetElement());
+    const shift = trackShift(map.getTargetElement());
+    const tracing = freehandTracing(freehand, space, sketchingRef);
     const draw = new Draw({
       source,
       type: olType,
       stopClick: true,
-      freehandCondition: freehand ? () => !space.held() : (event) => shiftKeyOnly(event) && !space.held()
+      condition: tracing.clickCondition,
+      freehandCondition: tracing.condition
     });
+    draw.on("drawstart", tracing.drawStarted);
     // Snapping pulls a traced outline onto every neighbouring edge it passes; only clicks snap.
     const snap = freehand ? null : new Snap({ source });
     draw.on("drawend", (event) => {
@@ -2714,7 +2818,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       });
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
-      if (profileOutline) finishBoundary(source, event.feature);
+      if (profileOutline) finishBoundary(source, event.feature, [], shift.held());
       queueMicrotask(() => {
         setSelectedFeatures([event.feature], event.feature);
         emitGroup(groupId);
@@ -2732,6 +2836,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       if (snap) map.removeInteraction(snap);
       space.dispose();
+      shift.dispose();
     };
   }, [activeGroupId, drawMode, lockedGroupIdsKey, profileGroupId, profileDrawing.freehand]);
 
@@ -2779,10 +2884,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     // Areas are traced like new outlines: freehand when that is on, and cleaned up the same way.
     const freehand = Boolean(profileGroupId) && profileDrawing.freehand;
     const space = holdSpaceToPan(map.getTargetElement());
-    const draw = new Draw({
-      type: "Polygon",
-      freehandCondition: freehand ? () => !space.held() : (event) => shiftKeyOnly(event) && !space.held()
-    });
+    const shift = trackShift(map.getTargetElement());
+    const tracing = freehandTracing(freehand, space, sketchingRef);
+    const draw = new Draw({ type: "Polygon", condition: tracing.clickCondition, freehandCondition: tracing.condition });
+    draw.on("drawstart", tracing.drawStarted);
     const snap = freehand ? null : new Snap({ source });
     draw.on("drawstart", () => onOperationErrorRef.current(null));
     draw.on("drawend", (event) => {
@@ -2816,7 +2921,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
             : new OlMultiPolygon(result as number[][][][])
         );
         // A shape grown by an added area is cleaned up as a new outline is.
-        if (polygonOperation === "union" && groupId === profileGroupId) finishBoundary(source, selected);
+        if (polygonOperation === "union" && groupId === profileGroupId) finishBoundary(source, selected, [], shift.held());
         emitGroup(groupId, true);
       } catch (error) {
         onOperationErrorRef.current(
@@ -2836,6 +2941,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       map.removeInteraction(draw);
       if (snap) map.removeInteraction(snap);
       space.dispose();
+      shift.dispose();
     };
   }, [polygonOperation, lockedGroupIdsKey, profileDrawing.freehand]);
 

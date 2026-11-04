@@ -242,6 +242,30 @@ code,
   padding: 0 0 8px;
 }
 
+/* On wide screens the mode and view selectors share the title line, leaving the height to the map. */
+@media (min-width: 1081px) {
+  .workbench-header {
+    grid-template-columns: 96px minmax(0, 1fr) auto auto;
+  }
+
+  .workbench-mode-controls {
+    grid-column: 3;
+    grid-row: 1;
+    flex-wrap: nowrap;
+    padding: 0;
+  }
+
+  .workbench-mode-controls .mode-description {
+    max-width: 280px;
+    line-height: 1.25;
+  }
+
+  .header-actions {
+    grid-column: 4;
+    grid-row: 1;
+  }
+}
+
 .workbench-mode-controls > label {
   display: flex;
   align-items: center;
@@ -2375,8 +2399,22 @@ code,
 }
 
 .profile-tools {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
   align-items: stretch;
+  gap: 4px 0;
+}
+
+.profile-workbench .map-toolbar {
+  overflow-x: visible;
+}
+
+/* Set when even two rows cannot hold the labelled tools; names stay as tooltips and in Help. */
+.profile-tools.icons-only .pt-button {
   gap: 0;
+  padding-inline: 7px;
+  font-size: 0;
 }
 
 .profile-tool-cluster {
@@ -2529,7 +2567,7 @@ code,
 }
 
 .profile-type-list {
-  max-height: 340px;
+  max-height: min(60vh, 520px);
   margin-top: 8px;
   overflow-y: auto;
   border: 1px solid var(--pt-border, #d9dde2);
@@ -2543,9 +2581,9 @@ code,
 }
 
 .profile-type-row {
-  min-height: 46px;
+  min-height: 28px;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 44px;
+  grid-template-columns: minmax(0, 1fr) 34px;
   border-bottom: 1px solid var(--pt-border, #d9dde2);
 }
 
@@ -2563,10 +2601,10 @@ code,
 .profile-primary-choice {
   min-width: 0;
   display: grid;
-  grid-template-columns: 12px minmax(0, 1fr) auto;
-  gap: 9px;
+  grid-template-columns: 10px minmax(0, 1fr) auto auto;
+  gap: 7px;
   align-items: center;
-  padding: 8px 10px;
+  padding: 3px 8px;
   text-align: left;
 }
 
@@ -2576,20 +2614,26 @@ code,
 .profile-candidate-toggle:focus-visible { background: var(--pt-accent-subtle, #eaf2fb); }
 
 .profile-primary-choice > i {
-  width: 11px;
-  height: 28px;
+  width: 10px;
+  height: 18px;
 }
 
-.profile-primary-choice span,
-.profile-primary-choice strong,
-.profile-primary-choice small { display: block; min-width: 0; }
-.profile-primary-choice strong { overflow: hidden; font-size: 13px; text-overflow: ellipsis; white-space: nowrap; }
-.profile-primary-choice small { color: var(--pt-text-muted, #68717d); font-size: 10px; }
+.profile-primary-choice strong { min-width: 0; overflow: hidden; font-size: 12px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.profile-primary-choice[aria-selected="true"] strong { font-weight: 700; }
+.profile-primary-choice kbd {
+  min-width: 18px;
+  padding: 0 3px;
+  color: var(--pt-text-muted, #68717d);
+  border: 1px solid var(--pt-border, #d9dde2);
+  border-radius: 3px;
+  font-size: 9px;
+  text-align: center;
+}
 .profile-primary-choice b { color: var(--pt-accent, #2463a8); font-size: 10px; }
 
 .profile-candidate-toggle {
   border-left: 1px solid var(--pt-border, #d9dde2);
-  font-size: 20px;
+  font-size: 16px;
   font-weight: 600;
 }
 .profile-candidate-toggle.checked { color: var(--pt-success, #24734f); background: #eaf7f0; }

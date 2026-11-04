@@ -269,8 +269,9 @@ export function ProfileInspector({
                   onClick={() => onPrimary(choice)}
                 >
                   <i style={{ backgroundColor: cellTypeColor(document.spec, choice) }} />
-                  <span><strong>{choice}</strong><small>{shortcut ?? choiceNumber}</small></span>
+                  <strong title={choice}>{choice}</strong>
                   {primary && <b aria-label="Primary cell type">Primary</b>}
+                  <kbd title={shortcut ? `Press ${shortcut}` : `Press T, ${choiceNumber}, Enter`}>{shortcut ?? `T${choiceNumber}`}</kbd>
                 </button>
                 <button
                   type="button"

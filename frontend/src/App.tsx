@@ -1,4 +1,4 @@
-import { useEffect,useMemo,useRef,useState } from "react";
+import { useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
 import type { FeatureCollection } from "geojson";
 import {
 ApiError,
@@ -694,6 +694,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
     : undefined;
   const isProfile = Boolean(project?.annotation_profile && profileDocument);
+  // The tool groups wrap onto a second row; when even two rows cannot hold them, they show icons only.
+  const profileToolsRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const tools = profileToolsRef.current;
+    const toolbar = tools?.parentElement;
+    if (!tools || !toolbar) return;
+    const fit = () => {
+      tools.classList.remove("icons-only");
+      const rows = new Set(
+        [...tools.querySelectorAll<HTMLElement>(":scope > .profile-tool-cluster")].map((cluster) => cluster.offsetTop)
+      ).size;
+      tools.classList.toggle("icons-only", rows > 2);
+    };
+    fit();
+    // Fitting changes the toolbar's height and so reports again, but it always lands on the same result.
+    const observer = new ResizeObserver(fit);
+    observer.observe(toolbar);
+    return () => observer.disconnect();
+  }, [isProfile, workingMode]);
   const profileClassRows = useMemo((): ProfileClassRow[] => {
     if (!profileDocument) return [];
     const spec = profileDocument.spec;
@@ -2394,7 +2413,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate</Button>
               </div>
             ) : isProfile ? (
-              <div className="tool-group profile-tools">
+              <div className="tool-group profile-tools" ref={profileToolsRef}>
                 <div className="profile-tool-cluster" aria-label="Selection tools">
                   <span className="profile-tool-label">Select</span>
                   <div className="profile-tool-actions">

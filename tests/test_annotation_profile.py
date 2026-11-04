@@ -429,6 +429,8 @@ def test_profile_server_allows_drafts_enforces_final_cells_and_preserves_failed_
     payload = saved.json()["geojson"]
     saved_cell = next(item for item in payload["features"] if item["id"] == "cell")
     saved_cell["properties"]["cell_type_candidates"] = ["Beta"]
+    # Exports make same-kind shapes disjoint, so a cell nested in another cannot be exported.
+    payload["features"] = [item for item in payload["features"] if item["id"] != "outer"]
     classified = client.put(
         url,
         json={"geojson": payload},
@@ -446,7 +448,7 @@ def test_profile_server_allows_drafts_enforces_final_cells_and_preserves_failed_
         },
     )
     assert exported.status_code == 200
-    assert exported.json()["exported_features"] == 4
+    assert exported.json()["exported_features"] == 3
     final = json.loads(destination.read_text())
     final_by_id = {item["id"]: item for item in final["features"]}
     assert final_by_id["nucleus"]["properties"]["cell_type_candidates"] == ["Beta"]

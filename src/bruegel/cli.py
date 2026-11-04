@@ -37,6 +37,18 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Serve stateless direct views without discovering annotation projects",
     )
+    normalize = annotation_commands.add_parser(
+        "normalize",
+        help="Clip saved polygons inside their project and make same-kind shapes disjoint",
+    )
+    normalize.add_argument("roots", metavar="ROOT", nargs="+", type=Path)
+    normalize.add_argument(
+        "--project",
+        metavar="ID",
+        action="append",
+        default=[],
+        help="Normalize only this project (repeatable); all discovered projects otherwise",
+    )
     return parser
 
 
@@ -47,6 +59,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not arguments.no_restart and os.environ.get(RESTART_CHILD_ENV) != "1":
             return _restart_loop(raw_arguments)
         return _serve_annotations(arguments)
+    if arguments.command == "annotations" and arguments.annotations_command == "normalize":
+        return _normalize_annotations(arguments)
     raise AssertionError("unreachable command")
 
 
@@ -121,6 +135,30 @@ def _serve_annotations(arguments: argparse.Namespace) -> int:
         url = f"http://{browser_host}:{arguments.port}/{suffix}"
         threading.Timer(0.75, webbrowser.open, args=(url,)).start()
     uvicorn.run(app, host=arguments.host, port=arguments.port)
+    return 0
+
+
+def _normalize_annotations(arguments: argparse.Namespace) -> int:
+    from .annotation_projects import ManifestError, discover_annotation_projects
+    from .annotation_server import normalize_project_annotation_files
+
+    try:
+        catalog = discover_annotation_projects(arguments.roots)
+        projects = (
+            [catalog.get(project_id) for project_id in arguments.project]
+            if arguments.project
+            else list(catalog)
+        )
+    except ManifestError as error:
+        raise SystemExit(str(error)) from error
+    except KeyError as error:
+        raise SystemExit(f"unknown annotation project: {error.args[0]}") from error
+    for project in projects:
+        for result in normalize_project_annotation_files(project):
+            print(
+                f"{result['project_id']} {result['group_id']} {result['path']}: "
+                f"{result['changed_feature_count']} features changed"
+            )
     return 0
 
 

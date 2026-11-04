@@ -114,9 +114,12 @@ class PolygonNormalizationResult:
 
 
 def normalize_polygon_annotations(
-    payload: Mapping[str, Any], extent: Sequence[float]
+    payload: Mapping[str, Any], extent: Sequence[float], *, disjoint: bool = True
 ) -> PolygonNormalizationResult:
-    """Clip polygons and make same-kind interiors disjoint, preserving larger shapes."""
+    """Clip polygons and make same-kind interiors disjoint, preserving larger shapes.
+
+    Without ``disjoint``, only polygons crossing the extent change.
+    """
 
     if payload.get("type") != "FeatureCollection" or not isinstance(payload.get("features"), list):
         raise ValueError("Annotation GeoJSON must be a FeatureCollection")
@@ -149,6 +152,9 @@ def normalize_polygon_annotations(
             features.append(dict(feature))
             continue
         _validate_geometry(geometry, context, geometry_types=("polygon",))
+        if not disjoint and clipping_box.covers(geometry):
+            features.append(dict(feature))
+            continue
         clipped = geometry if clipping_box.covers(geometry) else geometry.intersection(clipping_box)
         polygons = _polygon_parts(clipped)
         if not polygons:
@@ -160,7 +166,7 @@ def normalize_polygon_annotations(
         features.append({**feature, "geometry": mapping(normalized)})
         properties = feature.get("properties")
         group = properties.get("annotation_kind") if isinstance(properties, Mapping) else None
-        if group != "Type region":
+        if disjoint and group != "Type region":
             polygon_groups.setdefault(group, []).append(index)
 
     for indices in polygon_groups.values():

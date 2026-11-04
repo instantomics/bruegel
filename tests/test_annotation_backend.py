@@ -452,6 +452,12 @@ def test_polygon_normalization_clips_resolves_overlap_and_archives_draft(
         headers={"If-Match": revision, "X-Bruegel-CSRF": csrf},
     )
     saved_revision = saved.json()["revision"]
+    # Saving clips a pixel inside the extent but keeps same-kind overlaps.
+    by_id = {
+        feature["id"]: shape(feature["geometry"]) for feature in saved.json()["geojson"]["features"]
+    }
+    assert by_id["large"].bounds == (1.0, 1.0, 4.0, 4.0)
+    assert by_id["small"].bounds == (3.0, 2.0, 6.0, 3.0)
 
     normalized = client.post(
         group_url + "/draft/normalize-polygons",
@@ -459,10 +465,10 @@ def test_polygon_normalization_clips_resolves_overlap_and_archives_draft(
     )
     assert normalized.status_code == 200
     body = normalized.json()
-    assert body["changed_feature_ids"] == ["large", "small"]
+    assert body["changed_feature_ids"] == ["small"]
     by_id = {feature["id"]: shape(feature["geometry"]) for feature in body["geojson"]["features"]}
-    assert by_id["large"].bounds == (0.0, 1.0, 4.0, 4.0)
-    assert by_id["large"].area == 12.0
+    assert by_id["large"].bounds == (1.0, 1.0, 4.0, 4.0)
+    assert by_id["large"].area == 9.0
     assert by_id["small"].bounds == (4.0, 2.0, 6.0, 3.0)
     assert by_id["small"].area == 2.0
     assert not by_id["large"].intersects(by_id["small"].buffer(-1e-6))
@@ -671,9 +677,7 @@ def test_point_tile_rendering_is_cached(
         return render_categorical(*args, **kwargs)
 
     monkeypatch.setattr(annotation_server, "_render_overlay_tile", counted_numeric)
-    monkeypatch.setattr(
-        annotation_server, "_render_categorical_overlay_tile", counted_categorical
-    )
+    monkeypatch.setattr(annotation_server, "_render_categorical_overlay_tile", counted_categorical)
 
     numeric_url = "/api/v1/annotations/sample/overlays/score/1/0/0.png"
     categorical_url = "/api/v1/annotations/sample/overlays/parquet_score/categories/1/0/0.png"
@@ -707,9 +711,12 @@ def test_cached_category_tiles_skip_evicted_point_data(
     with monkeypatch.context() as patch:
         patch.setattr(annotation_server, "_load_categorical_overlay", unexpected_load)
         assert client.get(url, params=params).content == first.content
-        assert client.get(
-            url, params=params, headers={"If-None-Match": first.headers["etag"]}
-        ).status_code == 304
+        assert (
+            client.get(
+                url, params=params, headers={"If-None-Match": first.headers["etag"]}
+            ).status_code
+            == 304
+        )
 
     changed_style = client.get(url, params={**params, "color": "#ff0000"})
     assert changed_style.content != first.content

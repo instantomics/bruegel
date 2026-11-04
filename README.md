@@ -245,7 +245,12 @@ The FastAPI/Uvicorn server binds to loopback by default. Writes use a single-
 writer project lock, CSRF and origin checks, and optimistic SHA256 revisions.
 Drafts fall back to reviewed GeoJSON when absent. Reviewed export is staged and
 atomically replaces its destination only after geometry, fields, numeric bounds,
-and review requirements pass.
+and review requirements pass. Every saved polygon is clipped one pixel inside
+`coordinate_extent`, which is an integer pixel window that may overhang its
+field by up to a pixel, so saved annotations stay inside the field without a
+source-side step. Reviewed export also makes same-kind polygons other than type
+regions disjoint, larger shapes winning; `bruegel annotations normalize` applies
+both once to files saved before this rule.
 
 The React/OpenLayers frontend is built from `frontend/` and packaged in the
 Python wheel. Rebuild it with `npm ci && npm run build` from that directory. The

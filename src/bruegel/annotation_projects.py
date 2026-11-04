@@ -470,6 +470,16 @@ class AnnotationProject:
     def project_id(self) -> str:
         return self.config.project_id
 
+    @property
+    def annotation_extent(self) -> tuple[float, float, float, float]:
+        """Where saved polygons may lie: one display pixel inside the coordinate extent.
+
+        The extent is the integer pixel window around a field, so it overhangs the field by
+        up to a pixel; the inset keeps annotations inside the field itself.
+        """
+        xmin, ymin, xmax, ymax = self.config.coordinate_extent
+        return (xmin + 1, ymin + 1, xmax - 1, ymax - 1)
+
     def group(self, group_id: str) -> ResolvedVectorGroup:
         try:
             return next(group for group in self.groups if group.config.group_id == group_id)

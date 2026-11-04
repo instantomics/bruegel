@@ -621,7 +621,7 @@ class FilesystemGroupStore:
     ) -> _CurrentGroup:
         assert group.draft_path is not None
         try:
-            normalized = self._normalize(project, group, payload, require_complete=False)
+            normalized = self._polygon_normalized(project, group, payload, disjoint=False)
             _assert_runtime_path(project, group.draft_path)
             write_annotations_geojson(
                 normalized.annotations,
@@ -631,7 +631,7 @@ class FilesystemGroupStore:
                 require_complete=False,
                 geometry_types=group.config.geometry_types,
             )
-        except (TypeError, ValueError, OSError) as error:
+        except (TypeError, ValueError, OSError, ShapelyError) as error:
             raise BackendError("annotation_invalid", str(error), status_code=422) from error
         # Normalizing is idempotent, so the written file reads back as this payload.
         saved = _CurrentGroup(
@@ -668,7 +668,7 @@ class FilesystemGroupStore:
                     project, group, current.payload, require_complete=False
                 )
                 result = normalize_polygon_annotations(
-                    normalized.payload, project.config.coordinate_extent
+                    normalized.payload, project.annotation_extent
                 )
                 if not result.changed_feature_ids:
                     return current, ()
@@ -863,20 +863,16 @@ class FilesystemGroupStore:
             if counts["added"] == 0:
                 return current, counts
             try:
-                reconciled = reconcile_cell_nucleus_annotations(accepted).annotations
-                _assert_runtime_path(project, group.draft_path)
-                write_annotations_geojson(
-                    reconciled,
-                    group.draft_path,
+                payload = annotations_to_geojson(
+                    reconcile_cell_nucleus_annotations(accepted).annotations,
                     fields=group.fields,
                     fixed_properties=group.config.fixed_properties,
                     require_complete=False,
                     geometry_types=group.config.geometry_types,
                 )
-            except (TypeError, ValueError, OSError) as error:
+            except (TypeError, ValueError) as error:
                 raise BackendError("annotation_invalid", str(error), status_code=422) from error
-            saved = self.current(project, group)
-            return _CurrentGroup(saved.payload, "draft", saved.revision, saved.diagnostics), counts
+            return self._write_draft(project, group, payload), counts
 
     def import_initial(
         self,
@@ -920,11 +916,8 @@ class FilesystemGroupStore:
             try:
                 payload = _read_json_object(initial)
                 require_complete = not _is_cell_nucleus_group(project, group)
-                normalized = self._normalize(
-                    project,
-                    group,
-                    payload,
-                    require_complete=require_complete,
+                normalized = self._polygon_normalized(
+                    project, group, payload, disjoint=False, require_complete=require_complete
                 )
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 staging = destination.with_name(
@@ -966,7 +959,7 @@ class FilesystemGroupStore:
                         staging.unlink()
             except BackendError:
                 raise
-            except (TypeError, ValueError, OSError) as error:
+            except (TypeError, ValueError, OSError, ShapelyError) as error:
                 raise BackendError(
                     "annotation_initial_invalid", str(error), status_code=422
                 ) from error
@@ -989,10 +982,9 @@ class FilesystemGroupStore:
             self._check_revision(group, expected_revision, current.revision)
             try:
                 profile_group = _is_cell_nucleus_group(project, group)
-                normalized = self._normalize(
+                annotations = self._normalize(
                     project, group, current.payload, require_complete=False
-                )
-                annotations = normalized.annotations
+                ).annotations
                 if profile_group:
                     validate_cell_nucleus_annotations(annotations, final=True)
                 elif group.config.reviewed_field is not None:
@@ -1002,6 +994,22 @@ class FilesystemGroupStore:
                         if annotation.properties.get(group.config.reviewed_field)
                         == group.config.reviewed_value
                     )
+                # Only exported shapes compete for space when made disjoint.
+                annotations = self._polygon_normalized(
+                    project,
+                    group,
+                    annotations_to_geojson(
+                        annotations,
+                        fields=group.fields,
+                        fixed_properties=group.config.fixed_properties,
+                        require_complete=False,
+                        geometry_types=group.config.geometry_types,
+                    ),
+                    disjoint=True,
+                ).annotations
+                if profile_group:
+                    # Trimming overlaps can move a nucleus out of its cell.
+                    validate_cell_nucleus_annotations(annotations, final=True)
                 if not annotations and not group.config.allow_empty_export:
                     raise ValueError("reviewed export contains no accepted annotations")
                 exported = annotations_to_geojson(
@@ -1012,7 +1020,7 @@ class FilesystemGroupStore:
                     geometry_types=group.config.geometry_types,
                 )
                 self._stage_export(project, group, annotations)
-            except (TypeError, ValueError, OSError) as error:
+            except (TypeError, ValueError, OSError, ShapelyError) as error:
                 raise BackendError(
                     "annotation_export_invalid", str(error), status_code=422
                 ) from error
@@ -1064,6 +1072,29 @@ class FilesystemGroupStore:
             return _NormalizedGroup(normalized, validated, diagnostics)
         except (AttributeError, KeyError, TypeError, ValueError) as error:
             raise BackendError("annotation_invalid", str(error), status_code=422) from error
+
+    def _polygon_normalized(
+        self,
+        project: AnnotationProject,
+        group: ResolvedVectorGroup,
+        payload: dict[str, Any],
+        *,
+        disjoint: bool,
+        require_complete: bool = False,
+    ) -> _NormalizedGroup:
+        """Normalize a payload with its polygons clipped inside the project's annotation extent.
+
+        With ``disjoint``, same-kind polygons are also made disjoint.
+        """
+        normalized = self._normalize(project, group, payload, require_complete=require_complete)
+        if "polygon" not in group.config.geometry_types:
+            return normalized
+        result = normalize_polygon_annotations(
+            normalized.payload, project.annotation_extent, disjoint=disjoint
+        )
+        if not result.changed_feature_ids:
+            return normalized
+        return self._normalize(project, group, result.geojson, require_complete=require_complete)
 
     def _stage_export(
         self,
@@ -1135,6 +1166,53 @@ class FilesystemGroupStore:
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
+
+
+def normalize_project_annotation_files(project: AnnotationProject) -> list[dict[str, Any]]:
+    """Clip and make disjoint the saved polygons of every editable group, in place.
+
+    A changed file keeps its previous content as a hardlink named by its SHA-256 digest.
+    """
+    results = []
+    with FilesystemGroupStore()._project_lock(project):
+        for group in project.groups:
+            if not group.config.editable or "polygon" not in group.config.geometry_types:
+                continue
+            paths = dict.fromkeys(
+                path for path in (group.draft_path, group.reviewed_path, group.export_path) if path
+            )
+            for path in paths:
+                _assert_runtime_path(project, path)
+                if not path.is_file():
+                    continue
+                raw = path.read_bytes()
+                result = normalize_polygon_annotations(json.loads(raw), project.annotation_extent)
+                results.append(
+                    {
+                        "project_id": project.project_id,
+                        "group_id": group.config.group_id,
+                        "path": str(path),
+                        "changed_feature_count": len(result.changed_feature_ids),
+                    }
+                )
+                if not result.changed_feature_ids:
+                    continue
+                digest = hashlib.sha256(raw).hexdigest()
+                backup = path.with_name(f"{path.stem}.{digest}{path.suffix}")
+                if not backup.exists():
+                    os.link(path, backup)
+                staging = path.with_name(f".{path.name}.{secrets.token_hex(8)}.normalized")
+                try:
+                    descriptor = open_shared(staging, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                        json.dump(result.geojson, handle, indent=2, sort_keys=True)
+                        handle.write("\n")
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                    os.replace(staging, path)
+                finally:
+                    staging.unlink(missing_ok=True)
+    return results
 
 
 class _ProgressSummaries:

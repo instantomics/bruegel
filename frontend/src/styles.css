@@ -2142,6 +2142,20 @@ code,
 .annotation-table-expander:hover,
 .annotation-table-expander:focus-visible { color: var(--pt-text, #20252b); background: var(--pt-accent-subtle, #eaf2fb); }
 
+.annotation-table-row-delete {
+  padding: 0 4px;
+  color: var(--pt-text-muted, #68717d);
+  background: none;
+  border: 0;
+  border-radius: 3px;
+  font: inherit;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.annotation-table-row-delete:hover,
+.annotation-table-row-delete:focus-visible { color: #fff; background: #d64545; }
+
 .annotation-table-count {
   margin: 0;
   padding: 3px 10px;
@@ -2923,7 +2937,8 @@ code,
     overflow: hidden;
   }
 
-  .annotation-table-expander {
+  .annotation-table-expander,
+  .annotation-table-row-delete {
     min-height: 28px;
   }
 

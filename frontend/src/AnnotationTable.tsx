@@ -89,6 +89,7 @@ export function AnnotationTable({
   onToggleBulk,
   onSelect,
   onShow,
+  onDeleteNucleus,
   onZoom,
   onClear
 }: {
@@ -107,6 +108,8 @@ export function AnnotationTable({
   onSelect: (ids: string[], mode: "replace" | "add" | "toggle") => void;
   /** Select one annotation (with its cell unit) as the focused item and zoom the map to it. */
   onShow: (id: string) => void;
+  /** Deletes a nucleus listed under its cell, leaving the cell; absent when the group is read-only. */
+  onDeleteNucleus?: (id: string) => void;
   onZoom: () => void;
   onClear: () => void;
 }) {
@@ -195,6 +198,7 @@ export function AnnotationTable({
         onToggleBulk={onToggleBulk}
         onSelect={onSelect}
         onShow={onShow}
+        onDeleteNucleus={onDeleteNucleus}
         onZoom={onZoom}
         onClear={onClear}
       />
@@ -211,6 +215,7 @@ function AnnotationTableContent({
   onToggleBulk,
   onSelect,
   onShow,
+  onDeleteNucleus,
   onZoom,
   onClear
 }: {
@@ -222,6 +227,7 @@ function AnnotationTableContent({
   onToggleBulk: () => void;
   onSelect: (ids: string[], mode: "replace" | "add" | "toggle") => void;
   onShow: (id: string) => void;
+  onDeleteNucleus?: (id: string) => void;
   onZoom: () => void;
   onClear: () => void;
 }) {
@@ -432,6 +438,20 @@ function AnnotationTableContent({
                   onClick={(event) => clickRow(event, item)}
                 >
                   <td>
+                    {parent && onDeleteNucleus && (
+                      <button
+                        type="button"
+                        className="annotation-table-row-delete"
+                        aria-label={`Delete nucleus ${row.displayId} of ${parent.displayId}`}
+                        title="Delete this nucleus, keeping its cell"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onDeleteNucleus(row.id);
+                        }}
+                      >
+                        ×
+                      </button>
+                    )}
                     {!parent && (
                       <input
                         type="checkbox"

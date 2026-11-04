@@ -1862,7 +1862,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     profileDocument?.spec.editable &&
     profileDocument.status !== "conflict" &&
     selection?.groupId === profileDocument.spec.group_id &&
-    ["Cell", "Nucleus", "Empty"].includes(String(selection.properties.annotation_kind))
+    ["Cell", "Nucleus", "Empty", "Type region"].includes(String(selection.properties.annotation_kind))
   );
   const proposalInstanceIds = new Set(
     nucleusProposalDocument?.payload.geojson.features.flatMap((feature) => {
@@ -2639,7 +2639,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       icon="trim"
                       label="Trim"
                       shortcut="X"
-                      help="Select one cell, nucleus, or empty region to trim overlaps with other editable boundaries; a nucleus, or a cell's own nuclei, is also cut back to lie inside its cell"
+                      help="Select one cell, nucleus, empty region, or type region to trim overlaps with other editable boundaries (a type region also gives way to other type regions); a nucleus, or a cell's own nuclei, is also cut back to lie inside its cell"
                       disabled={!canRemoveFocusedOverlaps}
                       onClick={() => {
                         cancelActiveTool();
@@ -3375,6 +3375,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               mapEditorRef.current?.selectFeatures(activeGroupSpec.group_id, ids, mode)
             }
             onShow={(id) => mapEditorRef.current?.selectFeature(activeGroupSpec.group_id, id)}
+            onDeleteNucleus={
+              activeDocument?.spec.editable && activeDocument.status !== "conflict"
+                ? (id) => mapEditorRef.current?.deleteFeature(activeGroupSpec.group_id, id)
+                : undefined
+            }
             onZoom={() => mapEditorRef.current?.zoomToSelected()}
             onClear={() => mapEditorRef.current?.clearSelection()}
           />

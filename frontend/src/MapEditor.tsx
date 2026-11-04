@@ -146,6 +146,8 @@ export interface MapEditorHandle {
   expandFocusedCell: () => void;
   removeFocusedOverlaps: () => void;
   deleteSelected: () => void;
+  /** Deletes one annotation on its own, e.g. a nucleus without the cell it belongs to. */
+  deleteFeature: (groupId: string, featureId: string) => void;
   updateSelectedProperty: (
     name: string,
     value: AnnotationValue,
@@ -176,6 +178,8 @@ export interface MapEditorHandle {
 
 type VectorFeature = OlFeature<Geometry>;
 const PROFILE_BOUNDARY_KINDS = new Set(["Cell", "Nucleus", "Empty"]);
+// A type region gives way to boundaries and to other type regions; boundaries do not give way to it.
+const TYPE_REGION_TRIM_KINDS = new Set([...PROFILE_BOUNDARY_KINDS, "Type region"]);
 type BruegelVectorLayer = VectorLayer<VectorSource<VectorFeature>>;
 
 const geojsonFormat = new GeoJSON();
@@ -790,12 +794,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     source: VectorSource,
     subject: VectorFeature,
     subjectCoordinates: polygonClipping.MultiPolygon,
-    counts: (feature: VectorFeature) => boolean
+    counts: (feature: VectorFeature) => boolean,
+    kinds: ReadonlySet<string> = PROFILE_BOUNDARY_KINDS
   ): polygonClipping.MultiPolygon[] {
     const extent = subject.getGeometry()?.getExtent();
     if (!extent) return [];
     return source.getFeaturesInExtent(extent).flatMap((feature) => {
-      if (feature === subject || !PROFILE_BOUNDARY_KINDS.has(String(feature.get("annotation_kind"))) || !counts(feature)) return [];
+      if (feature === subject || !kinds.has(String(feature.get("annotation_kind"))) || !counts(feature)) return [];
       const geometry = feature.getGeometry();
       const coordinates = geometry ? polygonCoordinates(geometry) : null;
       if (!geometry || !coordinates || !intersects(extent, geometry.getExtent())) return [];
@@ -1344,7 +1349,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (
       !focused ||
       focused.get("_bruegel_group") !== profileGroupId ||
-      !["Cell", "Nucleus", "Empty"].includes(String(focused.get("annotation_kind")))
+      !["Cell", "Nucleus", "Empty", "Type region"].includes(String(focused.get("annotation_kind")))
     ) return null;
     return focused;
   }
@@ -1590,7 +1595,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const subjectGeometry = subject?.getGeometry();
       const subjectCoordinates = subjectGeometry ? polygonCoordinates(subjectGeometry) : null;
       if (!source || !subject || !subjectGeometry || !subjectCoordinates) {
-        onOperationErrorRef.current("Focus an editable cell, nucleus, or empty region before removing overlaps.");
+        onOperationErrorRef.current("Focus an editable cell, nucleus, empty region, or type region before removing overlaps.");
         return;
       }
       const subjectId = featureIdentifier(subject);
@@ -1598,7 +1603,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const parentCellId = String(subject.get("parent_cell_id") ?? "");
       const overlaps = overlappingBoundaries(source, subject, subjectCoordinates, (feature) =>
         !(subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) &&
-        !(subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId)
+        !(subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId),
+        subjectKind === "Type region" ? TYPE_REGION_TRIM_KINDS : PROFILE_BOUNDARY_KINDS
       );
       // A nucleus belongs inside its cell: trimming a nucleus also cuts off what sticks out of its
       // cell, and trimming a cell does so for its own nuclei, even where nothing else lies.
@@ -1644,6 +1650,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         if (!changed) {
           onOperationErrorRef.current(subjectKind === "Empty"
             ? "This empty region does not overlap another editable cell, nucleus, or empty region."
+            : subjectKind === "Type region"
+            ? "This type region does not overlap another editable cell, nucleus, empty region, or type region."
             : "Nothing to trim: this boundary overlaps no other editable cell, nucleus, or empty region, and no nucleus sticks out of its cell.");
           return;
         }
@@ -1668,6 +1676,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       focusedFeatureRef.current = null;
       emitSelection();
       for (const groupId of changedGroups) emitGroup(groupId);
+    },
+    deleteFeature(groupId, featureId) {
+      const source = sourcesRef.current.get(groupId);
+      const feature = source?.getFeatures().find((candidate) => featureIdentifier(candidate) === featureId);
+      if (!source || !feature || !groupIsEditable(groupId)) return;
+      selectRef.current?.getFeatures().remove(feature);
+      if (focusedFeatureRef.current === feature) focusedFeatureRef.current = null;
+      source.removeFeature(feature);
+      emitSelection();
+      emitGroup(groupId);
     },
     updateSelectedProperty(name, value, targetGroupId) {
       if (

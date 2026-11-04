@@ -178,8 +178,8 @@ export interface MapEditorHandle {
 
 type VectorFeature = OlFeature<Geometry>;
 const PROFILE_BOUNDARY_KINDS = new Set(["Cell", "Nucleus", "Empty"]);
-// A type region gives way to boundaries and to other type regions; boundaries do not give way to it.
-const TYPE_REGION_TRIM_KINDS = new Set([...PROFILE_BOUNDARY_KINDS, "Type region"]);
+// Empty and type regions also give way to type regions when trimmed; cells and nuclei do not.
+const AREA_TRIM_KINDS = new Set([...PROFILE_BOUNDARY_KINDS, "Type region"]);
 type BruegelVectorLayer = VectorLayer<VectorSource<VectorFeature>>;
 
 const geojsonFormat = new GeoJSON();
@@ -1604,7 +1604,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const overlaps = overlappingBoundaries(source, subject, subjectCoordinates, (feature) =>
         !(subjectKind === "Cell" && feature.get("annotation_kind") === "Nucleus" && String(feature.get("parent_cell_id") ?? "") === subjectId) &&
         !(subjectKind === "Nucleus" && feature.get("annotation_kind") === "Cell" && featureIdentifier(feature) === parentCellId),
-        subjectKind === "Type region" ? TYPE_REGION_TRIM_KINDS : PROFILE_BOUNDARY_KINDS
+        subjectKind === "Type region" || subjectKind === "Empty" ? AREA_TRIM_KINDS : PROFILE_BOUNDARY_KINDS
       );
       // A nucleus belongs inside its cell: trimming a nucleus also cuts off what sticks out of its
       // cell, and trimming a cell does so for its own nuclei, even where nothing else lies.
@@ -1649,7 +1649,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         }
         if (!changed) {
           onOperationErrorRef.current(subjectKind === "Empty"
-            ? "This empty region does not overlap another editable cell, nucleus, or empty region."
+            ? "This empty region does not overlap another editable cell, nucleus, empty region, or type region."
             : subjectKind === "Type region"
             ? "This type region does not overlap another editable cell, nucleus, empty region, or type region."
             : "Nothing to trim: this boundary overlaps no other editable cell, nucleus, or empty region, and no nucleus sticks out of its cell.");

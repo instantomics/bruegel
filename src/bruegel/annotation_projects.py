@@ -651,6 +651,16 @@ def load_manifest(path: str | Path) -> BruegelManifest:
         raise ManifestError(f"invalid {path}: {error}") from error
 
 
+def project_from_config(config: ProjectConfig | dict, root: str | Path) -> AnnotationProject:
+    """A project a host made itself, without a ``bruegel.toml``: ``config`` as one
+    ``[[projects]]`` entry of a manifest, its paths relative to ``root`` (or ``output://``),
+    checked as a manifest's are. The host keeps it in its own catalog."""
+    if not isinstance(config, ProjectConfig):
+        config = ProjectConfig.model_validate(config)
+    root = Path(root).resolve()
+    return _resolve_project(root / "<host>", config)
+
+
 def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationProject:
     root = manifest_path.parent.resolve()
     output_path = _resolve_confined(root, config.output_path, "output_path")
@@ -838,5 +848,6 @@ __all__ = [
     "ProjectCatalog",
     "discover_annotation_projects",
     "load_manifest",
+    "project_from_config",
     "zone_choices",
 ]

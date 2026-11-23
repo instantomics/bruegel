@@ -1332,7 +1332,16 @@ def create_annotation_app(
     restart_callback: Callable[[], None] | None = None,
     proxy_prefix: str = "",
     view_roots: list[str | Path] | None = None,
+    guard: Guard | None = None,
+    frame_ancestors: str = "'none'",
 ) -> FastAPI:
+    """Bruegel's annotation server.
+
+    A host that embeds Bruegel (ALN) passes its own ``catalog`` (anything with ``get``,
+    ``refresh`` and iteration over projects, see ``project_from_config``), a ``guard`` that
+    says who may read or change which project, and ``frame_ancestors`` (``"'self'"``) to be
+    shown in a frame of its own pages. Without them it serves folders on disk, as for Iomix.
+    """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
     csrf_token = secrets.token_urlsafe(32)
@@ -1387,8 +1396,25 @@ def create_annotation_app(
     app.state.view_roots = tuple(Path(root).resolve() for root in (view_roots or roots or []))
     normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
 
+    def secure(response: Response) -> Response:
+        return _secure_response(response, frame_ancestors)
+
     @app.middleware("http")
     async def request_guards(request: Request, call_next):
+        if guard is not None:
+            project_id, action = guarded_request(request)
+            if not guard(request, project_id, action):
+                return secure(
+                    _error_response(
+                        BackendError(
+                            "forbidden",
+                            "You may not read this."
+                            if action == "read"
+                            else "You may not change this.",
+                            status_code=403,
+                        )
+                    )
+                )
         length = request.headers.get("content-length")
         if length is not None:
             try:
@@ -1396,7 +1422,7 @@ def create_annotation_app(
             except ValueError:
                 too_large = True
             if too_large:
-                return _secure_response(
+                return secure(
                     _error_response(
                         BackendError(
                             "request_too_large",
@@ -1407,7 +1433,7 @@ def create_annotation_app(
                 )
         if request.method in _MUTATING_METHODS:
             if request.headers.get("X-Bruegel-CSRF") != csrf_token:
-                return _secure_response(
+                return secure(
                     _error_response(
                         BackendError(
                             "csrf_invalid", "Missing or invalid CSRF token.", status_code=403
@@ -1418,7 +1444,7 @@ def create_annotation_app(
             if origin is not None and not _same_origin(
                 request, origin, external_origin=app.state.external_origin
             ):
-                return _secure_response(
+                return secure(
                     _error_response(
                         BackendError(
                             "origin_invalid",
@@ -1431,7 +1457,7 @@ def create_annotation_app(
             async for chunk in request.stream():
                 chunks.extend(chunk)
                 if len(chunks) > max_request_bytes:
-                    return _secure_response(
+                    return secure(
                         _error_response(
                             BackendError(
                                 "request_too_large",
@@ -1442,7 +1468,7 @@ def create_annotation_app(
                     )
             request._body = bytes(chunks)
         response = await call_next(request)
-        return _secure_response(response)
+        return secure(response)
 
     @app.exception_handler(BackendError)
     async def backend_error_handler(_request: Request, error: BackendError):
@@ -1475,7 +1501,7 @@ def create_annotation_app(
         return {"restarting": True}
 
     @app.get("/api/v1/annotations", response_model=DashboardResponse)
-    def dashboard() -> DashboardResponse:
+    def dashboard(request: Request) -> DashboardResponse:
         catalog.refresh()
         rows = [
             ProjectSummary(
@@ -1491,6 +1517,7 @@ def create_annotation_app(
                 href=f"{normalized_prefix}/annotations/{project.project_id}/",
             )
             for project in catalog
+            if guard is None or guard(request, project.project_id, "read")
         ]
         return DashboardResponse(
             projects=rows,
@@ -3007,6 +3034,33 @@ def _normalize_external_origin(value: str | None) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+#: ``guard(request, project_id, action)``: may this request read (``"read"``) or change
+#: (``"write"``) this project? ``project_id`` is ``None`` for what belongs to no project
+#: (the list of projects, panels, direct views, assets).
+Guard = Callable[[Request, "str | None", Literal["read", "write"]], bool]
+
+_PROJECT_PATH = re.compile(r"^/(?:api/v1/)?annotations/([^/]+)(?:/|$)")
+
+
+def guarded_request(request: Request) -> tuple[str | None, Literal["read", "write"]]:
+    """Which project a request is about, and whether it changes anything.
+
+    Writing is what changes files: a group's shapes (``/groups/...``), a panel, a restart.
+    The other POSTs (assistance, enrichment, densities, category styles) compute and keep
+    nothing, so they are reads.
+    """
+    path = request.url.path
+    root = request.scope.get("root_path", "")
+    if root and path.startswith(root):
+        path = path[len(root):] or "/"
+    match = _PROJECT_PATH.match(path)
+    project_id = match.group(1) if match else None
+    writes = request.method in _MUTATING_METHODS and (
+        "/groups/" in path or path.startswith(("/api/v1/panels", "/api/v1/restart"))
+    )
+    return project_id, "write" if writes else "read"
+
+
 def _error_response(error: BackendError) -> JSONResponse:
     payload = ErrorResponse(
         error=ErrorBody(code=error.code, message=str(error), details=error.details)
@@ -3014,12 +3068,12 @@ def _error_response(error: BackendError) -> JSONResponse:
     return JSONResponse(payload.model_dump(mode="json"), status_code=error.status_code)
 
 
-def _secure_response(response: Response) -> Response:
+def _secure_response(response: Response, frame_ancestors: str = "'none'") -> Response:
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
         "script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
-        "frame-ancestors 'none'",
+        f"frame-ancestors {frame_ancestors}",
     )
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "same-origin")
@@ -3932,6 +3986,8 @@ def _frontend_html(project_id: str, csrf_token: str, proxy_prefix: str = "") -> 
 __all__ = [
     "MAX_REQUEST_BYTES",
     "FilesystemGroupStore",
+    "Guard",
+    "guarded_request",
     "canonical_revision",
     "create_annotation_app",
 ]

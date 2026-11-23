@@ -20,6 +20,7 @@ from bruegel.annotation_projects import ManifestError, discover_annotation_proje
 from bruegel.annotation_server import _load_overlay, create_annotation_app
 from bruegel.annotations import normalize_polygon_annotations
 from bruegel.direct_view import DirectSpatialView, encode_direct_view, resolve_direct_view
+from bruegel._zarr import create_array, open_group_v2
 
 EMPTY = {"type": "FeatureCollection", "features": []}
 
@@ -27,11 +28,11 @@ EMPTY = {"type": "FeatureCollection", "features": []}
 def _write_project(root: Path) -> None:
     image_path = root / "input" / "image.ome.zarr"
     image_path.parent.mkdir(exist_ok=True)
-    group = zarr.open_group(str(image_path), mode="w", zarr_format=2)
-    level_zero = group.create_array("0", shape=(3, 515, 517), chunks=(3, 64, 64), dtype="u1")
+    group = open_group_v2(str(image_path))
+    level_zero = create_array(group, "0", shape=(3, 515, 517), chunks=(3, 64, 64), dtype="u1")
     for channel, value in enumerate((20, 80, 140)):
         level_zero[channel, :, :] = value
-    level_one = group.create_array("1", shape=(3, 258, 259), chunks=(3, 64, 64), dtype="u1")
+    level_one = create_array(group, "1", shape=(3, 258, 259), chunks=(3, 64, 64), dtype="u1")
     for channel, value in enumerate((30, 90, 150)):
         level_one[channel, :, :] = value
     group.attrs["multiscales"] = [
@@ -261,8 +262,8 @@ def test_stateless_direct_view_resolves_confined_resources_and_transforms_points
 ) -> None:
     original, root = project_client
     dapi_path = root / "input" / "dapi.ome.zarr"
-    dapi = zarr.open_group(str(dapi_path), mode="w", zarr_format=2)
-    dapi.create_array("0", data=np.full((515, 517), 120, dtype=np.uint16))
+    dapi = open_group_v2(str(dapi_path))
+    create_array(dapi, "0", data=np.full((515, 517), 120, dtype=np.uint16))
     dapi.attrs["multiscales"] = [
         {
             "version": "0.4",

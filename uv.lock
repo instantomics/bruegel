@@ -140,7 +140,7 @@ requires-dist = [
     { name = "tiffslide" },
     { name = "uvicorn", marker = "extra == 'annotation'", specifier = ">=0.35" },
     { name = "uvicorn", marker = "extra == 'dev'", specifier = ">=0.35" },
-    { name = "zarr", specifier = ">=3" },
+    { name = "zarr", specifier = ">=2.18" },
 ]
 provides-extras = ["annotation", "dev"]
 

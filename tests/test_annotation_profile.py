@@ -17,6 +17,7 @@ from bruegel.annotation_profiles import (
 from bruegel.annotation_projects import ManifestError, discover_annotation_projects
 from bruegel.annotation_server import create_annotation_app
 from bruegel.annotations import VectorAnnotation, normalize_polygon_annotations
+from bruegel._zarr import create_array, open_group_v2
 
 
 def _polygon(xmin: float, ymin: float, xmax: float, ymax: float) -> Polygon:
@@ -48,8 +49,8 @@ def _annotation(
 
 def _write_profile_project(root: Path) -> None:
     raster_path = root / "image.ome.zarr"
-    raster = zarr.open_group(str(raster_path), mode="w", zarr_format=2)
-    raster.create_array("0", data=np.zeros((1, 16, 16), dtype=np.uint8))
+    raster = open_group_v2(str(raster_path))
+    create_array(raster, "0", data=np.zeros((1, 16, 16), dtype=np.uint8))
     raster.attrs["multiscales"] = [
         {
             "version": "0.4",

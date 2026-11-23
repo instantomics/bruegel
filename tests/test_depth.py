@@ -15,15 +15,16 @@ from test_annotation_assistance import _collection, _feature, _polygon, _route_c
 from bruegel.annotation_projects import ProjectCatalog, ResolvedOverlay
 from bruegel.annotation_server import BackendError, _read_raster_tile, create_annotation_app
 from bruegel.depth import DepthAxis, DepthRange
+from bruegel._zarr import create_array, open_group_v2
 
 
 def test_mean_projection_precedes_common_contrast_and_never_normalizes_per_tile(tmp_path):
     path = tmp_path / "image.zarr"
-    root = zarr.open_group(str(path), mode="w")
+    root = open_group_v2(str(path))
     volume = np.stack([np.full((512, 512), value, dtype=np.float32) for value in (0, 100, 300)])[
         None
     ]
-    root.create_array("0", data=volume, chunks=(1, 1, 256, 256))
+    create_array(root, "0", data=volume, chunks=(1, 1, 256, 256))
     root.attrs["multiscales"] = [{"axes": ["c", "z", "y", "x"], "datasets": [{"path": "0"}]}]
     root.attrs["bruegel"] = {"display_range": [0, 200]}
 

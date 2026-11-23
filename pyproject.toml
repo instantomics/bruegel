@@ -28,7 +28,7 @@ dependencies = [
     "scipy",
     "shapely>=2",
     "tiffslide",
-    "zarr>=3",
+    "zarr>=2.18",
 ]
 dynamic = ["version", "readme"]
 license = {text = "MIT"}

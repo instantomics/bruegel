@@ -9,9 +9,9 @@ from typing import Any
 
 import numpy as np
 import tiffslide
-import zarr
 from numcodecs import Blosc
 
+from ._zarr import create_array, open_group_v2
 from .acquisition import file_md5
 
 PYRAMID_MARKER = ".complete.json"
@@ -173,18 +173,18 @@ def _write_pyramid(
             clevel=config["compression_level"],
             shuffle=Blosc.BITSHUFFLE,
         )
-        root = zarr.open_group(str(staging), mode="w", zarr_format=2)
+        root = open_group_v2(str(staging))
         datasets = []
         for level, (level_height, level_width) in enumerate(dimensions):
-            array = root.create_array(
+            array = create_array(root,
                 str(level),
                 shape=(3, level_height, level_width),
                 chunks=(3, min(chunk_y, level_height), min(chunk_x, level_width)),
                 dtype="u1",
-                compressors=compressor,
+                compressor=compressor,
                 fill_value=255,
                 overwrite=False,
-                chunk_key_encoding={"name": "v2", "separator": "/"},
+                slash_keys=True,
             )
             array.attrs["_ARRAY_DIMENSIONS"] = ["c", "y", "x"]
             if level == 0:

@@ -10,6 +10,8 @@ from typing import Any, Literal
 
 import numpy as np
 
+from ._zarr import create_array, open_group_v2
+
 _CACHE_SCHEMA_VERSION = 2
 
 
@@ -221,10 +223,9 @@ def _write_cache(
 ) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
-    import zarr
 
-    root = zarr.open_group(str(path), mode="w", zarr_format=2)
-    root.create_array(
+    root = open_group_v2(str(path))
+    create_array(root,
         "coordinates_yx",
         data=np.asarray(coordinates_yx, dtype="f4"),
         chunks=(min(max(len(coordinates_yx), 1), 65_536), 2),
@@ -235,7 +236,7 @@ def _write_cache(
         ("indptr", matrix.indptr),
     ):
         values = np.asarray(values)
-        root.create_array(
+        create_array(root,
             name,
             data=values,
             chunks=(min(max(len(values), 1), 262_144),),

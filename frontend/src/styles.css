@@ -3935,3 +3935,177 @@ code,
   font-size: 10px;
   font-weight: 500;
 }
+
+/* A gene typed with suggestions under it. */
+.expression-add {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 6px;
+}
+
+.gene-combobox {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.gene-combobox > .bi-search {
+  position: absolute;
+  top: 50%;
+  left: 9px;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 12px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.gene-combobox > input {
+  width: 100%;
+  min-height: 32px;
+  padding: 5px 9px 5px 28px;
+  font-size: 12.5px;
+}
+
+.gene-combobox-busy {
+  position: absolute;
+  top: 50%;
+  right: 9px;
+  width: 10px;
+  height: 10px;
+  margin-top: -5px;
+  border: 2px solid var(--pt-border-strong, #b8c0c9);
+  border-top-color: var(--pt-accent, #2463a8);
+  border-radius: 50%;
+  animation: gene-combobox-spin 0.7s linear infinite;
+}
+
+@keyframes gene-combobox-spin {
+  to { transform: rotate(360deg); }
+}
+
+.gene-combobox-list {
+  z-index: 200;
+  max-height: 260px;
+  overflow-y: auto;
+  margin: 0;
+  padding: 4px;
+  list-style: none;
+  background: var(--pt-surface, #fff);
+  border: 1px solid var(--pt-border, #d9dde2);
+  border-radius: 10px;
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.3);
+}
+
+.gene-combobox-list > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0 8px;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+
+.gene-combobox-list > li.active {
+  background: var(--pt-accent-subtle, #eaf2fb);
+}
+
+.gene-combobox-list > li.taken {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.gene-combobox-list strong {
+  font-weight: 600;
+}
+
+.gene-combobox-list mark {
+  padding: 0;
+  color: var(--pt-accent, #2463a8);
+  background: none;
+}
+
+.gene-combobox-list code {
+  grid-column: 1;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 10px;
+}
+
+.gene-combobox-list small {
+  grid-column: 2;
+  grid-row: 1 / span 2;
+  align-self: center;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 10.5px;
+}
+
+.gene-combobox-empty {
+  color: var(--pt-text-muted, #68717d);
+  cursor: default !important;
+}
+
+.marker-set-open {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--pt-border, #d9dde2);
+  border-radius: 8px;
+}
+
+.marker-set-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.marker-set-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 1px 2px 1px 8px;
+  background: var(--pt-accent-subtle, #eaf2fb);
+  border-radius: 999px;
+  font-size: 11.5px;
+}
+
+.marker-set-chip button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 50%;
+  cursor: pointer;
+}
+
+.marker-set-chip button:hover {
+  background: rgba(127, 127, 127, 0.25);
+}
+
+.expression-gene-size {
+  margin-left: 5px;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.expression-gene-size-control {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) 42px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 2px 6px;
+  font-size: 11px;
+}
+
+.expression-gene-size-control > span {
+  color: var(--pt-text-muted, #68717d);
+}
+
+.expression-gene-size-control output {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.expression-genes .layer-list-ordered {
+  padding: 0;
+}

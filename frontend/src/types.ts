@@ -199,6 +199,8 @@ export interface ExpressionGene {
   vmax: string;
   /** a marker set: its genes, drawn as one (their mean per bin) */
   set?: { name: string; features: ExpressionFeature[] };
+  /** the squares' size, times a bin's (1 when not given) */
+  size?: number;
 }
 
 export interface ExpressionViewState {

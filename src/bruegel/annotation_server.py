@@ -2727,13 +2727,15 @@ def create_annotation_app(
         y: int,
         request: Request,
         gene: list[str] = Query(
-            description="<feature index>:<colour rrggbb>:<low>:<high>, once per gene; a "
-            "marker set's indices joined by '+' (its genes' mean)"
+            description="<feature index>:<colour rrggbb>:<low>:<high>[:<size>], once per gene, "
+            "the top one first; a marker set's indices joined by '+' (its genes' mean); size: "
+            "the bins' squares times this (1: as large as the bin)"
         ),
     ) -> Response:
-        """Several genes at once, each in its colour: a bin takes the colours of its genes in
-        proportion to how far each is in its range, and is as strong as its strongest. A
-        marker set is one colour, its value per bin the mean of its genes."""
+        """Several genes at once, each in its colour, the first on top of the next: a bin is
+        transparent at a gene's low end and solid at its high end, in squares as large as the
+        gene's size says. A marker set is one colour, its value per bin the mean of its
+        genes."""
         project = _project(catalog, project_id)
         expression = _expression(project, expression_id)
         cache = _load_expression_cache(project, expression)
@@ -2745,41 +2747,62 @@ def create_annotation_app(
             parts = item.split(":")
             try:
                 index, color, low, high = parts[0], parts[1], float(parts[2]), float(parts[3])
+                size = float(parts[4]) if len(parts) > 4 else 1.0
             except (IndexError, ValueError) as error:
                 raise BackendError("annotation_expression_genes_invalid",
-                                   f"{item!r}: <index>:<rrggbb>:<low>:<high>",
+                                   f"{item!r}: <index>:<rrggbb>:<low>:<high>[:<size>]",
                                    status_code=422) from error
+            if len(parts) > 5 or not (np.isfinite(size) and 0.1 <= size <= 5):
+                raise BackendError("annotation_expression_genes_invalid",
+                                   f"{item!r}: a size from 0.1 to 5.", status_code=422)
             indices = _feature_indices(cache, index)
             if not (np.isfinite(low) and np.isfinite(high) and high > low):
                 raise BackendError("annotation_expression_range_invalid",
                                    f"{item!r}: high must be above low.", status_code=422)
-            genes.append((indices, _hex_rgb(color), low, high))
-        key = (cache.identity, tuple(genes))
-        layer = genes_layers.get(key)
-        if layer is None:
-            layer = _genes_layer(cache, genes)
-            genes_layers[key] = layer
-            if len(genes_layers) > _FEATURE_CACHE_SIZE:
-                genes_layers.popitem(last=False)
-        else:
-            genes_layers.move_to_end(key)
+            genes.append((indices, _hex_rgb(color), low, high, size))
+        layers = []
+        for indices, rgb, low, high, _size in genes:
+            key = (cache.identity, indices, rgb, low, high)
+            layer = genes_layers.get(key)
+            if layer is None:
+                layer = _genes_layer(cache, [(indices, rgb, low, high)])
+                genes_layers[key] = layer
+                if len(genes_layers) > _FEATURE_CACHE_SIZE:
+                    genes_layers.popitem(last=False)
+            else:
+                genes_layers.move_to_end(key)
+            layers.append(layer)
         etag = _identity_etag(
             {
                 "cache_identity": cache.identity,
                 "renderer": f"expression-genes-v{_EXPRESSION_RENDERER_VERSION}",
                 "tile_size": TILE_SIZE,
-                "genes": [[list(g[0]), *g[1], g[2], g[3]] for g in genes],
+                "genes": [[list(g[0]), *g[1], g[2], g[3], g[4]] for g in genes],
                 "tile": [z, x, y],
             }
         )
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-        xs, ys, strength, rgba = layer
-        tile = _render_overlay_tile(
-            xs, ys, strength, (0.0, 1.0),
-            dimensions=_project_dimensions(project), z=z, x=x, y=y,
-            lattice=_expression_lattice(cache), colors=rgba,
-        )
+        from PIL import Image
+
+        lattice = _expression_lattice(cache)
+        canvas = None
+        # the last asked for at the bottom, the first on top
+        for (_, _, _, _, size), (xs, ys, strength, rgba) in reversed(list(zip(genes, layers))):
+            image = _overlay_tile_image(
+                xs, ys, strength, (0.0, 1.0),
+                dimensions=_project_dimensions(project), z=z, x=x, y=y,
+                lattice=(lattice[0] * size, lattice[1]) if lattice else None, colors=rgba,
+            )
+            if image is None:
+                canvas = None
+                break
+            canvas = image if canvas is None else Image.alpha_composite(canvas, image)
+        tile = None
+        if canvas is not None:
+            output = io.BytesIO()
+            canvas.save(output, format="PNG", optimize=True)
+            tile = output.getvalue()
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
         return Response(
@@ -3367,12 +3390,16 @@ def _expression_status(
     )
 
 
+_EXPRESSION_CACHES: OrderedDict[tuple[str, str], _ExpressionCache] = OrderedDict()
+_EXPRESSION_CACHES_LOCK = threading.Lock()
+
+
 def _load_expression_cache(
     project: AnnotationProject, expression: ResolvedExpression
 ) -> _ExpressionCache:
-    import pyarrow.parquet as pq
-    import zarr
-
+    """An expression cache, read once while its completion stays the same: every tile asks
+    for it, and its feature table read from many threads at once crashed pyarrow
+    (segmentation fault)."""
     path = expression.cache_path
     _assert_runtime_path(project, path)
     completion_path = path / ".complete.json"
@@ -3382,8 +3409,27 @@ def _load_expression_cache(
             f"Expression cache {expression.config.expression_id!r} is missing or incomplete.",
             status_code=404,
         )
+    completion_bytes = completion_path.read_bytes()
+    key = (str(path.resolve()), hashlib.sha256(completion_bytes).hexdigest())
+    with _EXPRESSION_CACHES_LOCK:
+        cache = _EXPRESSION_CACHES.get(key)
+        if cache is None:
+            cache = _read_expression_cache(expression, path, completion_bytes)
+            _EXPRESSION_CACHES[key] = cache
+            if len(_EXPRESSION_CACHES) > 16:
+                _EXPRESSION_CACHES.popitem(last=False)
+        else:
+            _EXPRESSION_CACHES.move_to_end(key)
+        return cache
+
+
+def _read_expression_cache(
+    expression: ResolvedExpression, path: Path, completion_bytes: bytes
+) -> _ExpressionCache:
+    import pyarrow.parquet as pq
+    import zarr
+
     try:
-        completion_bytes = completion_path.read_bytes()
         completion = json.loads(completion_bytes)
         if not isinstance(completion, dict) or completion.get("schema_version") != 2:
             raise ValueError("unsupported completion schema")
@@ -3985,7 +4031,17 @@ def _category_selection(
     return tuple(zip(genes, (color.lower() for color in colors), sizes, strict=True))
 
 
-def _render_overlay_tile(
+def _render_overlay_tile(*args: Any, **kwargs: Any) -> bytes | None:
+    """``_overlay_tile_image`` as a PNG."""
+    canvas = _overlay_tile_image(*args, **kwargs)
+    if canvas is None:
+        return None
+    output = io.BytesIO()
+    canvas.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def _overlay_tile_image(
     xs: np.ndarray,
     ys: np.ndarray,
     values: np.ndarray,
@@ -3998,7 +4054,7 @@ def _render_overlay_tile(
     zero_transparent: bool = False,
     lattice: tuple[float, float] | None | bool = True,
     colors: np.ndarray | None = None,
-) -> bytes | None:
+) -> Any:
     """A tile of points: bins of a grid (Visium HD) as squares of the bin's size, turned as
     the grid is (``lattice``: (side in image pixels, angle in radians); True: found from the
     points themselves; None/False: dots), at every zoom: a bin smaller than a pixel gives
@@ -4066,9 +4122,7 @@ def _render_overlay_tile(
             else:
                 for px, py, fill in zip(pxs, pys, fills, strict=True):
                     draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=fill)
-    output = io.BytesIO()
-    canvas.save(output, format="PNG", optimize=True)
-    return output.getvalue()
+    return canvas
 
 
 _LATTICES: OrderedDict[tuple[Any, ...], tuple[float, float] | None] = OrderedDict()

@@ -1,5 +1,5 @@
 """Gene expression of binned data (Visium HD) on the map: bins as squares of the bin's size,
-turned as the grid is, and several genes at once, each in its colour."""
+turned as the grid is, and several genes at once, each in its colour, in order and size."""
 
 from __future__ import annotations
 
@@ -126,8 +126,31 @@ def test_bins_fill_their_squares_and_several_genes_have_their_colours(tmp_path: 
     r, g, b, a = at(only_top)
     assert b > 200 and r < 40 and a > 0
     r, g, b, a = at(both)
-    assert r > 90 and b > 90  # the two colours mixed
+    assert r > 200 and b < 40  # the first asked for is on top
     assert at(neither)[3] == 0
+
+    # the other way round: the top gene's colour where both are
+    swapped = _pixels(client.get(
+        "/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
+        params=[("gene", f"{beta['feature_index']}:0000ff:0:{beta['default_vmax']}"),
+                ("gene", f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}")]))
+    x0, y0 = xy[both]
+    r, g, b, a = swapped[int(round(y0)), int(round(x0))]
+    assert b > 200 and r < 40
+
+    # a size: the squares half as wide cover about a quarter of the area
+    half = _pixels(client.get(
+        "/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
+        params={"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}:0.5"}))
+    full = _pixels(client.get(
+        "/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
+        params={"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}"}))
+    ratio = (half[..., 3] > 0).sum() / (full[..., 3] > 0).sum()
+    assert 0.15 < ratio < 0.5, ratio  # 3 px squares: their edges round up
+    for size in ("0", "9", "x"):
+        response = client.get("/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
+                               params={"gene": f"{alpha['feature_index']}:ff0000:0:1:{size}"})
+        assert response.status_code == 422
 
     bad = client.get("/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
                      params={"gene": f"{alpha['feature_index']}:red:0:1"})
@@ -282,3 +305,17 @@ def test_a_marker_set_is_one_colour_its_genes_mean(tmp_path: Path) -> None:
         response = client.get("/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
                               params={"gene": f"{bad}:00ff00:0:1"})
         assert response.status_code in (404, 422), bad
+
+
+def test_an_expression_cache_is_read_once_also_from_many_threads(tmp_path: Path) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+
+    from bruegel import annotation_server
+
+    client = _project(tmp_path)
+    annotation_server._EXPRESSION_CACHES.clear()
+    url = "/api/v1/annotations/bins/expressions/genes/features"
+    with ThreadPoolExecutor(8) as pool:
+        replies = list(pool.map(lambda _: client.get(url, params={"q": "a"}).status_code, range(24)))
+    assert replies == [200] * 24
+    assert len(annotation_server._EXPRESSION_CACHES) == 1

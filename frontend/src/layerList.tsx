@@ -1,15 +1,17 @@
-// The layers as one list, top first. A layer is moved by its handle: dragged, or with the
+// The layers as one list, top first (and the genes of an expression layer, the same way). A layer is moved by its handle: dragged, or with the
 // arrow keys while the handle has the focus.
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { ExpressionLayerSpec } from "./types";
 
 export function LayerList({
   order,
+  label = "Layers, top first",
   labelOf,
   render,
   onMove
 }: {
   order: string[];
+  label?: string;
   labelOf: (key: string) => string;
   render: (key: string) => ReactNode;
   onMove: (key: string, to: number) => void;
@@ -34,7 +36,7 @@ export function LayerList({
 
   const items = order.map((key) => ({ key, content: render(key) })).filter((item) => item.content !== null);
   return (
-    <ol className="layer-list-ordered" aria-label="Layers, top first">
+    <ol className="layer-list-ordered" aria-label={label}>
       {items.map(({ key, content }) => {
         const label = labelOf(key);
         const index = order.indexOf(key);

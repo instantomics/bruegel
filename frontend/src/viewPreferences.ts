@@ -450,7 +450,8 @@ export function loadExpressionViewStates(project: ProjectDetail): ExpressionView
             color: gene.color,
             vmin: gene.vmin,
             vmax: gene.vmax,
-            ...(validSet ? { set: { name: set.name, features: set.features } } : {})
+            ...(validSet ? { set: { name: set.name, features: set.features } } : {}),
+            ...(typeof gene.size === "number" && gene.size >= 0.1 && gene.size <= 5 ? { size: gene.size } : {})
           });
         }
       }

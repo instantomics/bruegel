@@ -253,7 +253,7 @@ function expressionTileUrl(
   levelCount: number,
   tileCoordinate: number[] | null
 ): string | undefined {
-  // the genes whose range can be read: each in its colour, together in one tile
+  // the genes whose range can be read: each in its colour and size, the first on top, in one tile
   const genes = (state?.genes ?? []).filter((gene) => {
     const low = Number(gene.vmin);
     const high = Number(gene.vmax);
@@ -263,7 +263,7 @@ function expressionTileUrl(
   const path = tileUrl(expression.genes_tile_url, levelCount, tileCoordinate);
   if (!path) return undefined;
   const query = genes
-    .map((gene) => `gene=${encodeURIComponent(`${channelIndices(gene)}:${gene.color.replace("#", "")}:${gene.vmin}:${gene.vmax}`)}`)
+    .map((gene) => `gene=${encodeURIComponent(`${channelIndices(gene)}:${gene.color.replace("#", "")}:${gene.vmin}:${gene.vmax}${gene.size && gene.size !== 1 ? `:${gene.size}` : ""}`)}`)
     .join("&");
   return `${path}${path.includes("?") ? "&" : "?"}${query}`;
 }

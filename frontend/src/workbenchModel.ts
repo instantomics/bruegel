@@ -108,7 +108,7 @@ export function initialExpressionViewStates(project: ProjectDetail): ExpressionV
   return Object.fromEntries(
     project.expressions.map((expression) => [
       expression.expression_id,
-      { feature: null, vmin: "", vmax: "" }
+      { genes: [] }
     ])
   );
 }

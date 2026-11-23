@@ -75,8 +75,8 @@ RASTER_RENDERER_VERSION = "jpeg-raster-v3"
 RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
-_OVERLAY_RENDERER_VERSION = 3
-_EXPRESSION_RENDERER_VERSION = 2
+_OVERLAY_RENDERER_VERSION = 4
+_EXPRESSION_RENDERER_VERSION = 3
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
@@ -343,6 +343,8 @@ class ExpressionDescriptor(ApiModel):
     normalization: ExpressionNormalization | None
     search_url: str
     tile_url: str
+    #: several genes at once: {z}/{x}/{y}, then ?gene=<index>:<rrggbb>:<low>:<high> per gene
+    genes_tile_url: str = ""
 
 
 class ExpressionFeature(ApiModel):
@@ -2593,6 +2595,81 @@ def create_annotation_app(
             x=x,
             y=y,
             zero_transparent=True,
+            lattice=_expression_lattice(cache),
+        )
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/png",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
+    genes_layers: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/genes/{z}/{x}/{y}.png"
+    )
+    def expression_genes_tile(
+        project_id: str,
+        expression_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        gene: list[str] = Query(
+            description="<feature index>:<colour rrggbb>:<low>:<high>, once per gene"
+        ),
+    ) -> Response:
+        """Several genes at once, each in its colour: a bin takes the colours of its genes in
+        proportion to how far each is in its range, and is as strong as its strongest."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        if not 1 <= len(gene) <= 12:
+            raise BackendError("annotation_expression_genes_invalid",
+                               "Ask for one to twelve genes.", status_code=422)
+        genes = []
+        for item in gene:
+            parts = item.split(":")
+            try:
+                index, color, low, high = int(parts[0]), parts[1], float(parts[2]), float(parts[3])
+            except (IndexError, ValueError) as error:
+                raise BackendError("annotation_expression_genes_invalid",
+                                   f"{item!r}: <index>:<rrggbb>:<low>:<high>",
+                                   status_code=422) from error
+            if not 0 <= index < len(cache.features):
+                raise BackendError("annotation_expression_feature_not_found",
+                                   "Unknown expression feature index.", status_code=404)
+            if not (np.isfinite(low) and np.isfinite(high) and high > low):
+                raise BackendError("annotation_expression_range_invalid",
+                                   f"{item!r}: high must be above low.", status_code=422)
+            genes.append((index, _hex_rgb(color), low, high))
+        key = (cache.identity, tuple(genes))
+        layer = genes_layers.get(key)
+        if layer is None:
+            layer = _genes_layer(cache, genes)
+            genes_layers[key] = layer
+            if len(genes_layers) > _FEATURE_CACHE_SIZE:
+                genes_layers.popitem(last=False)
+        else:
+            genes_layers.move_to_end(key)
+        etag = _identity_etag(
+            {
+                "cache_identity": cache.identity,
+                "renderer": f"expression-genes-v{_EXPRESSION_RENDERER_VERSION}",
+                "tile_size": TILE_SIZE,
+                "genes": [list(g[:1]) + list(g[1]) + list(g[2:]) for g in genes],
+                "tile": [z, x, y],
+            }
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        xs, ys, strength, rgba = layer
+        tile = _render_overlay_tile(
+            xs, ys, strength, (0.0, 1.0),
+            dimensions=_project_dimensions(project), z=z, x=x, y=y,
+            lattice=_expression_lattice(cache), colors=rgba,
         )
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
@@ -2787,6 +2864,9 @@ def _describe_project(
                 tile_url=(
                     f"{api_root}/expressions/"
                     f"{config.expression_id}/features/{{feature_index}}/{{z}}/{{x}}/{{y}}.png"
+                ),
+                genes_tile_url=(
+                    f"{api_root}/expressions/{config.expression_id}/genes/{{z}}/{{x}}/{{y}}.png"
                 ),
             )
         )
@@ -3798,7 +3878,13 @@ def _render_overlay_tile(
     x: int,
     y: int,
     zero_transparent: bool = False,
+    lattice: tuple[float, float] | None | bool = True,
+    colors: np.ndarray | None = None,
 ) -> bytes | None:
+    """A tile of points: bins of a grid (Visium HD) as squares of the bin's size, turned as
+    the grid is (``lattice``: (side in image pixels, angle in radians); True: found from the
+    points themselves; None/False: dots), other points as dots. ``colors``: an RGBA per
+    point; else magma over ``value_range``."""
     from PIL import Image, ImageDraw
 
     height, width, shapes = dimensions
@@ -3808,30 +3894,147 @@ def _render_overlay_tile(
     scale = 2 ** (max_zoom - z)
     if x * TILE_SIZE * scale >= width or y * TILE_SIZE * scale >= height:
         return None
+    if lattice is True:
+        lattice = _lattice(xs, ys)
     canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
     if z >= max(0, max_zoom - 5):
         xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
         ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
         radius = max(1.0, 4.0 / scale)
-        margin = radius * scale
+        margin = max(radius * scale, lattice[0] if lattice else 0.0)
         left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
         selected = (
             np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
             + left
         )
+        if zero_transparent:
+            selected = selected[values[selected] > 0]
+        if colors is None:
+            low, high = value_range
+            fractions = np.clip((values[selected] - low) / (high - low), 0.0, 1.0)
+            rgba = [(*_magma(float(f)), 185) for f in fractions]
+        else:
+            rgba = [tuple(int(v) for v in colors[i]) for i in selected]
+        pxs = (xs[selected] - xmin) / scale
+        pys = (ys[selected] - ymin) / scale
         draw = ImageDraw.Draw(canvas, "RGBA")
-        low, high = value_range
-        for index in selected:
-            if zero_transparent and values[index] <= 0:
-                continue
-            px = (float(xs[index]) - xmin) / scale
-            py = (float(ys[index]) - ymin) / scale
-            fraction = max(0.0, min(1.0, (float(values[index]) - low) / (high - low)))
-            color = _magma(fraction)
-            draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(*color, 185))
+        if lattice:
+            side = lattice[0] / scale
+            if side < 2.5:  # smaller than a few pixels: turning shows nothing
+                half = max(side / 2, 0.5)
+                for px, py, color in zip(pxs, pys, rgba, strict=True):
+                    draw.rectangle((px - half, py - half, px + half, py + half), fill=color)
+            else:
+                corners = _square_corners(side, lattice[1])
+                for px, py, color in zip(pxs, pys, rgba, strict=True):
+                    draw.polygon([(px + cx, py + cy) for cx, cy in corners], fill=color)
+        else:
+            for px, py, color in zip(pxs, pys, rgba, strict=True):
+                draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=color)
     output = io.BytesIO()
     canvas.save(output, format="PNG", optimize=True)
     return output.getvalue()
+
+
+_LATTICES: OrderedDict[tuple[Any, ...], tuple[float, float] | None] = OrderedDict()
+
+
+def _lattice(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float] | None:
+    """(side, angle) when the points are the bins of a square grid (most have a nearest
+    neighbour at one same distance), else None. The angle is the grid's turn against the
+    image, in radians (the bins' sides follow it)."""
+    n = len(xs)
+    if n < 50:
+        return None
+    key = (n, float(xs[0]), float(xs[-1]), float(ys[n // 2]), float(ys[n // 3]))
+    if key in _LATTICES:
+        _LATTICES.move_to_end(key)
+        return _LATTICES[key]
+    from scipy.spatial import cKDTree
+
+    points = np.column_stack([np.asarray(xs, np.float64), np.asarray(ys, np.float64)])
+    tree = cKDTree(points)
+    sample = points[np.random.default_rng(0).choice(n, min(n, 4000), replace=False)]
+    distance, index = tree.query(sample, k=2)
+    nearest = distance[:, 1]
+    side = float(np.median(nearest))
+    result = None
+    if side > 0 and float(np.mean(np.abs(nearest - side) < 0.1 * side)) > 0.8:
+        vectors = points[index[:, 1]] - sample
+        theta = np.arctan2(vectors[:, 1], vectors[:, 0])
+        angle = float(np.arctan2(np.mean(np.sin(4 * theta)), np.mean(np.cos(4 * theta))) / 4)
+        result = (side, angle)
+    _LATTICES[key] = result
+    if len(_LATTICES) > 64:
+        _LATTICES.popitem(last=False)
+    return result
+
+
+def _square_corners(side: float, angle: float) -> list[tuple[float, float]]:
+    """The corners of a bin around its centre, turned as the grid is (a hair larger, so
+    neighbours leave no seam)."""
+    half = side / 2 * 1.04
+    cos, sin = math.cos(angle), math.sin(angle)
+    return [(cx * cos - cy * sin, cx * sin + cy * cos)
+            for cx, cy in ((-half, -half), (half, -half), (half, half), (-half, half))]
+
+
+def _expression_lattice(cache: _ExpressionCache) -> tuple[float, float] | None:
+    """The grid of all the cache's bins (a gene's own bins may be few and far apart)."""
+    key = ("expression", cache.identity)
+    if key in _LATTICES:
+        return _LATTICES[key]
+    coordinates = np.asarray(cache.coordinates_yx[:], dtype=np.float64)
+    order = np.argsort(coordinates[:, 1], kind="stable")
+    found = _lattice(coordinates[order, 1], coordinates[order, 0])
+    _LATTICES[key] = found
+    return found
+
+
+def _hex_rgb(value: str) -> tuple[int, int, int]:
+    value = value.strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        raise BackendError("annotation_color_invalid", f"{value!r} is no colour (rrggbb).",
+                           status_code=422)
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def _genes_layer(
+    cache: _ExpressionCache, genes: list[tuple[int, tuple[int, int, int], float, float]]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Several genes in their colours, per bin: each gene's share of the colour by how far
+    its value is in its range (``low``..``high``), the bin as strong as its strongest gene;
+    bins where none of them was counted are left out. (xs, ys, strength, RGBA), by x."""
+    rows_all, strengths, color_all = [], [], []
+    for index, rgb, low, high in genes:
+        start, end = int(cache.indptr[index]), int(cache.indptr[index + 1])
+        rows = np.asarray(cache.indices[start:end], dtype=np.int64)
+        values = np.asarray(cache.data[start:end], dtype=np.float64)
+        keep = np.isfinite(values) & (values > low)
+        t = np.clip((values[keep] - low) / (high - low), 0.0, 1.0)
+        rows_all.append(rows[keep])
+        strengths.append(t)
+        color_all.append(np.tile(np.asarray(rgb, np.float64), (int(keep.sum()), 1)))
+    rows = np.concatenate(rows_all) if rows_all else np.empty(0, np.int64)
+    if not len(rows):
+        empty = np.empty(0)
+        return empty, empty, empty, np.empty((0, 4), np.uint8)
+    t = np.concatenate(strengths)
+    rgb = np.concatenate(color_all)
+    unique, inverse = np.unique(rows, return_inverse=True)
+    weight = np.zeros(len(unique))
+    mixed = np.zeros((len(unique), 3))
+    strongest = np.zeros(len(unique))
+    np.add.at(weight, inverse, t)
+    np.add.at(mixed, inverse, rgb * t[:, None])
+    np.maximum.at(strongest, inverse, t)
+    mixed /= np.maximum(weight, 1e-9)[:, None]
+    # transparent at a gene's low end, solid at its high end: faint counts stay faint
+    alpha = (12 + 238 * strongest).clip(0, 255)
+    rgba = np.column_stack([mixed, alpha]).round().astype(np.uint8)
+    coordinates = np.asarray(cache.coordinates_yx[unique], dtype=np.float64)
+    order = np.argsort(coordinates[:, 1], kind="stable")
+    return coordinates[order, 1], coordinates[order, 0], strongest[order], rgba[order]
 
 
 def _render_categorical_overlay_tile(

@@ -3598,3 +3598,59 @@ code,
   border: 1.5px dashed;
   border-radius: 50%;
 }
+
+/* Genes shown together in the expression layer: colour, name, range, remove */
+.expression-genes {
+  display: grid;
+  gap: 4px;
+  margin-top: 6px;
+}
+
+.expression-gene {
+  display: grid;
+  grid-template-columns: 26px minmax(0, 1fr) 56px 56px 22px;
+  align-items: center;
+  gap: 6px;
+}
+
+.expression-gene-head span {
+  font-size: 8px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.expression-gene input[type="color"] {
+  width: 24px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+  background: none;
+  cursor: pointer;
+}
+
+.expression-gene strong {
+  font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.expression-gene .pt-input {
+  min-width: 0;
+  padding: 2px 4px;
+}
+
+.expression-gene-remove {
+  border: 0;
+  background: none;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.expression-gene-remove:hover {
+  color: #b91c1c;
+}

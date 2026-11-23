@@ -163,6 +163,8 @@ export interface ExpressionLayerSpec {
   opacity: number;
   search_url: string;
   tile_url: string;
+  /** Several genes at once: {z}/{x}/{y}, then ?gene=<index>:<rrggbb>:<low>:<high> per gene. */
+  genes_tile_url?: string;
 }
 
 export interface ExpressionFeature {
@@ -178,10 +180,16 @@ export interface ExpressionSearchResponse {
   features: ExpressionFeature[];
 }
 
-export interface ExpressionViewState {
-  feature: ExpressionFeature | null;
+/** One gene shown in the expression layer: its colour and the range from faint to full. */
+export interface ExpressionGene {
+  feature: ExpressionFeature;
+  color: string;
   vmin: string;
   vmax: string;
+}
+
+export interface ExpressionViewState {
+  genes: ExpressionGene[];
 }
 
 export type ExpressionViewStates = Record<string, ExpressionViewState>;

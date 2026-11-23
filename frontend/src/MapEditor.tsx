@@ -243,26 +243,19 @@ function expressionTileUrl(
   levelCount: number,
   tileCoordinate: number[] | null
 ): string | undefined {
-  const vmin = Number(state?.vmin);
-  const vmax = Number(state?.vmax);
-  if (
-    !expression.available ||
-    !state?.feature ||
-    state.vmin.trim() === "" ||
-    state.vmax.trim() === "" ||
-    !Number.isFinite(vmin) ||
-    !Number.isFinite(vmax) ||
-    vmax <= vmin
-  ) {
-    return undefined;
-  }
-  const path = tileUrl(expression.tile_url, levelCount, tileCoordinate)?.replaceAll(
-    "{feature_index}",
-    String(state.feature.feature_index)
-  );
+  // the genes whose range can be read: each in its colour, together in one tile
+  const genes = (state?.genes ?? []).filter((gene) => {
+    const low = Number(gene.vmin);
+    const high = Number(gene.vmax);
+    return gene.vmin.trim() !== "" && gene.vmax.trim() !== "" && Number.isFinite(low) && Number.isFinite(high) && high > low;
+  });
+  if (!expression.available || genes.length === 0 || !expression.genes_tile_url) return undefined;
+  const path = tileUrl(expression.genes_tile_url, levelCount, tileCoordinate);
   if (!path) return undefined;
-  const separator = path.includes("?") ? "&" : "?";
-  return `${path}${separator}vmin=${encodeURIComponent(state.vmin)}&vmax=${encodeURIComponent(state.vmax)}`;
+  const query = genes
+    .map((gene) => `gene=${encodeURIComponent(`${gene.feature.feature_index}:${gene.color.replace("#", "")}:${gene.vmin}:${gene.vmax}`)}`)
+    .join("&");
+  return `${path}${path.includes("?") ? "&" : "?"}${query}`;
 }
 
 function overlayTileUrl(

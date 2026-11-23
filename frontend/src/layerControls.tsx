@@ -10,7 +10,7 @@ CellTranscriptDensityResponse,
 CellViewColorBy,
 ExpressionFeature,
 ExpressionLayerSpec,
-ExpressionViewState,OverlayCategory,
+ExpressionGene,ExpressionViewState,OverlayCategory,
 OverlayLayerSpec,
 OverlayViewState,VectorGroupSpec
 } from "./types";
@@ -598,6 +598,9 @@ export function OverlayControl({
   );
 }
 
+/** Colours for genes shown together: bright enough on H&E, told apart from each other. */
+export const GENE_COLORS = ["#00e676", "#2979ff", "#ffea00", "#ff1744", "#00e5ff", "#ff9100", "#d500f9", "#ffffff", "#76ff03", "#f50057"];
+
 export function ExpressionControl({
   expression,
   setting,
@@ -612,25 +615,27 @@ export function ExpressionControl({
   onViewStateChange: (change: Partial<ExpressionViewState>) => void;
 }) {
   const [query, setQuery] = useState("");
-  const selected = viewState?.feature ?? null;
+  const genes = viewState?.genes ?? [];
   const search = useDebouncedSearch(expression.available ? expression.search_url : null, query, searchExpression);
 
-  function selectFeature(feature: ExpressionFeature): void {
+  function addFeature(feature: ExpressionFeature): void {
     onLayerChange({ visible: true });
-    onViewStateChange({
-      feature,
-      vmin: String(feature.default_vmin),
-      vmax: String(feature.default_vmax)
-    });
     search.dismiss();
+    setQuery("");
+    if (genes.some((gene) => gene.feature.feature_index === feature.feature_index)) return;
+    const used = new Set(genes.map((gene) => gene.color));
+    const color = GENE_COLORS.find((candidate) => !used.has(candidate)) ?? GENE_COLORS[genes.length % GENE_COLORS.length];
+    onViewStateChange({
+      genes: [...genes, { feature, color, vmin: String(feature.default_vmin), vmax: String(feature.default_vmax) }]
+    });
   }
 
-  function resetRange(): void {
-    if (!selected) return;
-    onViewStateChange({
-      vmin: String(selected.default_vmin),
-      vmax: String(selected.default_vmax)
-    });
+  function updateGene(index: number, change: Partial<ExpressionGene>): void {
+    onViewStateChange({ genes: genes.map((gene, at) => (at === index ? { ...gene, ...change } : gene)) });
+  }
+
+  function removeGene(index: number): void {
+    onViewStateChange({ genes: genes.filter((_, at) => at !== index) });
   }
 
   return (
@@ -653,7 +658,7 @@ export function ExpressionControl({
             <p className="expression-diagnostic" key={diagnostic}>{diagnostic}</p>
           ))}
           <label className="expression-search">
-            <span>Find gene by stable ID or symbol</span>
+            <span>Add a gene by stable ID or symbol</span>
             <input
               className="pt-input"
               type="search"
@@ -672,7 +677,7 @@ export function ExpressionControl({
                 <button
                   type="button"
                   key={feature.feature_index}
-                  onClick={() => selectFeature(feature)}
+                  onClick={() => addFeature(feature)}
                 >
                   <span>{feature.feature_symbol ?? feature.feature_id}</span>
                   <code>{feature.feature_id}</code>
@@ -681,39 +686,60 @@ export function ExpressionControl({
               ))}
             </div>
           )}
-          {selected ? (
-            <div className="selected-expression">
-              <div className="selected-expression-id">
-                <span>Selected gene</span>
-                <strong>{selected.feature_symbol ?? selected.feature_id}</strong>
-                <code>{selected.feature_id}</code>
+          {genes.length > 0 ? (
+            <div className="expression-genes" aria-label={`${expression.label} genes shown`}>
+              <div className="expression-gene expression-gene-head">
+                <span />
+                <span>Gene</span>
+                <span>from</span>
+                <span>to</span>
+                <span />
               </div>
-              <div className="expression-range">
-                <label>
-                  <span>vmin</span>
-                  <input
-                    className="pt-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={viewState?.vmin ?? ""}
-                    onChange={(event) => onViewStateChange({ vmin: event.target.value })}
-                  />
-                </label>
-                <label>
-                  <span>vmax</span>
-                  <input
-                    className="pt-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={viewState?.vmax ?? ""}
-                    onChange={(event) => onViewStateChange({ vmax: event.target.value })}
-                  />
-                </label>
-                <Button onClick={resetRange}>Reset range</Button>
-              </div>
+              {genes.map((gene, index) => {
+                const name = gene.feature.feature_symbol ?? gene.feature.feature_id;
+                return (
+                  <div className="expression-gene" key={gene.feature.feature_index}>
+                    <input
+                      type="color"
+                      value={gene.color}
+                      aria-label={`Colour of ${name}`}
+                      onChange={(event) => updateGene(index, { color: event.target.value })}
+                    />
+                    <strong title={gene.feature.feature_id}>{name}</strong>
+                    <input
+                      className="pt-input"
+                      type="text"
+                      inputMode="decimal"
+                      aria-label={`${name}: faint from`}
+                      value={gene.vmin}
+                      onChange={(event) => updateGene(index, { vmin: event.target.value })}
+                    />
+                    <input
+                      className="pt-input"
+                      type="text"
+                      inputMode="decimal"
+                      aria-label={`${name}: full at`}
+                      value={gene.vmax}
+                      onChange={(event) => updateGene(index, { vmax: event.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="expression-gene-remove"
+                      aria-label={`Remove ${name}`}
+                      title={`Remove ${name}`}
+                      onClick={() => removeGene(index)}
+                    >
+                      ×
+                    </button>
+                  </div>
+                );
+              })}
+              {genes.length > 1 && (
+                <p className="expression-prompt">A bin takes the colours of its genes, as much of each as it has.</p>
+              )}
             </div>
           ) : (
-            <p className="expression-prompt">Select one gene to render this layer.</p>
+            <p className="expression-prompt">Add genes to show them, each in its own colour.</p>
           )}
         </div>
       )}

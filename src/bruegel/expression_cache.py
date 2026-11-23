@@ -87,6 +87,7 @@ def build_expression_cache(
         "ordered_observation_hash": _ordered_string_hash(obs_names),
         "ordered_feature_hash": _ordered_string_hash(var_names),
         "parameters": parameters,
+        **({"capture_area_xy": area} if (area := _capture_area(source)) else {}),
         "dimensions": {
             "observations": int(matrix.shape[0]),
             "features": int(matrix.shape[1]),
@@ -141,6 +142,25 @@ def build_expression_cache(
         if backup.exists() and destination.exists():
             _remove_path(backup)
     return destination
+
+
+def _capture_area(source: Path) -> list[list[float]] | None:
+    """The capture area's corners the source names (Visium HD: ``uns['capture_area_xy']``,
+    image pixels, (x, y)), kept with the cache for the viewer's outline of the slide."""
+    import anndata
+
+    adata = anndata.read_h5ad(source, backed="r")
+    try:
+        area = adata.uns.get("capture_area_xy")
+        if area is None:
+            return None
+        area = np.asarray(area, dtype=np.float64)
+        if area.shape != (4, 2) or not np.isfinite(area).all():
+            return None
+        return [[round(float(x), 2), round(float(y), 2)] for x, y in area]
+    finally:
+        if getattr(adata, "file", None) is not None:
+            adata.file.close()
 
 
 def _read_h5ad(

@@ -165,6 +165,10 @@ export interface ExpressionLayerSpec {
   tile_url: string;
   /** Several genes at once: {z}/{x}/{y}, then ?gene=<index>:<rrggbb>:<low>:<high> per gene. */
   genes_tile_url?: string;
+  /** A gene's histogram (values where it was counted): {feature_index}. */
+  histogram_url?: string;
+  /** The slide's capture area, image pixels (x, y), clockwise. */
+  outline?: number[][] | null;
 }
 
 export interface ExpressionFeature {

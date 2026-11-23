@@ -230,6 +230,9 @@ def load_visium_hd(
     adata.obsm["spaceranger_fullres_pixels"] = pixels.copy()
     adata.obsm["spatial_um"] = spatial_um
     adata.uns["bin_size_um"] = bin_size_um
+    area = capture_area_xy(positions)
+    if area is not None:
+        adata.uns["capture_area_xy"] = area
     adata.uns["count_semantics"] = "raw non-negative integer molecules"
     adata.uns["feature_type_filter"] = feature_type
     adata.uns["coordinate_semantics"] = {
@@ -240,6 +243,25 @@ def load_visium_hd(
         "spatial_um": "idealized bin-center micrometers in (x, y) order",
     }
     return adata
+
+
+def capture_area_xy(positions: pd.DataFrame) -> np.ndarray | None:
+    """The corners of the capture area in full-resolution image pixels, (x, y), clockwise:
+    the grid of every bin Space Ranger lists (in tissue or not), half a bin beyond the
+    outermost centres. None when the positions do not fit one grid."""
+    needed = {"array_row", "array_col", "pxl_row_in_fullres", "pxl_col_in_fullres"}
+    if not needed <= set(positions.columns) or len(positions) < 3:
+        return None
+    col = positions["array_col"].to_numpy(np.float64)
+    row = positions["array_row"].to_numpy(np.float64)
+    pixels = positions[["pxl_col_in_fullres", "pxl_row_in_fullres"]].to_numpy(np.float64)
+    design = np.column_stack([col, row, np.ones_like(col)])
+    transform, *_ = np.linalg.lstsq(design, pixels, rcond=None)
+    if np.abs(design @ transform - pixels).max() > 2.0:
+        return None
+    c0, c1, r0, r1 = col.min() - 0.5, col.max() + 0.5, row.min() - 0.5, row.max() + 0.5
+    corners = np.array([[c0, r0, 1.0], [c1, r0, 1.0], [c1, r1, 1.0], [c0, r1, 1.0]])
+    return corners @ transform
 
 
 def _canonical_counts(matrix: sparse.spmatrix) -> sparse.csr_matrix:

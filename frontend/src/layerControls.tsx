@@ -15,6 +15,7 @@ OverlayLayerSpec,
 OverlayViewState,VectorGroupSpec
 } from "./types";
 import { Caret,ToolIcon,EyeIcon } from "./workbenchWidgets";
+import { ExpressionRange, useHistogram } from "./ExpressionRange";
 import { DEFAULT_PROFILE_CLASS_VIEW,type ProfileClassView } from "./profileClasses";
 
 export function CellViewControls({
@@ -626,7 +627,7 @@ export function ExpressionControl({
     const used = new Set(genes.map((gene) => gene.color));
     const color = GENE_COLORS.find((candidate) => !used.has(candidate)) ?? GENE_COLORS[genes.length % GENE_COLORS.length];
     onViewStateChange({
-      genes: [...genes, { feature, color, vmin: String(feature.default_vmin), vmax: String(feature.default_vmax) }]
+      genes: [...genes, { feature, color, vmin: shortNumber(feature.default_vmin), vmax: shortNumber(feature.default_vmax) }]
     });
   }
 
@@ -688,52 +689,19 @@ export function ExpressionControl({
           )}
           {genes.length > 0 ? (
             <div className="expression-genes" aria-label={`${expression.label} genes shown`}>
-              <div className="expression-gene expression-gene-head">
-                <span />
-                <span>Gene</span>
-                <span>from</span>
-                <span>to</span>
-                <span />
-              </div>
-              {genes.map((gene, index) => {
-                const name = gene.feature.feature_symbol ?? gene.feature.feature_id;
-                return (
-                  <div className="expression-gene" key={gene.feature.feature_index}>
-                    <input
-                      type="color"
-                      value={gene.color}
-                      aria-label={`Colour of ${name}`}
-                      onChange={(event) => updateGene(index, { color: event.target.value })}
-                    />
-                    <strong title={gene.feature.feature_id}>{name}</strong>
-                    <input
-                      className="pt-input"
-                      type="text"
-                      inputMode="decimal"
-                      aria-label={`${name}: faint from`}
-                      value={gene.vmin}
-                      onChange={(event) => updateGene(index, { vmin: event.target.value })}
-                    />
-                    <input
-                      className="pt-input"
-                      type="text"
-                      inputMode="decimal"
-                      aria-label={`${name}: full at`}
-                      value={gene.vmax}
-                      onChange={(event) => updateGene(index, { vmax: event.target.value })}
-                    />
-                    <button
-                      type="button"
-                      className="expression-gene-remove"
-                      aria-label={`Remove ${name}`}
-                      title={`Remove ${name}`}
-                      onClick={() => removeGene(index)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              })}
+              {genes.map((gene, index) => (
+                <ExpressionGeneRow
+                  key={gene.feature.feature_index}
+                  gene={gene}
+                  histogramUrl={
+                    expression.histogram_url
+                      ? expression.histogram_url.replace("{feature_index}", String(gene.feature.feature_index))
+                      : null
+                  }
+                  onChange={(change) => updateGene(index, change)}
+                  onRemove={() => removeGene(index)}
+                />
+              ))}
               {genes.length > 1 && (
                 <p className="expression-prompt">A bin takes the colours of its genes, as much of each as it has.</p>
               )}
@@ -742,6 +710,72 @@ export function ExpressionControl({
             <p className="expression-prompt">Add genes to show them, each in its own colour.</p>
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+/** A value of a gene's range, as people read it: two decimals at most. */
+function shortNumber(value: number): string {
+  return String(Number(value.toFixed(2)));
+}
+
+/** One gene of the expression layer: its colour, name and range; the range's slider, with the
+ * gene's histogram behind it, folds out. */
+function ExpressionGeneRow({
+  gene,
+  histogramUrl,
+  onChange,
+  onRemove
+}: {
+  gene: ExpressionGene;
+  histogramUrl: string | null;
+  onChange: (change: Partial<ExpressionGene>) => void;
+  onRemove: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const histogram = useHistogram(open ? histogramUrl : null);
+  const name = gene.feature.feature_symbol ?? gene.feature.feature_id;
+  const lo = Number(gene.vmin);
+  const hi = Number(gene.vmax);
+  const valid = Number.isFinite(lo) && Number.isFinite(hi) && hi > lo;
+  return (
+    <div className={open ? "expression-gene-item open" : "expression-gene-item"}>
+      <div className="expression-gene">
+        <input
+          type="color"
+          value={gene.color}
+          aria-label={`Colour of ${name}`}
+          onChange={(event) => onChange({ color: event.target.value })}
+        />
+        <strong title={gene.feature.feature_id}>{name}</strong>
+        <button
+          type="button"
+          className="expression-gene-range"
+          aria-expanded={open}
+          title={open ? "Hide the range" : "Set the range: faint from, full at"}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <span className={valid ? undefined : "invalid"}>{valid ? `${shortNumber(lo)} – ${shortNumber(hi)}` : "range?"}</span>
+          <Caret open={open} />
+        </button>
+        <button
+          type="button"
+          className="expression-gene-remove"
+          aria-label={`Remove ${name}`}
+          title={`Remove ${name}`}
+          onClick={onRemove}
+        >
+          ×
+        </button>
+      </div>
+      {open && (
+        <ExpressionRange
+          value={valid ? [lo, hi] : [0, Math.max(gene.feature.default_vmax, 1e-6)]}
+          histogram={histogram}
+          color={gene.color}
+          onChange={([low, high]) => onChange({ vmin: String(low), vmax: String(high) })}
+        />
       )}
     </div>
   );

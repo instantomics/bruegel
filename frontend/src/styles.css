@@ -3599,25 +3599,23 @@ code,
   border-radius: 50%;
 }
 
-/* Genes shown together in the expression layer: colour, name, range, remove */
+/* Genes shown together in the expression layer: colour, name, range (folds out), remove */
 .expression-genes {
   display: grid;
-  gap: 4px;
+  gap: 3px;
   margin-top: 6px;
+}
+
+.expression-gene-item.open {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--pt-border, #d9dde2);
 }
 
 .expression-gene {
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) 56px 56px 22px;
+  grid-template-columns: 26px minmax(0, 1fr) auto 22px;
   align-items: center;
   gap: 6px;
-}
-
-.expression-gene-head span {
-  font-size: 8px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--pt-text-muted, #68717d);
 }
 
 .expression-gene input[type="color"] {
@@ -3637,9 +3635,31 @@ code,
   white-space: nowrap;
 }
 
-.expression-gene .pt-input {
-  min-width: 0;
-  padding: 2px 4px;
+.expression-gene-range {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: none;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.expression-gene-range:hover {
+  border-color: var(--pt-border, #d9dde2);
+}
+
+.expression-gene-range .invalid {
+  color: #b91c1c;
+}
+
+.expression-gene-range .caret {
+  width: 9px;
+  height: 9px;
 }
 
 .expression-gene-remove {
@@ -3653,4 +3673,73 @@ code,
 
 .expression-gene-remove:hover {
   color: #b91c1c;
+}
+
+.expression-range-slider {
+  margin: 6px 2px 0 32px;
+}
+
+.expression-range-track {
+  position: relative;
+  margin: 0 6px;
+  cursor: pointer;
+  touch-action: none;
+  user-select: none;
+  background: var(--pt-surface, #fff);
+  border: 1px solid var(--pt-border, #d9dde2);
+}
+
+.expression-range-track svg {
+  position: absolute;
+  inset: 0;
+}
+
+.expression-range-track rect {
+  fill: #b7bcc4;
+}
+
+.expression-range-band {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  opacity: 0.55;
+}
+
+.expression-range-handle {
+  position: absolute;
+  top: -3px;
+  bottom: -3px;
+  width: 0;
+  border-left: 2px solid #3b4250;
+}
+
+.expression-range-handle::after {
+  content: "";
+  position: absolute;
+  bottom: -5px;
+  left: -7px;
+  width: 12px;
+  height: 7px;
+  border-radius: 2px;
+  background: #3b4250;
+}
+
+.expression-range-numbers {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 9px;
+}
+
+.expression-range-numbers label {
+  display: grid;
+  gap: 2px;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 8px;
+}
+
+.expression-range-numbers .pt-input {
+  width: 64px;
+  padding: 1px 4px;
+  font-variant-numeric: tabular-nums;
 }

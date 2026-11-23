@@ -132,3 +132,101 @@ def test_bins_fill_their_squares_and_several_genes_have_their_colours(tmp_path: 
     bad = client.get("/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
                      params={"gene": f"{alpha['feature_index']}:red:0:1"})
     assert bad.status_code == 422
+
+
+def test_the_reader_knows_the_capture_area_from_every_listed_bin() -> None:
+    from bruegel.visium_hd import capture_area_xy
+
+    rows, cols = np.indices((4, 5))  # the whole grid; only some bins are tissue
+    positions = pd.DataFrame({
+        "array_row": rows.ravel(), "array_col": cols.ravel(),
+        "pxl_row_in_fullres": 100 + rows.ravel() * 10.0,
+        "pxl_col_in_fullres": 200 + cols.ravel() * 10.0,
+    })
+    corners = capture_area_xy(positions)
+    np.testing.assert_allclose(corners, [[195, 95], [245, 95], [245, 135], [195, 135]])
+
+
+def _big_project(tmp_path: Path, with_area: bool):
+    """A grid in a 4096 px image of eight levels: far zoomed out, a bin is under a pixel."""
+    root = tmp_path / "big"
+    root.mkdir()
+    raster = open_group_v2(str(root / "image.zarr"))
+    size = 4096
+    datasets = []
+    for level in range(8):
+        n = size // 2**level
+        create_array(raster, str(level), shape=(3, n, n), chunks=(3, 512, 512), dtype="u1",
+                     fill_value=255)
+        datasets.append({"path": str(level)})
+    raster.attrs["multiscales"] = [{"version": "0.4", "axes": [
+        {"name": "c", "type": "channel"}, {"name": "y", "type": "space"},
+        {"name": "x", "type": "space"}], "datasets": datasets}]
+    jj, ii = np.meshgrid(np.arange(60), np.arange(60))
+    xy = np.column_stack([1000 + jj.ravel() * SPACING, 1000 + ii.ravel() * SPACING])
+    counts = np.column_stack([np.full(len(xy), 5.0), np.full(len(xy), 1.0)]).astype(np.float32)
+    adata = anndata.AnnData(
+        X=sparse.csr_matrix(counts), obs=pd.DataFrame(index=[f"b{i}" for i in range(len(xy))]),
+        var=pd.DataFrame({"symbol": ["Alpha", "Rest"]}, index=["a", "r"]))
+    adata.layers["counts"] = sparse.csr_matrix(counts)
+    adata.obsm["spatial"] = xy.astype(np.float32)
+    if with_area:
+        adata.uns["capture_area_xy"] = np.array(
+            [[900.0, 900.0], [1500.0, 900.0], [1500.0, 1500.0], [900.0, 1500.0]])
+    adata.write_h5ad(tmp_path / "big.h5ad")
+    build_expression_cache(tmp_path / "big.h5ad", root / "expression", layer="counts",
+                           coordinates_obsm="spatial", coordinate_order="x_y",
+                           feature_symbol_column="symbol")
+    project = project_from_config({
+        "project_id": "big", "title": "Big", "dataset_id": "big", "output_path": ".",
+        "coordinate_extent": [0.0, 0.0, float(size), float(size)],
+        "rasters": [{"raster_id": "image", "path": "image.zarr"}],
+        "expressions": [{"expression_id": "genes", "label": "Genes",
+                         "cache_path": "expression"}],
+    }, root)
+
+    class Catalog:
+        def get(self, project_id):
+            return project
+
+        def refresh(self):
+            pass
+
+        def __iter__(self):
+            return iter([project])
+
+    return TestClient(create_annotation_app(catalog=Catalog()))
+
+
+def test_far_zoomed_out_bins_still_colour_their_pixels(tmp_path: Path) -> None:
+    client = _big_project(tmp_path, with_area=True)
+    alpha = client.get("/api/v1/annotations/big/expressions/genes/features",
+                       params={"q": "Alpha"}).json()["features"][0]
+    # level 0 of eight: 128 image pixels to a tile pixel, a bin under a twentieth of one
+    tile = _pixels(client.get(
+        "/api/v1/annotations/big/expressions/genes/genes/0/0/0.png",
+        params={"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}"}))
+    painted = np.argwhere(tile[..., 3] > 0)
+    assert len(painted) > 0
+    # where the grid is: 1000..1354 image pixels, so 7..10 tile pixels
+    assert painted.min() >= 7 and painted.max() <= 11
+
+
+def test_the_outline_of_the_slide_and_a_genes_histogram(tmp_path: Path) -> None:
+    client = _big_project(tmp_path, with_area=True)
+    expression = client.get("/api/v1/annotations/big").json()["expressions"][0]
+    assert expression["outline"] == [[900, 900], [1500, 900], [1500, 1500], [900, 1500]]
+    alpha = client.get("/api/v1/annotations/big/expressions/genes/features",
+                       params={"q": "Alpha"}).json()["features"][0]
+    hist = client.get(expression["histogram_url"].replace(
+        "{feature_index}", str(alpha["feature_index"]))).json()
+    assert hist["nonzero"] == 3600 and sum(hist["counts"]) == 3600
+    assert len(hist["counts"]) == 96 and hist["max"] > 0
+
+
+def test_without_its_capture_area_the_outline_is_around_the_bins(tmp_path: Path) -> None:
+    client = _big_project(tmp_path, with_area=False)
+    outline = np.asarray(client.get("/api/v1/annotations/big").json()["expressions"][0]["outline"])
+    half = SPACING / 2
+    np.testing.assert_allclose(outline.min(axis=0), [1000 - half, 1000 - half], atol=0.5)
+    np.testing.assert_allclose(outline.max(axis=0), [1000 + 59 * SPACING + half] * 2, atol=0.5)

@@ -75,8 +75,8 @@ RASTER_RENDERER_VERSION = "jpeg-raster-v3"
 RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
-_OVERLAY_RENDERER_VERSION = 4
-_EXPRESSION_RENDERER_VERSION = 3
+_OVERLAY_RENDERER_VERSION = 5
+_EXPRESSION_RENDERER_VERSION = 4
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
@@ -345,6 +345,10 @@ class ExpressionDescriptor(ApiModel):
     tile_url: str
     #: several genes at once: {z}/{x}/{y}, then ?gene=<index>:<rrggbb>:<low>:<high> per gene
     genes_tile_url: str = ""
+    #: a gene's histogram: {feature_index}
+    histogram_url: str = ""
+    #: the slide's capture area, image pixels (x, y): the outline where the data can be
+    outline: list[list[float]] | None = None
 
 
 class ExpressionFeature(ApiModel):
@@ -2605,6 +2609,32 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
         )
 
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/features/"
+        "{feature_index}/histogram"
+    )
+    def expression_histogram(
+        project_id: str, expression_id: str, feature_index: int,
+        bins: int = Query(default=96, ge=8, le=512),
+    ) -> dict[str, Any]:
+        """A gene's values where it was counted (the zeros left out): ``counts`` in ``bins``
+        equal steps from 0 to ``max``, for the range slider."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        if not 0 <= feature_index < len(cache.features):
+            raise BackendError("annotation_expression_feature_not_found",
+                               "Unknown expression feature index.", status_code=404)
+        start = int(cache.indptr[feature_index])
+        end = int(cache.indptr[feature_index + 1])
+        values = np.asarray(cache.data[start:end], dtype=np.float64)
+        values = values[np.isfinite(values) & (values > 0)]
+        top = float(values.max()) if len(values) else 1.0
+        counts, _ = np.histogram(values, bins=bins, range=(0.0, top if top > 0 else 1.0))
+        feature = cache.features[feature_index]
+        return {"max": top, "counts": counts.tolist(), "nonzero": int(len(values)),
+                "default_vmin": feature.default_vmin, "default_vmax": feature.default_vmax}
+
     genes_layers: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
 
     @app.get(
@@ -2868,6 +2898,11 @@ def _describe_project(
                 genes_tile_url=(
                     f"{api_root}/expressions/{config.expression_id}/genes/{{z}}/{{x}}/{{y}}.png"
                 ),
+                histogram_url=(
+                    f"{api_root}/expressions/{config.expression_id}/features/"
+                    "{feature_index}/histogram"
+                ),
+                outline=_expression_outline(project, expression) if available else None,
             )
         )
     groups = []
@@ -3883,8 +3918,9 @@ def _render_overlay_tile(
 ) -> bytes | None:
     """A tile of points: bins of a grid (Visium HD) as squares of the bin's size, turned as
     the grid is (``lattice``: (side in image pixels, angle in radians); True: found from the
-    points themselves; None/False: dots), other points as dots. ``colors``: an RGBA per
-    point; else magma over ``value_range``."""
+    points themselves; None/False: dots), at every zoom: a bin smaller than a pixel gives
+    its pixel its colour, the strongest bin of a pixel on top. Other points (transcripts) as
+    dots, only close up. ``colors``: an RGBA per point; else magma over ``value_range``."""
     from PIL import Image, ImageDraw
 
     height, width, shapes = dimensions
@@ -3897,7 +3933,7 @@ def _render_overlay_tile(
     if lattice is True:
         lattice = _lattice(xs, ys)
     canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
-    if z >= max(0, max_zoom - 5):
+    if lattice or z >= max(0, max_zoom - 5):
         xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
         ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
         radius = max(1.0, 4.0 / scale)
@@ -3912,25 +3948,39 @@ def _render_overlay_tile(
         if colors is None:
             low, high = value_range
             fractions = np.clip((values[selected] - low) / (high - low), 0.0, 1.0)
-            rgba = [(*_magma(float(f)), 185) for f in fractions]
+            rgba = np.column_stack([
+                _magma_lut()[np.round(fractions * 255).astype(np.int64)],
+                np.full(len(selected), 185, np.uint8),
+            ]).astype(np.uint8)
         else:
-            rgba = [tuple(int(v) for v in colors[i]) for i in selected]
+            rgba = np.asarray(colors[selected], dtype=np.uint8)
         pxs = (xs[selected] - xmin) / scale
         pys = (ys[selected] - ymin) / scale
-        draw = ImageDraw.Draw(canvas, "RGBA")
-        if lattice:
-            side = lattice[0] / scale
-            if side < 2.5:  # smaller than a few pixels: turning shows nothing
-                half = max(side / 2, 0.5)
-                for px, py, color in zip(pxs, pys, rgba, strict=True):
-                    draw.rectangle((px - half, py - half, px + half, py + half), fill=color)
-            else:
-                corners = _square_corners(side, lattice[1])
-                for px, py, color in zip(pxs, pys, rgba, strict=True):
-                    draw.polygon([(px + cx, py + cy) for cx, cy in corners], fill=color)
+        side = lattice[0] / scale if lattice else 0.0
+        if lattice and side < 2.5:
+            # smaller than a few pixels: each bin fills its pixel(s), strongest on top
+            k = max(1, int(round(side)))
+            order = np.argsort(rgba[:, 3], kind="stable")
+            ix = np.floor(pxs - side / 2).astype(np.int64)[order]
+            iy = np.floor(pys - side / 2).astype(np.int64)[order]
+            painted = rgba[order]
+            raster = np.zeros((TILE_SIZE, TILE_SIZE, 4), np.uint8)
+            for dy in range(k):
+                for dx in range(k):
+                    cx, cy = ix + dx, iy + dy
+                    inside = (cx >= 0) & (cx < TILE_SIZE) & (cy >= 0) & (cy < TILE_SIZE)
+                    raster[cy[inside], cx[inside]] = painted[inside]
+            canvas = Image.fromarray(raster, "RGBA")
         else:
-            for px, py, color in zip(pxs, pys, rgba, strict=True):
-                draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=color)
+            draw = ImageDraw.Draw(canvas, "RGBA")
+            fills = [tuple(int(v) for v in color) for color in rgba]
+            if lattice:
+                corners = _square_corners(side, lattice[1])
+                for px, py, fill in zip(pxs, pys, fills, strict=True):
+                    draw.polygon([(px + cx, py + cy) for cx, cy in corners], fill=fill)
+            else:
+                for px, py, fill in zip(pxs, pys, fills, strict=True):
+                    draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=fill)
     output = io.BytesIO()
     canvas.save(output, format="PNG", optimize=True)
     return output.getvalue()
@@ -3989,6 +4039,44 @@ def _expression_lattice(cache: _ExpressionCache) -> tuple[float, float] | None:
     found = _lattice(coordinates[order, 1], coordinates[order, 0])
     _LATTICES[key] = found
     return found
+
+
+def _expression_outline(project: AnnotationProject, expression: ResolvedExpression):
+    """The slide's capture area, image pixels (x, y): as the cache was told it (Visium HD's
+    positions list every bin of the area), else around the bins it holds, along the grid."""
+    try:
+        cache = _load_expression_cache(project, expression)
+    except BackendError:
+        return None
+    area = cache.completion.get("capture_area_xy")
+    if isinstance(area, list) and len(area) == 4:
+        return [[float(x), float(y)] for x, y in area]
+    lattice = _expression_lattice(cache)
+    if not lattice:
+        return None
+    side, angle = lattice
+    coordinates = np.asarray(cache.coordinates_yx[:], dtype=np.float64)
+    if not len(coordinates):
+        return None
+    xy = coordinates[:, ::-1]
+    cos, sin = math.cos(angle), math.sin(angle)
+    # along the grid: turned back, the bins' box, turned again
+    u = xy[:, 0] * cos + xy[:, 1] * sin
+    v = -xy[:, 0] * sin + xy[:, 1] * cos
+    half = side / 2
+    box = [(u.min() - half, v.min() - half), (u.max() + half, v.min() - half),
+           (u.max() + half, v.max() + half), (u.min() - half, v.max() + half)]
+    return [[float(a * cos - b * sin), float(a * sin + b * cos)] for a, b in box]
+
+
+_MAGMA_LUT = None
+
+
+def _magma_lut() -> np.ndarray:
+    global _MAGMA_LUT
+    if _MAGMA_LUT is None:
+        _MAGMA_LUT = np.array([_magma(i / 255) for i in range(256)], dtype=np.uint8)
+    return _MAGMA_LUT
 
 
 def _hex_rgb(value: str) -> tuple[int, int, int]:

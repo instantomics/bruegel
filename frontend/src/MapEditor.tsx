@@ -2503,6 +2503,34 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
   }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
 
+  // The slide's capture area (Visium HD): where the bins can be, a faint dashed line, so the
+  // straight edges of the data read as the slide's and not as missing tissue.
+  const outlineKey = JSON.stringify(project.expressions.map((expression) => expression.outline ?? null));
+  useEffect(() => {
+    const map = mapRef.current;
+    const outlines = project.expressions.flatMap((expression) => (expression.outline ? [expression.outline] : []));
+    if (!map || outlines.length === 0) return;
+    const features = outlines.map((corners) => {
+      const ring = [...corners, corners[0]].map(([x, y]) => [x, -y]);
+      return new OlFeature(new OlPolygon([ring]));
+    });
+    const source = new VectorSource({ features, wrapX: false });
+    const layer = new VectorLayer({
+      source,
+      zIndex: 35,
+      style: [
+        new Style({ stroke: new Stroke({ color: "rgba(255, 255, 255, 0.55)", width: 3 }) }),
+        new Style({ stroke: new Stroke({ color: "rgba(40, 44, 52, 0.55)", width: 1, lineDash: [8, 6] }) })
+      ]
+    });
+    map.addLayer(layer);
+    return () => {
+      map.removeLayer(layer);
+      layer.dispose();
+      source.dispose();
+    };
+  }, [outlineKey]);
+
   const reviewKey = JSON.stringify(reviewRegions ?? []);
   useEffect(() => {
     const map = mapRef.current;

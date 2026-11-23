@@ -49,6 +49,7 @@ import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
 import { zoneChoices,zoneColor } from "./zones";
 import type { DrawingPreferences } from "./viewPreferences";
+import { loadMapPlace, saveMapPlace } from "./viewPreferences";
 import { profileClass,type ProfileClassView } from "./profileClasses";
 import type {
 AnnotationDiagnostic,
@@ -2017,6 +2018,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       })
     });
     map.getView().fit(extent, { padding: [24, 24, 24, 24] });
+    // where this browser last was in this project (a region a link names wins: it is fitted
+    // after this)
+    const place = loadMapPlace(project.project_id);
+    if (place) {
+      map.getView().setCenter(place.center);
+      map.getView().setResolution(place.resolution);
+    }
 
     const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
     const hover = new Select({
@@ -2369,9 +2377,18 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.getViewport().addEventListener("webglcontextrestored", restoreRendering, true);
 
     mapRef.current = map;
+    let placeTimer: number | undefined;
     map.on("moveend", () => {
       const center = map.getView().getCenter();
       if (center) onViewCenterChangeRef.current?.([center[0], -center[1]]);
+      const resolution = map.getView().getResolution();
+      window.clearTimeout(placeTimer);
+      if (center && resolution) {
+        placeTimer = window.setTimeout(
+          () => saveMapPlace(project.project_id, { center: [center[0], center[1]], resolution }),
+          400
+        );
+      }
     });
     map.on("loadstart", () => onDepthLoadingChange?.(true));
     map.on("loadend", () => onDepthLoadingChange?.(false));

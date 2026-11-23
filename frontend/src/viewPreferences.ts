@@ -1,5 +1,7 @@
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import type {
+  ExpressionGene,
+  ExpressionViewStates,
   OverlayCategory,
   OverlayViewState,
   OverlayViewStates,
@@ -365,5 +367,92 @@ export function saveDrawingPreferences(preferences: DrawingPreferences): void {
     window.localStorage.setItem(DRAWING_PREFERENCES_KEY, JSON.stringify(preferences));
   } catch {
     // Drawing remains available when browser storage is disabled.
+  }
+}
+
+
+/** Where the map was (map coordinates) and how far zoomed: opened again, a project starts
+ * there. Kept per project in this browser. */
+export interface MapPlace {
+  center: [number, number];
+  resolution: number;
+}
+
+function placeKey(projectId: string): string {
+  return `bruegel.ui.place.v1:${projectId}`;
+}
+
+export function loadMapPlace(projectId: string): MapPlace | null {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(placeKey(projectId)) ?? "null");
+    if (
+      parsed &&
+      Array.isArray(parsed.center) &&
+      parsed.center.length === 2 &&
+      parsed.center.every((value: unknown) => typeof value === "number" && Number.isFinite(value)) &&
+      typeof parsed.resolution === "number" &&
+      Number.isFinite(parsed.resolution) &&
+      parsed.resolution > 0
+    ) {
+      return { center: [parsed.center[0], parsed.center[1]], resolution: parsed.resolution };
+    }
+  } catch {
+    // An unreadable place is no place: the map starts on the whole field.
+  }
+  return null;
+}
+
+export function saveMapPlace(projectId: string, place: MapPlace): void {
+  try {
+    window.localStorage.setItem(placeKey(projectId), JSON.stringify(place));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
+}
+
+function expressionKey(projectId: string): string {
+  return `bruegel.ui.expression.v1:${projectId}`;
+}
+
+/** The genes each expression layer showed, with their colours and ranges, as this browser
+ * last had them; genes the project no longer has are left out. */
+export function loadExpressionViewStates(project: ProjectDetail): ExpressionViewStates {
+  const states: ExpressionViewStates = Object.fromEntries(
+    project.expressions.map((expression) => [expression.expression_id, { genes: [] }])
+  );
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(expressionKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const expression of project.expressions) {
+      const stored = (parsed as Record<string, { genes?: unknown }>)[expression.expression_id]?.genes;
+      if (!Array.isArray(stored)) continue;
+      const genes: ExpressionGene[] = [];
+      for (const gene of stored.slice(0, 12)) {
+        const feature = gene?.feature;
+        if (
+          feature &&
+          Number.isInteger(feature.feature_index) &&
+          typeof feature.feature_id === "string" &&
+          typeof gene.color === "string" &&
+          COLOR_PATTERN.test(gene.color) &&
+          typeof gene.vmin === "string" &&
+          typeof gene.vmax === "string"
+        ) {
+          genes.push({ feature, color: gene.color, vmin: gene.vmin, vmax: gene.vmax });
+        }
+      }
+      states[expression.expression_id] = { genes };
+    }
+  } catch {
+    // Unreadable: the layers start without genes.
+  }
+  return states;
+}
+
+export function saveExpressionViewStates(projectId: string, states: ExpressionViewStates): void {
+  try {
+    window.localStorage.setItem(expressionKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
   }
 }

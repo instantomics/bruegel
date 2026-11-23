@@ -52,6 +52,8 @@ import { applyGroupChanges,groupChanges,ServerCopies } from "./groupChanges";
 import { robustDensityMaximum } from "./cellViewSemantics";
 import {
 loadProfileViewPreferences,
+loadExpressionViewStates,
+saveExpressionViewStates,
 loadOverlayViewStates,
 mergeRestoredOverlayCategories,
 refreshRestoredOverlayCategories,
@@ -85,7 +87,7 @@ ComparisonView,
 TypeAreaComparisonResult,
 TypingComparisonResult
 } from "./types";
-import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,initialExpressionViewStates,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
+import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
 import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection } from "./workbenchWidgets";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
@@ -325,7 +327,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
         setCombineWithMode(null);
-        setExpressionViewStates(initialExpressionViewStates(detail));
+        setExpressionViewStates(loadExpressionViewStates(detail));
         setAnnotationOverlayStates(restoredOverlayStates);
         setExplorationOverlayStates(restoredExplorationStates);
         setPendingOverlayScaling(new Set(
@@ -534,6 +536,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }, [project, overlayPreferencesReady, workingMode, displayView, segmentationGroupId]);
 
   useEffect(() => saveDrawingPreferences(drawingPreferences), [drawingPreferences]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveExpressionViewStates(project.project_id, expressionViewStates);
+  }, [project, overlayPreferencesReady, expressionViewStates]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;

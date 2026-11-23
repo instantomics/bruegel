@@ -414,34 +414,47 @@ function expressionKey(projectId: string): string {
   return `bruegel.ui.expression.v1:${projectId}`;
 }
 
-/** The genes each expression layer showed, with their colours and ranges, as this browser
- * last had them; genes the project no longer has are left out. */
+/** The genes and marker sets each expression layer showed (an added layer by its own id),
+ * with their colours and ranges, as this browser last had them. */
 export function loadExpressionViewStates(project: ProjectDetail): ExpressionViewStates {
   const states: ExpressionViewStates = Object.fromEntries(
     project.expressions.map((expression) => [expression.expression_id, { genes: [] }])
   );
+  const expressionIds = new Set(project.expressions.map((expression) => expression.expression_id));
+  const isFeature = (feature: unknown): feature is ExpressionGene["feature"] =>
+    Boolean(feature) &&
+    Number.isInteger((feature as ExpressionGene["feature"]).feature_index) &&
+    typeof (feature as ExpressionGene["feature"]).feature_id === "string";
   try {
     const parsed = JSON.parse(window.localStorage.getItem(expressionKey(project.project_id)) ?? "null");
     if (!parsed || typeof parsed !== "object") return states;
-    for (const expression of project.expressions) {
-      const stored = (parsed as Record<string, { genes?: unknown }>)[expression.expression_id]?.genes;
+    for (const [layerId, value] of Object.entries(parsed as Record<string, { genes?: unknown }>)) {
+      if (!expressionIds.has(layerId.split("~")[0])) continue;
+      const stored = value?.genes;
       if (!Array.isArray(stored)) continue;
       const genes: ExpressionGene[] = [];
       for (const gene of stored.slice(0, 12)) {
-        const feature = gene?.feature;
         if (
-          feature &&
-          Number.isInteger(feature.feature_index) &&
-          typeof feature.feature_id === "string" &&
+          isFeature(gene?.feature) &&
           typeof gene.color === "string" &&
           COLOR_PATTERN.test(gene.color) &&
           typeof gene.vmin === "string" &&
           typeof gene.vmax === "string"
         ) {
-          genes.push({ feature, color: gene.color, vmin: gene.vmin, vmax: gene.vmax });
+          const set = gene.set;
+          const validSet = set && typeof set.name === "string" && Array.isArray(set.features) &&
+            set.features.length > 0 && set.features.every(isFeature);
+          if (set && !validSet) continue;
+          genes.push({
+            feature: gene.feature,
+            color: gene.color,
+            vmin: gene.vmin,
+            vmax: gene.vmax,
+            ...(validSet ? { set: { name: set.name, features: set.features } } : {})
+          });
         }
       }
-      states[expression.expression_id] = { genes };
+      states[layerId] = { genes };
     }
   } catch {
     // Unreadable: the layers start without genes.

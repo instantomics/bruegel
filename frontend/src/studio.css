@@ -342,6 +342,12 @@
   color: var(--pt-text-muted);
 }
 
+/* white behind a colour picture (H&E) */
+.studio.light-backdrop .map-column,
+.studio.light-backdrop .map-frame {
+  background: #fff;
+}
+
 /* ---- tools ---- */
 
 .studio .map-toolbar .pt-button {
@@ -512,7 +518,17 @@
   }
 
   .studio .layers-panel > .pt-panel-header {
-    display: none;
+    min-height: 0;
+    padding: 6px 10px 4px 14px;
+    border-bottom: 0;
+  }
+
+  .studio .layers-panel > .pt-panel-header .pt-panel-title {
+    color: var(--pt-text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
   }
 
   .studio .inspector-panel {

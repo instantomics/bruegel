@@ -347,6 +347,10 @@ class ExpressionDescriptor(ApiModel):
     genes_tile_url: str = ""
     #: a gene's histogram: {feature_index}
     histogram_url: str = ""
+    #: a marker set's histogram: {features}, its genes' indices joined by "+"
+    set_histogram_url: str = ""
+    #: the genes named in a list (symbols or ids): ?names=<a,b,c>
+    resolve_url: str = ""
     #: the slide's capture area, image pixels (x, y): the outline where the data can be
     outline: list[list[float]] | None = None
 
@@ -364,6 +368,13 @@ class ExpressionSearchResponse(ApiModel):
     expression_id: str
     query: str
     features: list[ExpressionFeature]
+
+
+class ExpressionResolveResponse(ApiModel):
+    #: the genes named, in the list's order (each once)
+    features: list[ExpressionFeature]
+    #: the names that are no gene of this layer
+    missing: list[str]
 
 
 class AnnotationProfileDescriptor(ApiModel):
@@ -2624,6 +2635,12 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
         )
 
+    def _histogram(values: np.ndarray, bins: int) -> dict[str, Any]:
+        values = values[np.isfinite(values) & (values > 0)]
+        top = float(values.max()) if len(values) else 1.0
+        counts, _ = np.histogram(values, bins=bins, range=(0.0, top if top > 0 else 1.0))
+        return {"max": top, "counts": counts.tolist(), "nonzero": int(len(values))}
+
     @app.get(
         "/api/v1/annotations/{project_id}/expressions/{expression_id}/features/"
         "{feature_index}/histogram"
@@ -2637,18 +2654,65 @@ def create_annotation_app(
         project = _project(catalog, project_id)
         expression = _expression(project, expression_id)
         cache = _load_expression_cache(project, expression)
-        if not 0 <= feature_index < len(cache.features):
-            raise BackendError("annotation_expression_feature_not_found",
-                               "Unknown expression feature index.", status_code=404)
-        start = int(cache.indptr[feature_index])
-        end = int(cache.indptr[feature_index + 1])
-        values = np.asarray(cache.data[start:end], dtype=np.float64)
-        values = values[np.isfinite(values) & (values > 0)]
-        top = float(values.max()) if len(values) else 1.0
-        counts, _ = np.histogram(values, bins=bins, range=(0.0, top if top > 0 else 1.0))
+        _, values = _channel_values(cache, _feature_indices(cache, str(feature_index)))
         feature = cache.features[feature_index]
-        return {"max": top, "counts": counts.tolist(), "nonzero": int(len(values)),
+        return {**_histogram(values, bins),
                 "default_vmin": feature.default_vmin, "default_vmax": feature.default_vmax}
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/sets/{features}/histogram"
+    )
+    def expression_set_histogram(
+        project_id: str, expression_id: str, features: str,
+        bins: int = Query(default=96, ge=8, le=512),
+    ) -> dict[str, Any]:
+        """A marker set's values (the mean of its genes per bin, where any was counted), as a
+        gene's; its default range from 0 to the 99th percentile."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        _, values = _channel_values(cache, _feature_indices(cache, features))
+        histogram = _histogram(values, bins)
+        positive = values[np.isfinite(values) & (values > 0)]
+        top = float(np.percentile(positive, 99)) if len(positive) else 1.0
+        return {**histogram, "default_vmin": 0.0, "default_vmax": top if top > 0 else 1.0}
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/resolve",
+        response_model=ExpressionResolveResponse,
+    )
+    def expression_resolve(
+        project_id: str, expression_id: str,
+        names: str = Query(min_length=1, max_length=20_000),
+    ) -> ExpressionResolveResponse:
+        """The genes of a list (a marker set typed or pasted: symbols or ids, separated by
+        commas, spaces or new lines), each by its exact name whatever its case; those not
+        found are said."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        by_name: dict[str, ExpressionFeature] = {}
+        for feature in cache.features:
+            for value in (feature.feature_symbol, feature.feature_id):
+                if value:
+                    by_name.setdefault(value.casefold(), feature)
+        found: list[ExpressionFeature] = []
+        missing: list[str] = []
+        seen: set[int] = set()
+        for name in re.split(r"[\s,;]+", names.strip()):
+            if not name:
+                continue
+            feature = by_name.get(name.casefold())
+            if feature is None:
+                missing.append(name)
+            elif feature.feature_index not in seen:
+                seen.add(feature.feature_index)
+                found.append(feature)
+        if len(found) > _MAX_SET_GENES:
+            raise BackendError("annotation_expression_set_too_large",
+                               f"A marker set holds at most {_MAX_SET_GENES} genes.",
+                               status_code=422)
+        return ExpressionResolveResponse(features=found, missing=missing)
 
     genes_layers: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
 
@@ -2663,11 +2727,13 @@ def create_annotation_app(
         y: int,
         request: Request,
         gene: list[str] = Query(
-            description="<feature index>:<colour rrggbb>:<low>:<high>, once per gene"
+            description="<feature index>:<colour rrggbb>:<low>:<high>, once per gene; a "
+            "marker set's indices joined by '+' (its genes' mean)"
         ),
     ) -> Response:
         """Several genes at once, each in its colour: a bin takes the colours of its genes in
-        proportion to how far each is in its range, and is as strong as its strongest."""
+        proportion to how far each is in its range, and is as strong as its strongest. A
+        marker set is one colour, its value per bin the mean of its genes."""
         project = _project(catalog, project_id)
         expression = _expression(project, expression_id)
         cache = _load_expression_cache(project, expression)
@@ -2678,18 +2744,16 @@ def create_annotation_app(
         for item in gene:
             parts = item.split(":")
             try:
-                index, color, low, high = int(parts[0]), parts[1], float(parts[2]), float(parts[3])
+                index, color, low, high = parts[0], parts[1], float(parts[2]), float(parts[3])
             except (IndexError, ValueError) as error:
                 raise BackendError("annotation_expression_genes_invalid",
                                    f"{item!r}: <index>:<rrggbb>:<low>:<high>",
                                    status_code=422) from error
-            if not 0 <= index < len(cache.features):
-                raise BackendError("annotation_expression_feature_not_found",
-                                   "Unknown expression feature index.", status_code=404)
+            indices = _feature_indices(cache, index)
             if not (np.isfinite(low) and np.isfinite(high) and high > low):
                 raise BackendError("annotation_expression_range_invalid",
                                    f"{item!r}: high must be above low.", status_code=422)
-            genes.append((index, _hex_rgb(color), low, high))
+            genes.append((indices, _hex_rgb(color), low, high))
         key = (cache.identity, tuple(genes))
         layer = genes_layers.get(key)
         if layer is None:
@@ -2704,7 +2768,7 @@ def create_annotation_app(
                 "cache_identity": cache.identity,
                 "renderer": f"expression-genes-v{_EXPRESSION_RENDERER_VERSION}",
                 "tile_size": TILE_SIZE,
-                "genes": [list(g[:1]) + list(g[1]) + list(g[2:]) for g in genes],
+                "genes": [[list(g[0]), *g[1], g[2], g[3]] for g in genes],
                 "tile": [z, x, y],
             }
         )
@@ -2917,6 +2981,10 @@ def _describe_project(
                     f"{api_root}/expressions/{config.expression_id}/features/"
                     "{feature_index}/histogram"
                 ),
+                set_histogram_url=(
+                    f"{api_root}/expressions/{config.expression_id}/sets/{{features}}/histogram"
+                ),
+                resolve_url=f"{api_root}/expressions/{config.expression_id}/resolve",
                 outline=_expression_outline(project, expression) if available else None,
             )
         )
@@ -4104,17 +4172,58 @@ def _hex_rgb(value: str) -> tuple[int, int, int]:
     return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
 
 
-def _genes_layer(
-    cache: _ExpressionCache, genes: list[tuple[int, tuple[int, int, int], float, float]]
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Several genes in their colours, per bin: each gene's share of the colour by how far
-    its value is in its range (``low``..``high``), the bin as strong as its strongest gene;
-    bins where none of them was counted are left out. (xs, ys, strength, RGBA), by x."""
-    rows_all, strengths, color_all = [], [], []
-    for index, rgb, low, high in genes:
+_MAX_SET_GENES = 500
+
+
+def _feature_indices(cache: _ExpressionCache, spec: str) -> tuple[int, ...]:
+    """A gene's index, or a marker set's indices joined by "+"."""
+    try:
+        indices = tuple(int(part) for part in spec.split("+"))
+    except ValueError as error:
+        raise BackendError("annotation_expression_genes_invalid",
+                           f"{spec!r}: a feature index, or indices joined by '+'",
+                           status_code=422) from error
+    if not 1 <= len(indices) <= _MAX_SET_GENES or len(set(indices)) != len(indices):
+        raise BackendError("annotation_expression_genes_invalid",
+                           f"A marker set holds 1 to {_MAX_SET_GENES} different genes.",
+                           status_code=422)
+    if any(not 0 <= index < len(cache.features) for index in indices):
+        raise BackendError("annotation_expression_feature_not_found",
+                           "Unknown expression feature index.", status_code=404)
+    return indices
+
+
+def _channel_values(
+    cache: _ExpressionCache, indices: tuple[int, ...]
+) -> tuple[np.ndarray, np.ndarray]:
+    """(rows, values) of one gene where it was counted; of a marker set the mean of its genes
+    (a gene not counted in a bin counts as 0) where any of them was."""
+    rows_all, values_all = [], []
+    for index in indices:
         start, end = int(cache.indptr[index]), int(cache.indptr[index + 1])
-        rows = np.asarray(cache.indices[start:end], dtype=np.int64)
-        values = np.asarray(cache.data[start:end], dtype=np.float64)
+        rows_all.append(np.asarray(cache.indices[start:end], dtype=np.int64))
+        values_all.append(np.asarray(cache.data[start:end], dtype=np.float64))
+    if len(indices) == 1:
+        return rows_all[0], values_all[0]
+    rows = np.concatenate(rows_all)
+    values = np.nan_to_num(np.concatenate(values_all), nan=0.0)
+    unique, inverse = np.unique(rows, return_inverse=True)
+    total = np.zeros(len(unique))
+    np.add.at(total, inverse, values)
+    return unique, total / len(indices)
+
+
+def _genes_layer(
+    cache: _ExpressionCache,
+    genes: list[tuple[tuple[int, ...], tuple[int, int, int], float, float]],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Several genes (or marker sets) in their colours, per bin: each one's share of the
+    colour by how far its value is in its range (``low``..``high``), the bin as strong as
+    its strongest; bins where none of them was counted are left out. (xs, ys, strength,
+    RGBA), by x."""
+    rows_all, strengths, color_all = [], [], []
+    for indices, rgb, low, high in genes:
+        rows, values = _channel_values(cache, indices)
         keep = np.isfinite(values) & (values > low)
         t = np.clip((values[keep] - low) / (high - low), 0.0, 1.0)
         rows_all.append(rows[keep])

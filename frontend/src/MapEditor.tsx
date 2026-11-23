@@ -73,6 +73,7 @@ ProjectDetail,
 SelectedAnnotation,
 VectorGroupSpec
 } from "./types";
+import { channelIndices, type ExpressionLayerInstance } from "./layerStack";
 
 export interface LoadedGroup {
   spec: VectorGroupSpec;
@@ -87,6 +88,10 @@ interface MapEditorProps {
   comparisonStyles?: Record<string, Record<string, ComparisonFeatureStyle>>;
   typeAgreementOverlay?: FeatureCollection;
   expressionViewStates: ExpressionViewStates;
+  /** The expression layers, the project's and those added: their view states are by layer id. */
+  expressionLayers: ExpressionLayerInstance[];
+  /** Each layer's place in the drawing order (the map's layer keys). */
+  layerZ: Record<string, number>;
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
   drawMode: GeometryKind | null;
@@ -258,7 +263,7 @@ function expressionTileUrl(
   const path = tileUrl(expression.genes_tile_url, levelCount, tileCoordinate);
   if (!path) return undefined;
   const query = genes
-    .map((gene) => `gene=${encodeURIComponent(`${gene.feature.feature_index}:${gene.color.replace("#", "")}:${gene.vmin}:${gene.vmax}`)}`)
+    .map((gene) => `gene=${encodeURIComponent(`${channelIndices(gene)}:${gene.color.replace("#", "")}:${gene.vmin}:${gene.vmax}`)}`)
     .join("&");
   return `${path}${path.includes("?") ? "&" : "?"}${query}`;
 }
@@ -571,6 +576,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     comparisonStyles,
     typeAgreementOverlay,
     expressionViewStates,
+    expressionLayers,
+    layerZ,
     overlayViewStates,
     activeGroupId,
     drawMode,
@@ -619,6 +626,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const canonicalProjectionRef = useRef<Projection | null>(null);
   const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer>());
   const expressionSourcesRef = useRef(new globalThis.Map<string, ViewerTileSource>());
+  // the latest drawing order and settings, for layers made later than the map
+  const layerZRef = useRef(layerZ);
+  layerZRef.current = layerZ;
+  const layerSettingsRef = useRef(layerSettings);
+  layerSettingsRef.current = layerSettings;
   const sourcesRef = useRef(new globalThis.Map<string, VectorSource<VectorFeature>>());
   const groupSpecsRef = useRef(new globalThis.Map(groups.map((group) => [group.spec.group_id, group.spec])));
   const lockedGroupIdsRef = useRef(new Set(lockedGroupIds));
@@ -1944,7 +1956,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         preload: 1,
         visible: raster.visible,
         opacity: raster.opacity,
-        zIndex: 0
+        zIndex: layerZRef.current[rasterKey(raster.raster_id)] ?? 0
       });
       layersRef.current.set(rasterKey(raster.raster_id), layer);
       allLayers.push(layer);
@@ -1980,38 +1992,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         preload: 1,
         visible: overlay.visible,
         opacity: overlay.opacity,
-        zIndex: 30
+        zIndex: layerZRef.current[overlayKey(overlay.overlay_id)] ?? 18
       });
       layersRef.current.set(overlayKey(overlay.overlay_id), layer);
-      allLayers.push(layer);
-    }
-
-    for (const expression of project.expressions) {
-      const tileGrid = new TileGrid({
-        extent,
-        origin: [xmin, -ymin],
-        resolutions: viewResolutions(overlayLevels),
-        tileSize: defaultTileSize
-      });
-      const source = new ViewerTileSource({
-        projection: mapProjection,
-        tileGrid,
-        tileUrlFunction: (coordinate) => expressionTileUrl(
-          expression,
-          expressionViewStates[expression.expression_id],
-          overlayLevels,
-          coordinate
-        ),
-        wrapX: false
-      });
-      const layer = createViewerTileLayer({
-        source,
-        visible: expression.available && expression.visible,
-        opacity: expression.opacity,
-        zIndex: 10
-      });
-      expressionSourcesRef.current.set(expression.expression_id, source);
-      layersRef.current.set(expressionKey(expression.expression_id), layer);
       allLayers.push(layer);
     }
 
@@ -2471,7 +2454,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       source,
       visible: setting?.visible ?? group.spec.visible,
       opacity: (setting?.opacity ?? group.spec.opacity) * focusOpacity,
-      zIndex: groupId === zoneGroupIdRef.current ? 19 : group.spec.editable ? 21 : 20,
+      zIndex: layerZRef.current[groupKey(groupId)] ?? (group.spec.editable ? 17 : 16),
       properties: { bruegelGroupId: groupId }
     });
     layersRef.current.set(groupKey(groupId), layer);
@@ -2829,17 +2812,65 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }
   }, [overlayViewStates, project, pulsingOverlayGroupsKey]);
 
+  // the expression layers: made when added, removed when taken out, each its own genes
   useEffect(() => {
-    for (const expression of project.expressions) {
-      const source = expressionSourcesRef.current.get(expression.expression_id);
+    const map = mapRef.current;
+    if (!map) return;
+    const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+    const levels = overlayLevelCount(project);
+    const tileSize = project.rasters.find((raster) => raster.available)?.tile_size ?? 256;
+    const wanted = new Set(expressionLayers.map((item) => item.layerId));
+    for (const [layerId] of expressionSourcesRef.current) {
+      if (wanted.has(layerId)) continue;
+      const layer = layersRef.current.get(expressionKey(layerId));
+      if (layer) {
+        map.removeLayer(layer);
+        layer.dispose();
+      }
+      layersRef.current.delete(expressionKey(layerId));
+      expressionSourcesRef.current.delete(layerId);
+    }
+    for (const { layerId, expression } of expressionLayers) {
+      if (expressionSourcesRef.current.has(layerId)) continue;
+      const source = new ViewerTileSource({
+        projection: mapProjectionRef.current!,
+        tileGrid: new TileGrid({
+          extent: [xmin, -ymax, xmax, -ymin],
+          origin: [xmin, -ymin],
+          resolutions: viewResolutions(levels),
+          tileSize
+        }),
+        tileUrlFunction: () => undefined,
+        wrapX: false
+      });
+      const setting = layerSettingsRef.current[expressionKey(layerId)];
+      const layer = createViewerTileLayer({
+        source,
+        visible: expression.available && (setting?.visible ?? expression.visible),
+        opacity: setting?.opacity ?? expression.opacity,
+        zIndex: layerZRef.current[expressionKey(layerId)] ?? 10
+      });
+      expressionSourcesRef.current.set(layerId, source);
+      layersRef.current.set(expressionKey(layerId), layer);
+      map.addLayer(layer);
+    }
+  }, [expressionLayers, project]);
+
+  useEffect(() => {
+    for (const { layerId, expression } of expressionLayers) {
+      const source = expressionSourcesRef.current.get(layerId);
       if (!source) continue;
-      const state = expressionViewStates[expression.expression_id];
+      const state = expressionViewStates[layerId];
       source.setTileUrlFunction((coordinate) =>
         expressionTileUrl(expression, state, overlayLevelCount(project), coordinate)
       );
       source.refresh();
     }
-  }, [expressionViewStates, project]);
+  }, [expressionViewStates, expressionLayers, project]);
+
+  useEffect(() => {
+    for (const [key, z] of Object.entries(layerZ)) layersRef.current.get(key)?.setZIndex(z);
+  }, [layerZ]);
 
   useEffect(() => {
     const map = mapRef.current;

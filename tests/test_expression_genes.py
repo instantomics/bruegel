@@ -242,3 +242,43 @@ def test_bins_a_pixel_or_two_wide_leave_no_gaps_between_them(tmp_path: Path) -> 
         params={"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}"}))
     inside = tile[252:330, 252:330, 3]  # well within the grid (1000..1330 image pixels)
     assert (inside > 0).all(), f"{(inside == 0).sum()} empty pixels between bins"
+
+
+def test_a_marker_set_is_one_colour_its_genes_mean(tmp_path: Path) -> None:
+    client = _project(tmp_path)
+    expression = client.get("/api/v1/annotations/bins").json()["expressions"][0]
+
+    # a list typed or pasted: names in any case, separators of any kind; unknown ones said
+    resolved = client.get(expression["resolve_url"],
+                          params={"names": "alpha, BETA\nNope;Alpha"}).json()
+    assert [f["feature_symbol"] for f in resolved["features"]] == ["Alpha", "Beta"]
+    assert resolved["missing"] == ["Nope"]
+    alpha, beta = (f["feature_index"] for f in resolved["features"])
+    members = f"{alpha}+{beta}"
+
+    # its histogram: the mean per bin, where any of its genes was counted
+    hist = client.get(expression["set_histogram_url"].replace("{features}", members)).json()
+    assert hist["nonzero"] == 75  # 50 left + 50 top - 25 both
+    assert hist["max"] > 0 and 0 < hist["default_vmax"] <= hist["max"]
+
+    # one colour; where both genes are, stronger than where one is
+    tile = _pixels(client.get(
+        "/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
+        params={"gene": f"{members}:00ff00:0:{hist['max']}"}))
+    xy = _grid()
+    left = xy[:, 0] < np.median(xy[:, 0])
+    top = xy[:, 1] < np.median(xy[:, 1])
+    def at(i):
+        x, y = xy[i]
+        return tile[int(round(y)), int(round(x))]
+    both = next(i for i in range(len(xy)) if top[i] and left[i])
+    one = next(i for i in range(len(xy)) if left[i] and not top[i])
+    neither = next(i for i in range(len(xy)) if not top[i] and not left[i])
+    assert at(both)[1] > 200 and at(both)[0] < 40
+    assert at(both)[3] > at(one)[3] > 0
+    assert at(neither)[3] == 0
+
+    for bad in (f"{alpha}+{alpha}", f"{alpha}+x", "999"):
+        response = client.get("/api/v1/annotations/bins/expressions/genes/genes/0/0/0.png",
+                              params={"gene": f"{bad}:00ff00:0:1"})
+        assert response.status_code in (404, 422), bad

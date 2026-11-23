@@ -41,6 +41,8 @@ export interface RasterLayerSpec {
   raster_id: string;
   label: string;
   available: boolean;
+  /** the image's channels: three for a colour picture (H&E) */
+  channels?: number[];
   level_count: number;
   tile_size: number;
   visible: boolean;
@@ -167,6 +169,10 @@ export interface ExpressionLayerSpec {
   genes_tile_url?: string;
   /** A gene's histogram (values where it was counted): {feature_index}. */
   histogram_url?: string;
+  /** A marker set's histogram: {features}, its genes' indices joined by "+". */
+  set_histogram_url?: string;
+  /** The genes named in a list: ?names=<a,b,c>. */
+  resolve_url?: string;
   /** The slide's capture area, image pixels (x, y), clockwise. */
   outline?: number[][] | null;
 }
@@ -186,10 +192,13 @@ export interface ExpressionSearchResponse {
 
 /** One gene shown in the expression layer: its colour and the range from faint to full. */
 export interface ExpressionGene {
+  /** the gene; of a marker set its first gene */
   feature: ExpressionFeature;
   color: string;
   vmin: string;
   vmax: string;
+  /** a marker set: its genes, drawn as one (their mean per bin) */
+  set?: { name: string; features: ExpressionFeature[] };
 }
 
 export interface ExpressionViewState {

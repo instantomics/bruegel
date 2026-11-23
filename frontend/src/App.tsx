@@ -1,4 +1,4 @@
-import { useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
+import { useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode } from "react";
 import type { FeatureCollection } from "geojson";
 import {
 ApiError,
@@ -88,7 +88,12 @@ TypeAreaComparisonResult,
 TypingComparisonResult
 } from "./types";
 import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
-import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection,FullScreenButton } from "./workbenchWidgets";
+import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,FullScreenButton } from "./workbenchWidgets";
+import {
+  addExpressionLayer,automaticBackdrop,expressionLayers,layerZ,loadBackdrop,loadLayerStack,moveLayer,removeLayer,saveBackdrop,saveLayerStack,
+  type Backdrop,type ExpressionLayerInstance,type LayerStack
+} from "./layerStack";
+import { AddLayerMenu,LayerList } from "./layerList";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
@@ -133,6 +138,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
+  const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
+  const [backdrop, setBackdrop] = useState<Backdrop | null>(null);
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
   const [comparisonGroupId, setComparisonGroupId] = useState<string | null>(null);
   const [comparisonResult, setComparisonResult] = useState<TypingComparisonResult | null>(null);
@@ -328,6 +335,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setExpandToGapMode(false);
         setCombineWithMode(null);
         setExpressionViewStates(loadExpressionViewStates(detail));
+        setLayerStack(loadLayerStack(detail));
+        setBackdrop(loadBackdrop(detail.project_id));
         setAnnotationOverlayStates(restoredOverlayStates);
         setExplorationOverlayStates(restoredExplorationStates);
         setPendingOverlayScaling(new Set(
@@ -541,6 +550,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!project || !overlayPreferencesReady) return;
     saveExpressionViewStates(project.project_id, expressionViewStates);
   }, [project, overlayPreferencesReady, expressionViewStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveLayerStack(project.project_id, layerStack);
+  }, [project, overlayPreferencesReady, layerStack]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveBackdrop(project.project_id, backdrop);
+  }, [project, overlayPreferencesReady, backdrop]);
+
+  const expressionInstances = useMemo(
+    () => (project ? expressionLayers(project, layerStack) : []),
+    [project, layerStack]
+  );
+  const mapLayerZ = useMemo(
+    () => (project ? layerZ(project, layerStack.order) : {}),
+    [project, layerStack]
+  );
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -2031,8 +2059,284 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setVertexMode(vertexMode === mode ? (mode === "delete" ? "edit" : null) : mode);
   }
 
+  // white behind a colour picture (H&E) that is the lowest layer shown, else dark; or as chosen
+  const shownBackdrop: Backdrop = backdrop ?? automaticBackdrop(project, layerStack.order, layerSettings);
+
+  // the layers panel: one list, top first, each layer drawn as its kind's control
+  const renderRasterStack = (stack: RasterStack): ReactNode => {
+              const activePlane = stack.planes.find((item) => item.z === rasterPlane);
+              const setting = activePlane
+                ? layerSettings[`raster:${activePlane.raster.raster_id}`]
+                : undefined;
+              return (
+                <LayerControl
+                  key={stack.id}
+                  label={stack.label}
+                  detail={activePlane?.raster.available ? `${activePlane.raster.level_count} pyramid levels` : "Unavailable"}
+                  color="#d49145"
+                  disabled={!activePlane?.raster.available}
+                  setting={{
+                    visible: stack.planes.some(
+                      (item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible
+                    ),
+                    opacity: setting?.opacity ?? stack.planes[0].raster.opacity
+                  }}
+                  onChange={(change) => updateRasterStack(stack, change)}
+                />
+              );
+  }
+
+  const layerLabel = (key: string): string => {
+    const [kind, ...rest] = key.split(":");
+    const id = rest.join(":");
+    if (kind === "rasterstack") return rasterPresentation.stacks.find((stack) => stack.id === id)?.label ?? id;
+    if (kind === "raster") {
+      const raster = project!.rasters.find((item) => item.raster_id === id);
+      return raster ? rasterDisplayLabel(raster) : id;
+    }
+    if (kind === "overlay") return project!.overlays.find((item) => item.overlay_id === id)?.label ?? id;
+    if (kind === "group") return project!.groups.find((item) => item.group_id === id)?.label ?? id;
+    const instance = expressionInstances.find((item) => item.layerId === id);
+    return instance ? expressionLayerLabel(instance) : id;
+  }
+
+  const expressionLayerLabel = (instance: ExpressionLayerInstance): string => {
+    if (!instance.added) return instance.expression.label;
+    return `${instance.expression.label} (${instance.layerId.split("~")[1]})`;
+  }
+
+  const addLayerOf = (expressionId: string): void => {
+    const { stack, layerId } = addExpressionLayer(layerStack, expressionId);
+    setLayerStack(stack);
+    updateLayer(`expression:${layerId}`, { visible: true });
+  }
+
+  const renderLayer = (key: string): ReactNode => {
+    const [kind, ...rest] = key.split(":");
+    const id = rest.join(":");
+    if (kind === "rasterstack") {
+      const stack = rasterPresentation.stacks.find((item) => item.id === id);
+      if (!stack) return null;
+      return (
+        <>
+          {renderRasterStack(stack)}
+          {rasterPresentation.planes.length > 0 && (
+              <div className="raster-plane-control">
+                <span>Z plane</span>
+                <button
+                  type="button"
+                  aria-label="Previous z plane"
+                  title="Previous z plane"
+                  onClick={() => {
+                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
+                    selectRasterPlane(
+                      rasterPresentation.planes[(index - 1 + rasterPresentation.planes.length) % rasterPresentation.planes.length],
+                      rasterPresentation.stacks
+                    );
+                  }}
+                >-</button>
+                <select
+                  className="pt-input"
+                  value={rasterPlane ?? rasterPresentation.planes[0]}
+                  aria-label="Raster z plane"
+                  onChange={(event) => selectRasterPlane(Number(event.target.value), rasterPresentation.stacks)}
+                >
+                  {rasterPresentation.planes.map((plane) => <option value={plane} key={plane}>z{plane}</option>)}
+                </select>
+                <button
+                  type="button"
+                  aria-label="Next z plane"
+                  title="Next z plane"
+                  onClick={() => {
+                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
+                    selectRasterPlane(
+                      rasterPresentation.planes[(index + 1) % rasterPresentation.planes.length],
+                      rasterPresentation.stacks
+                    );
+                  }}
+                >+</button>
+              </div>
+          )}
+        </>
+      );
+    }
+    if (kind === "raster") {
+      const layer = rasterPresentation.ordinary.find((item) => item.raster_id === id);
+      if (!layer) return null;
+      return (
+              <div key={layer.raster_id}>
+              <LayerControl
+                label={rasterDisplayLabel(layer)}
+                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : `${layer.level_count} pyramid levels` : "Unavailable"}
+                color="#d49145"
+                disabled={!layer.available}
+                setting={layerSettings[`raster:${layer.raster_id}`]}
+                onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
+              />
+              {layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`raster:${layer.raster_id}`]} label={layer.label} onChange={range => setLayerDepth(`raster:${layer.raster_id}`, range)} />}
+              </div>
+      );
+    }
+    if (kind === "overlay") {
+      const layer = project!.overlays.find((item) => item.overlay_id === id);
+      if (!layer) return null;
+      return <div key={layer.overlay_id}>{workingMode !== "annotation" ? (
+              <ExploreTranscriptControl
+                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
+                key={layer.overlay_id}
+                overlay={layer}
+                setting={layerSettings[`overlay:${layer.overlay_id}`]}
+                viewState={overlayViewStates[layer.overlay_id]}
+                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+              />
+            ) : (
+              <OverlayControl
+                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
+                key={layer.overlay_id}
+                overlay={layer}
+                setting={layerSettings[`overlay:${layer.overlay_id}`]}
+                viewState={overlayViewStates[layer.overlay_id]}
+                annotationColorSpec={annotationColorSpec}
+                csrfToken={project.csrf_token}
+                pulsingGroupIds={new Set(
+                  pulsingTranscriptGroups
+                    .filter((item) => item.overlayId === layer.overlay_id)
+                    .map((item) => item.groupId)
+                )}
+                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+                panelControl={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
+                  ? <PanelPicker sync={panelSync} />
+                  : undefined}
+                panelSummary={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
+                  ? <PanelSelect sync={panelSync} />
+                  : undefined}
+                storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
+                  ? `panel “${panelSync.activePanel.name}”`
+                  : undefined}
+                onPulse={(groupId) => {
+                  updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
+                  setPulsingTranscriptGroups((current) => current.some((item) =>
+                    item.overlayId === layer.overlay_id && item.groupId === groupId
+                  )
+                    ? current.filter((item) =>
+                        item.overlayId !== layer.overlay_id || item.groupId !== groupId
+                      )
+                    : [...current, { overlayId: layer.overlay_id, groupId }]
+                  );
+                }}
+              />
+            )}
+            </div>;
+    }
+    if (kind === "expression") {
+      const instance = expressionInstances.find((item) => item.layerId === id);
+      if (!instance) return null;
+      return (
+        <ExpressionControl
+          key={instance.layerId}
+          expression={instance.expression}
+          label={expressionLayerLabel(instance)}
+          setting={layerSettings[`expression:${instance.layerId}`]}
+          viewState={expressionViewStates[instance.layerId]}
+          onLayerChange={(change) => updateLayer(`expression:${instance.layerId}`, change)}
+          onViewStateChange={(change) => updateExpression(instance.layerId, change)}
+          otherColors={expressionInstances
+            .filter((item) => item.layerId !== instance.layerId)
+            .flatMap((item) => (expressionViewStates[item.layerId]?.genes ?? []).map((gene) => gene.color))}
+          onRemove={instance.added ? () => {
+            setLayerStack((stack) => removeLayer(stack, key));
+            setExpressionViewStates((states) => {
+              const next = { ...states };
+              delete next[instance.layerId];
+              return next;
+            });
+          } : undefined}
+        />
+      );
+    }
+    if (kind === "group") {
+      const spec = project!.groups.find((item) => item.group_id === id);
+      if (!spec || !(workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
+              ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
+              ? spec.group_id === comparisonReferenceId : spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId))) return null;
+              const document = documents.find((item) => item.spec.group_id === spec.group_id);
+              const loadState = groupLoads[spec.group_id];
+              const choices = cellTypeChoices(spec);
+              const active = spec.group_id === activeGroupId;
+              const incompleteIds = document ? incompleteFeatureIds(document) : [];
+              return (
+                <div className="vector-layer-entry" key={spec.group_id}>
+                  <LayerControl
+                    label={spec.label}
+                    detail={document
+                      ? `${document.payload.geojson.features.length} features · ${project.depth_axis ? "2D · " : ""}${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
+                      : loadState?.status === "loading" ? "Loading reference…"
+                        : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
+                    color={spec.color}
+                    active={active}
+                    setting={layerSettings[`group:${spec.group_id}`]}
+                    onActivate={() => {
+                      if (spec.group_id !== activeGroupId) {
+                        mapEditorRef.current?.clearSelection();
+                      }
+                      cancelActiveTool();
+                      setActiveGroupId(spec.group_id);
+                      void loadReferenceGroup(spec);
+                    }}
+                    onChange={(change) => updateLayer(`group:${spec.group_id}`, change)}
+                  />
+                  {spec.group_id === profileDocument?.spec.group_id && workingMode !== "comparison" && (
+                    <ProfileClassLegend rows={profileClassRows} view={profileClassView} onChange={setProfileClassView} />
+                  )}
+                  {loadState?.status === "error" && (
+                    <div className="operation-error" role="alert">
+                      <span>{loadState.error}</span>
+                      <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
+                    </div>
+                  )}
+                  {spec.group_id === zoneGroupId && (
+                    <div className="cell-type-legend zone-legend" aria-label="Zone colours and panels">
+                      {zoneVocabulary.map((zone) => (
+                        <span key={zone}>
+                          <i style={{ backgroundColor: zoneColor(zoneVocabulary, zone) }} />
+                          {zone} · {panelSync.zonePanels[zone]?.name ?? "panel outside zones"}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {active && choices.length > 0 && !isProfile && (
+                    <div className="cell-type-legend" aria-label="Cell type colours">
+                      {choices.map((choice, index) => (
+                        <span key={choice}>
+                          <i style={{ backgroundColor: cellTypeColor(spec, choice) }} />
+                          {cellTypeShortcut(index) && <kbd>{cellTypeShortcut(index)}</kbd>}
+                          {choice}
+                        </span>
+                      ))}
+                      <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
+                      {emptyRegionTypes.length > 0 && <span><i style={{ backgroundColor: "#6f6f6f" }} />Empty</span>}
+                      <span><i style={{ backgroundColor: spec.color }} />Not assigned</span>
+                      {document && incompleteIds.length > 0 && (
+                        <button
+                          type="button"
+                          className="next-incomplete"
+                          onClick={() => selectNextIncomplete(document)}
+                        >
+                          Next incomplete ({incompleteIds.length})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+    }
+    return null;
+  }
+
   return (
-    <main className={`workbench ${isProfile ? "profile-workbench" : "studio"} ${workingMode}-workbench`}>
+    <main className={`workbench ${isProfile ? "profile-workbench" : "studio"} ${workingMode}-workbench${shownBackdrop === "light" ? " light-backdrop" : ""}`}>
       <header className={`workbench-header${headerOpen ? " is-open" : ""}`}>
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
           <i className="bi bi-hexagon-half" aria-hidden="true" />
@@ -2190,232 +2494,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         <aside className="layers-panel panel">
           <PanelHeader
             title="Layers"
-            meta={
-              <Badge>
-                {rasterPresentation.ordinary.length + rasterPresentation.stacks.length +
-                  project.overlays.length + project.expressions.length + project.groups.length}
-              </Badge>
-            }
+            meta={<AddLayerMenu expressions={project.expressions} onAdd={addLayerOf} />}
           />
-          <LayerSection
-            title="Raster evidence"
-            icon="image"
-            meta={`${rasterPresentation.stacks.filter((stack) => stack.planes.some((item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible)).length +
-              rasterPresentation.ordinary.filter((layer) => layerSettings[`raster:${layer.raster_id}`]?.visible).length} of ${rasterPresentation.stacks.length + rasterPresentation.ordinary.length} shown`}
-          >
-            {rasterPresentation.stacks.map((stack) => {
-              const activePlane = stack.planes.find((item) => item.z === rasterPlane);
-              const setting = activePlane
-                ? layerSettings[`raster:${activePlane.raster.raster_id}`]
-                : undefined;
-              return (
-                <LayerControl
-                  key={stack.id}
-                  label={stack.label}
-                  detail={activePlane?.raster.available ? `${activePlane.raster.level_count} pyramid levels` : "Unavailable"}
-                  color="#d49145"
-                  disabled={!activePlane?.raster.available}
-                  setting={{
-                    visible: stack.planes.some(
-                      (item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible
-                    ),
-                    opacity: setting?.opacity ?? stack.planes[0].raster.opacity
-                  }}
-                  onChange={(change) => updateRasterStack(stack, change)}
-                />
-              );
-            })}
-            {rasterPresentation.stacks.length > 0 && rasterPresentation.planes.length > 0 && (
-              <div className="raster-plane-control">
-                <span>Z plane</span>
-                <button
-                  type="button"
-                  aria-label="Previous z plane"
-                  title="Previous z plane"
-                  onClick={() => {
-                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
-                    selectRasterPlane(
-                      rasterPresentation.planes[(index - 1 + rasterPresentation.planes.length) % rasterPresentation.planes.length],
-                      rasterPresentation.stacks
-                    );
-                  }}
-                >-</button>
-                <select
-                  className="pt-input"
-                  value={rasterPlane ?? rasterPresentation.planes[0]}
-                  aria-label="Raster z plane"
-                  onChange={(event) => selectRasterPlane(Number(event.target.value), rasterPresentation.stacks)}
-                >
-                  {rasterPresentation.planes.map((plane) => <option value={plane} key={plane}>z{plane}</option>)}
-                </select>
-                <button
-                  type="button"
-                  aria-label="Next z plane"
-                  title="Next z plane"
-                  onClick={() => {
-                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
-                    selectRasterPlane(
-                      rasterPresentation.planes[(index + 1) % rasterPresentation.planes.length],
-                      rasterPresentation.stacks
-                    );
-                  }}
-                >+</button>
-              </div>
-            )}
-            {rasterPresentation.ordinary.map((layer) => (
-              <div key={layer.raster_id}>
-              <LayerControl
-                label={rasterDisplayLabel(layer)}
-                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : `${layer.level_count} pyramid levels` : "Unavailable"}
-                color="#d49145"
-                disabled={!layer.available}
-                setting={layerSettings[`raster:${layer.raster_id}`]}
-                onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
-              />
-              {layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`raster:${layer.raster_id}`]} label={layer.label} onChange={range => setLayerDepth(`raster:${layer.raster_id}`, range)} />}
-              </div>
-            ))}
-          </LayerSection>
-          <LayerSection title="Point overlays" icon="grid-3x3-gap">
-            {project.overlays.map((layer) => <div key={layer.overlay_id}>{workingMode !== "annotation" ? (
-              <ExploreTranscriptControl
-                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
-                key={layer.overlay_id}
-                overlay={layer}
-                setting={layerSettings[`overlay:${layer.overlay_id}`]}
-                viewState={overlayViewStates[layer.overlay_id]}
-                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
-                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
-              />
-            ) : (
-              <OverlayControl
-                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
-                key={layer.overlay_id}
-                overlay={layer}
-                setting={layerSettings[`overlay:${layer.overlay_id}`]}
-                viewState={overlayViewStates[layer.overlay_id]}
-                annotationColorSpec={annotationColorSpec}
-                csrfToken={project.csrf_token}
-                pulsingGroupIds={new Set(
-                  pulsingTranscriptGroups
-                    .filter((item) => item.overlayId === layer.overlay_id)
-                    .map((item) => item.groupId)
-                )}
-                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
-                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
-                panelControl={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
-                  ? <PanelPicker sync={panelSync} />
-                  : undefined}
-                panelSummary={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
-                  ? <PanelSelect sync={panelSync} />
-                  : undefined}
-                storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
-                  ? `panel “${panelSync.activePanel.name}”`
-                  : undefined}
-                onPulse={(groupId) => {
-                  updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
-                  setPulsingTranscriptGroups((current) => current.some((item) =>
-                    item.overlayId === layer.overlay_id && item.groupId === groupId
-                  )
-                    ? current.filter((item) =>
-                        item.overlayId !== layer.overlay_id || item.groupId !== groupId
-                      )
-                    : [...current, { overlayId: layer.overlay_id, groupId }]
-                  );
-                }}
-              />
-            )}
-            </div>)}
-          </LayerSection>
-          {project.expressions.length > 0 && <LayerSection title="Gene expression" icon="bar-chart-line">
-            {project.expressions.map((expression) => (
-              <ExpressionControl
-                key={expression.expression_id}
-                expression={expression}
-                setting={layerSettings[`expression:${expression.expression_id}`]}
-                viewState={expressionViewStates[expression.expression_id]}
-                onLayerChange={(change) => updateLayer(`expression:${expression.expression_id}`, change)}
-                onViewStateChange={(change) => updateExpression(expression.expression_id, change)}
-              />
-            ))}
-          </LayerSection>}
-          <LayerSection title="Vector groups" icon="bounding-box">
-            {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
-            {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
-              ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
-              ? spec.group_id === comparisonReferenceId : spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId)).map((spec) => {
-              const document = documents.find((item) => item.spec.group_id === spec.group_id);
-              const loadState = groupLoads[spec.group_id];
-              const choices = cellTypeChoices(spec);
-              const active = spec.group_id === activeGroupId;
-              const incompleteIds = document ? incompleteFeatureIds(document) : [];
-              return (
-                <div className="vector-layer-entry" key={spec.group_id}>
-                  <LayerControl
-                    label={spec.label}
-                    detail={document
-                      ? `${document.payload.geojson.features.length} features · ${project.depth_axis ? "2D · " : ""}${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
-                      : loadState?.status === "loading" ? "Loading reference…"
-                        : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
-                    color={spec.color}
-                    active={active}
-                    setting={layerSettings[`group:${spec.group_id}`]}
-                    onActivate={() => {
-                      if (spec.group_id !== activeGroupId) {
-                        mapEditorRef.current?.clearSelection();
-                      }
-                      cancelActiveTool();
-                      setActiveGroupId(spec.group_id);
-                      void loadReferenceGroup(spec);
-                    }}
-                    onChange={(change) => updateLayer(`group:${spec.group_id}`, change)}
-                  />
-                  {spec.group_id === profileDocument?.spec.group_id && workingMode !== "comparison" && (
-                    <ProfileClassLegend rows={profileClassRows} view={profileClassView} onChange={setProfileClassView} />
-                  )}
-                  {loadState?.status === "error" && (
-                    <div className="operation-error" role="alert">
-                      <span>{loadState.error}</span>
-                      <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
-                    </div>
-                  )}
-                  {spec.group_id === zoneGroupId && (
-                    <div className="cell-type-legend zone-legend" aria-label="Zone colours and panels">
-                      {zoneVocabulary.map((zone) => (
-                        <span key={zone}>
-                          <i style={{ backgroundColor: zoneColor(zoneVocabulary, zone) }} />
-                          {zone} · {panelSync.zonePanels[zone]?.name ?? "panel outside zones"}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {active && choices.length > 0 && !isProfile && (
-                    <div className="cell-type-legend" aria-label="Cell type colours">
-                      {choices.map((choice, index) => (
-                        <span key={choice}>
-                          <i style={{ backgroundColor: cellTypeColor(spec, choice) }} />
-                          {cellTypeShortcut(index) && <kbd>{cellTypeShortcut(index)}</kbd>}
-                          {choice}
-                        </span>
-                      ))}
-                      <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
-                      {emptyRegionTypes.length > 0 && <span><i style={{ backgroundColor: "#6f6f6f" }} />Empty</span>}
-                      <span><i style={{ backgroundColor: spec.color }} />Not assigned</span>
-                      {document && incompleteIds.length > 0 && (
-                        <button
-                          type="button"
-                          className="next-incomplete"
-                          onClick={() => selectNextIncomplete(document)}
-                        >
-                          Next incomplete ({incompleteIds.length})
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </LayerSection>
+          {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
+          <LayerList
+            order={layerStack.order}
+            labelOf={layerLabel}
+            render={renderLayer}
+            onMove={(key, to) => setLayerStack((stack) => moveLayer(stack, key, to))}
+          />
           <details className="project-note">
             <summary>Coordinate contract</summary>
             <p>{project.coordinate_system}</p>
@@ -2975,6 +3062,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               comparisonStyles={comparisonStyles}
               typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
+              expressionLayers={expressionInstances}
+              layerZ={mapLayerZ}
               overlayViewStates={mapOverlayViewStates}
               activeGroupId={activeGroupId}
               drawMode={drawMode}
@@ -3154,6 +3243,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => mapEditorRef.current?.zoomBy(2)}><i className="bi bi-plus-lg" aria-hidden="true" /></button>
               <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => mapEditorRef.current?.zoomBy(0.5)}><i className="bi bi-dash-lg" aria-hidden="true" /></button>
               <button type="button" title="Whole section" aria-label="Show everything" onClick={() => mapEditorRef.current?.fitAll()}><i className="bi bi-bullseye" aria-hidden="true" /></button>
+              <button
+                type="button"
+                title={shownBackdrop === "light" ? "Dark background" : "White background"}
+                aria-label={shownBackdrop === "light" ? "Dark background" : "White background"}
+                onClick={() => setBackdrop(shownBackdrop === "light" ? "dark" : "light")}
+              ><i className="bi bi-circle-half" aria-hidden="true" /></button>
               {window.document.fullscreenEnabled && <FullScreenButton />}
             </div>
             <div className="coordinate-readout" ref={coordinateRef}>x --  y --</div>

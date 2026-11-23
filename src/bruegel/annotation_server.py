@@ -30,6 +30,7 @@ from shapely.geometry import MultiPolygon, Polygon, box, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.concurrency import run_in_threadpool
 
 from ._shared_files import open_shared
 from ._tile_cache import TileCache
@@ -1403,7 +1404,8 @@ def create_annotation_app(
     async def request_guards(request: Request, call_next):
         if guard is not None:
             project_id, action = guarded_request(request)
-            if not guard(request, project_id, action):
+            # a host's guard may read its database: not on the event loop
+            if not await run_in_threadpool(guard, request, project_id, action):
                 return secure(
                     _error_response(
                         BackendError(

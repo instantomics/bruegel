@@ -651,14 +651,27 @@ def load_manifest(path: str | Path) -> BruegelManifest:
         raise ManifestError(f"invalid {path}: {error}") from error
 
 
-def project_from_config(config: ProjectConfig | dict, root: str | Path) -> AnnotationProject:
+def project_from_config(
+    config: ProjectConfig | dict, root: str | Path, output_root: str | Path | None = None
+) -> AnnotationProject:
     """A project a host made itself, without a ``bruegel.toml``: ``config`` as one
     ``[[projects]]`` entry of a manifest, its paths relative to ``root`` (or ``output://``),
-    checked as a manifest's are. The host keeps it in its own catalog."""
+    checked as a manifest's are. The host keeps it in its own catalog.
+
+    ``output_root``: where what is written lives, apart from what is read (ALN: a person's
+    drafts, apart from a cache that may be removed). The groups' paths are then relative to
+    it, and it is the project's output path."""
     if not isinstance(config, ProjectConfig):
         config = ProjectConfig.model_validate(config)
     root = Path(root).resolve()
-    return _resolve_project(root / "<host>", config)
+    if output_root is None:
+        return _resolve_project(root / "<host>", config)
+    output = Path(output_root).resolve()
+    read = _resolve_project(
+        root / "<host>", config.model_copy(update={"groups": [], "output_path": "."})
+    )
+    groups = tuple(_resolve_group(output, output, group) for group in config.groups)
+    return replace(read, config=config, output_path=output, groups=groups)
 
 
 def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationProject:

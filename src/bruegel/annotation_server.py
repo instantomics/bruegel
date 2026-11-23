@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
@@ -1336,6 +1337,7 @@ def create_annotation_app(
     guard: Guard | None = None,
     frame_ancestors: str = "'none'",
     prefix_from_root_path: bool = False,
+    store: FilesystemGroupStore | None = None,
 ) -> FastAPI:
     """Bruegel's annotation server.
 
@@ -1346,11 +1348,13 @@ def create_annotation_app(
     ``prefix_from_root_path``: the links Bruegel writes start with each request's root path
     (where the host mounted it, behind whatever prefix the host strips) instead of
     ``proxy_prefix``.
+    ``store``: where groups are read and saved (a host's subclass of ``FilesystemGroupStore``;
+    ``current_request()`` tells it whose request it serves).
     """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
     csrf_token = secrets.token_urlsafe(32)
-    store = FilesystemGroupStore()
+    store = store or FilesystemGroupStore()
     progress = _ProgressSummaries(store)
     overlay_cache: OrderedDict[
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
@@ -1411,6 +1415,8 @@ def create_annotation_app(
 
     @app.middleware("http")
     async def request_guards(request: Request, call_next):
+        # seen by the catalog and the store of the request (copied into its worker thread)
+        _REQUEST.set(request)
         if guard is not None:
             project_id, action = guarded_request(request)
             # a host's guard may read its database: not on the event loop
@@ -3047,6 +3053,14 @@ def _normalize_external_origin(value: str | None) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+_REQUEST: ContextVar[Request | None] = ContextVar("bruegel_request", default=None)
+
+
+def current_request() -> Request | None:
+    """The request being served, for a host's catalog and store (who asks)."""
+    return _REQUEST.get()
+
+
 #: ``guard(request, project_id, action)``: may this request read (``"read"``) or change
 #: (``"write"``) this project? ``project_id`` is ``None`` for what belongs to no project
 #: (the list of projects, panels, direct views, assets).
@@ -4000,6 +4014,7 @@ __all__ = [
     "MAX_REQUEST_BYTES",
     "FilesystemGroupStore",
     "Guard",
+    "current_request",
     "guarded_request",
     "canonical_revision",
     "create_annotation_app",

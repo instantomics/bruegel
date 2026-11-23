@@ -157,3 +157,51 @@ def test_mounted_behind_a_stripped_prefix_its_links_follow_the_root_path(tmp_pat
     assert tiles["rasters"][0]["tile_url"].startswith("/api/spatial/bruegel/api/v1/")
     direct = TestClient(inner).get("/spatial/bruegel/api/v1/annotations/sample").json()
     assert direct["rasters"][0]["tile_url"].startswith("/spatial/bruegel/api/v1/")
+
+
+def test_a_hosts_store_sees_who_exports_and_drafts_live_apart(tmp_path: Path) -> None:
+    """ALN keeps each person's drafts apart from the section's cache (output_root), and
+    its store makes the export a commit of that person's (current_request)."""
+    (tmp_path / "read").mkdir()
+    _write_project(tmp_path / "read")
+    config = tomllib.loads((tmp_path / "read" / "bruegel.toml").read_text())["projects"][0]
+    (tmp_path / "read" / "bruegel.toml").unlink()
+    group = {**config["groups"][0], "draft_path": "drafts/regions.geojson",
+             "reviewed_path": "saved/regions.geojson", "export_path": "export/regions.geojson",
+             "generated_initial_path": None}
+    group = {k: v for k, v in group.items() if v is not None}
+    people = tmp_path / "people" / "alice"
+    project = project_from_config({**config, "groups": [group]}, tmp_path / "read",
+                                  output_root=people)
+    assert project.root == (tmp_path / "read").resolve()
+    assert project.output_path == people.resolve()
+    assert project.groups[0].draft_path == people.resolve() / "drafts" / "regions.geojson"
+    assert project.rasters[0].path.is_relative_to(project.root)
+
+    from bruegel.annotation_server import FilesystemGroupStore, current_request
+
+    exported_by = []
+
+    class HostStore(FilesystemGroupStore):
+        def _stage_export(self, project, group, annotations):
+            super()._stage_export(project, group, annotations)
+            exported_by.append(current_request().headers.get("x-user"))
+
+    client = TestClient(create_annotation_app(catalog=_Catalog([project]), store=HostStore()))
+    url = "/api/v1/annotations/sample/groups/regions"
+    csrf = client.get("/api/v1/annotations/sample").json()["csrf_token"]
+    revision = client.get(url).json()["revision"]
+    feature = {"type": "Feature", "id": "p1", "geometry": {"type": "Point",
+               "coordinates": [12.0, 14.0]}, "properties": {
+               "instance_id": "p1", "review_status": "reviewed", "confidence": 0.8,
+               "source": "dataset-1"}}
+    put = client.put(url, json={"geojson": {"type": "FeatureCollection", "features": [feature]}},
+                     headers={"If-Match": f'"{revision}"', "X-Bruegel-CSRF": csrf})
+    assert put.status_code == 200, put.text
+    assert (people / "drafts" / "regions.geojson").is_file()
+    assert not (tmp_path / "read" / "drafts").exists()
+    done = client.post(url + "/export", headers={
+        "If-Match": f'"{put.json()["revision"]}"', "X-Bruegel-CSRF": csrf, "X-User": "alice"})
+    assert done.status_code == 200, done.text
+    assert exported_by == ["alice"]
+    assert (people / "export" / "regions.geojson").is_file()

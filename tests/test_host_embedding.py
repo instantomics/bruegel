@@ -225,3 +225,14 @@ def test_a_host_words_the_export_button(tmp_path: Path) -> None:
     described = aln.get("/api/v1/annotations/sample").json()
     assert described["export_label"] == "Save to experiment"
     assert described["default_mode"] is None
+
+
+def test_the_stylesheets_links_follow_a_hosts_prefix() -> None:
+    """A host rewrites the page's links to the assets, not those in the stylesheet: its
+    fonts must be named beside it, or they are fetched outside the host's mount."""
+    from importlib.resources import files
+
+    sheets = [p for p in files("bruegel.web").joinpath("assets").iterdir() if p.name.endswith(".css")]
+    assert sheets
+    for sheet in sheets:
+        assert "url(/" not in sheet.read_text(), sheet.name

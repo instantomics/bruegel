@@ -23,7 +23,7 @@ def test_mean_projection_precedes_common_contrast_and_never_normalizes_per_tile(
     volume = np.stack([np.full((512, 512), value, dtype=np.float32) for value in (0, 100, 300)])[
         None
     ]
-    root.create_dataset("0", data=volume, chunks=(1, 1, 256, 256))
+    root.create_array("0", data=volume, chunks=(1, 1, 256, 256))
     root.attrs["multiscales"] = [{"axes": ["c", "z", "y", "x"], "datasets": [{"path": "0"}]}]
     root.attrs["bruegel"] = {"display_range": [0, 200]}
 

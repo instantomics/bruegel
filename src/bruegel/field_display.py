@@ -15,11 +15,12 @@ from typing import Any
 
 import numpy as np
 import zarr
+from numcodecs import Blosc
 from scipy import ndimage as ndi
 
 CHUNK = 512
 MIN_LEVEL_SIZE = 256
-COMPRESSOR = zarr.Blosc(cname="zstd", clevel=5, shuffle=zarr.Blosc.BITSHUFFLE)
+COMPRESSOR = Blosc(cname="zstd", clevel=5, shuffle=Blosc.BITSHUFFLE)
 # Planes holding fewer transcripts than this lie outside the section and are only haze.
 MIN_PLANE_TRANSCRIPT_FRACTION = 0.01
 # Transcript z is continuous, so depth steps through thin transcript slices; DAPI shows its nearest plane.
@@ -53,16 +54,16 @@ def write_pyramid(path: Path, pixels: np.ndarray, name: str, *, depth: bool = Fa
     multiple = 2 ** (levels - 1)
     padded = np.zeros(pixels.shape[:-2] + (-(-height // multiple) * multiple, -(-width // multiple) * multiple), np.uint8)
     padded[..., :height, :width] = pixels
-    root = zarr.open_group(str(path), mode="w", zarr_version=2)
+    root = zarr.open_group(str(path), mode="w", zarr_format=2)
     lead = pixels.ndim - 2
     datasets = []
     level_pixels = padded
     for level in range(levels):
-        root.create_dataset(
+        root.create_array(
             str(level),
             data=level_pixels,
             chunks=(1,) * lead + (min(CHUNK, level_pixels.shape[-2]), min(CHUNK, level_pixels.shape[-1])),
-            compressor=COMPRESSOR,
+            compressors=COMPRESSOR,
         )
         datasets.append(
             {

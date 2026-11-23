@@ -38,8 +38,8 @@ def _zones(*zones: tuple[str, dict]) -> dict:
 
 
 def _write_project(root: Path) -> Path:
-    raster = zarr.open_group(str(root / "image.ome.zarr"), mode="w", zarr_version=2)
-    raster.create_dataset("0", data=np.zeros((1, 64, 64), dtype=np.uint8))
+    raster = zarr.open_group(str(root / "image.ome.zarr"), mode="w", zarr_format=2)
+    raster.create_array("0", data=np.zeros((1, 64, 64), dtype=np.uint8))
     raster.attrs["multiscales"] = [
         {
             "version": "0.4",

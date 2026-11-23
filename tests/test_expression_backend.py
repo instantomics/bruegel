@@ -51,9 +51,9 @@ def _write_h5ad(path: Path) -> np.ndarray:
 def _write_project(root: Path, cache: Path) -> None:
     raster_path = root / "input" / "image.ome.zarr"
     raster_path.parent.mkdir(parents=True)
-    raster = zarr.open_group(str(raster_path), mode="w", zarr_version=2)
-    raster.create_dataset(
-        "0", data=np.zeros((3, 64, 64), dtype=np.uint8), shape=(3, 64, 64), chunks=(3, 32, 32)
+    raster = zarr.open_group(str(raster_path), mode="w", zarr_format=2)
+    raster.create_array(
+        "0", data=np.zeros((3, 64, 64), dtype=np.uint8), chunks=(3, 32, 32)
     )
     raster.attrs["multiscales"] = [
         {

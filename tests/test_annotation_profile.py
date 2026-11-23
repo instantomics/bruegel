@@ -48,8 +48,8 @@ def _annotation(
 
 def _write_profile_project(root: Path) -> None:
     raster_path = root / "image.ome.zarr"
-    raster = zarr.open_group(str(raster_path), mode="w", zarr_version=2)
-    raster.create_dataset("0", data=np.zeros((1, 16, 16), dtype=np.uint8))
+    raster = zarr.open_group(str(raster_path), mode="w", zarr_format=2)
+    raster.create_array("0", data=np.zeros((1, 16, 16), dtype=np.uint8))
     raster.attrs["multiscales"] = [
         {
             "version": "0.4",

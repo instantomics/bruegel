@@ -223,13 +223,11 @@ def _write_cache(
     import pyarrow.parquet as pq
     import zarr
 
-    root = zarr.open_group(str(path), mode="w", zarr_version=2)
-    root.create_dataset(
+    root = zarr.open_group(str(path), mode="w", zarr_format=2)
+    root.create_array(
         "coordinates_yx",
-        data=coordinates_yx,
-        shape=coordinates_yx.shape,
+        data=np.asarray(coordinates_yx, dtype="f4"),
         chunks=(min(max(len(coordinates_yx), 1), 65_536), 2),
-        dtype="f4",
     )
     for name, values in (
         ("data", matrix.data),
@@ -237,12 +235,10 @@ def _write_cache(
         ("indptr", matrix.indptr),
     ):
         values = np.asarray(values)
-        root.create_dataset(
+        root.create_array(
             name,
             data=values,
-            shape=values.shape,
             chunks=(min(max(len(values), 1), 262_144),),
-            dtype=values.dtype,
         )
     columns: dict[str, Any] = {
         "feature_index": pa.array(np.arange(len(feature_ids), dtype=np.int64)),

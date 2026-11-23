@@ -173,18 +173,18 @@ def _write_pyramid(
             clevel=config["compression_level"],
             shuffle=Blosc.BITSHUFFLE,
         )
-        root = zarr.open_group(str(staging), mode="w", zarr_version=2)
+        root = zarr.open_group(str(staging), mode="w", zarr_format=2)
         datasets = []
         for level, (level_height, level_width) in enumerate(dimensions):
-            array = root.create_dataset(
+            array = root.create_array(
                 str(level),
                 shape=(3, level_height, level_width),
                 chunks=(3, min(chunk_y, level_height), min(chunk_x, level_width)),
                 dtype="u1",
-                compressor=compressor,
+                compressors=compressor,
                 fill_value=255,
                 overwrite=False,
-                dimension_separator="/",
+                chunk_key_encoding={"name": "v2", "separator": "/"},
             )
             array.attrs["_ARRAY_DIMENSIONS"] = ["c", "y", "x"]
             if level == 0:

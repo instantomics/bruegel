@@ -3127,7 +3127,7 @@ def _load_expression_cache(
         indptr = root["indptr"]
         if coordinates.shape != (observation_count, 2):
             raise ValueError("coordinate dimensions do not match completion metadata")
-        if len(data) != len(indices) or len(indptr) != feature_count + 1:
+        if data.shape[0] != indices.shape[0] or indptr.shape[0] != feature_count + 1:
             raise ValueError("CSC array dimensions do not match completion metadata")
         table = pq.read_table(path / "features.parquet")
         required = {

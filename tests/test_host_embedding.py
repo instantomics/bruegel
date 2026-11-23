@@ -205,3 +205,12 @@ def test_a_hosts_store_sees_who_exports_and_drafts_live_apart(tmp_path: Path) ->
     assert done.status_code == 200, done.text
     assert exported_by == ["alice"]
     assert (people / "export" / "regions.geojson").is_file()
+
+
+def test_a_host_chooses_the_mode_a_project_opens_in(tmp_path: Path) -> None:
+    project = _host_project(tmp_path)
+    plain = TestClient(create_annotation_app(catalog=_Catalog([project])))
+    assert plain.get("/api/v1/annotations/sample").json()["default_mode"] is None
+    aln = TestClient(create_annotation_app(catalog=_Catalog([project]),
+                                           default_mode="exploration"))
+    assert aln.get("/api/v1/annotations/sample").json()["default_mode"] == "exploration"

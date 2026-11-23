@@ -291,7 +291,7 @@ export function saveProfileViewPreferences(
 export function loadViewerPreferences(project: ProjectDetail): ViewerPreferences {
   const polygonGroups = project.groups.filter((group) => group.geometry_types.includes("polygon"));
   const fallback: ViewerPreferences = {
-    mode: project.groups.some((group) => group.editable) ? "annotation" : "exploration",
+    mode: project.default_mode ?? (project.groups.some((group) => group.editable) ? "annotation" : "exploration"),
     view: "standard",
     segmentationGroupId: polygonGroups.find((group) => group.group_id === project.annotation_profile?.group_id)?.group_id
       ?? polygonGroups[0]?.group_id ?? null

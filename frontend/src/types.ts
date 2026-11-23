@@ -279,6 +279,8 @@ export interface TypingComparisonResult {
 
 export interface ProjectDetail {
   depth_axis?: DepthAxis | null;
+  /** The mode it opens in the first time, when the host says (ALN: exploration). */
+  default_mode?: "annotation" | "exploration" | null;
   schema_version: number;
   project_id: string;
   title: string;

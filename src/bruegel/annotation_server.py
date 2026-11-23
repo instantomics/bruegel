@@ -392,6 +392,9 @@ class ProjectDescriptor(ApiModel):
     overlays: list[OverlayDescriptor]
     expressions: list[ExpressionDescriptor]
     groups: list[GroupDescriptor]
+    #: the mode a project opens in the first time (a host's choice); else annotation when a
+    #: group can be edited
+    default_mode: Literal["annotation", "exploration"] | None = None
 
 
 class GroupPutRequest(ApiModel):
@@ -1344,6 +1347,7 @@ def create_annotation_app(
     frame_ancestors: str = "'none'",
     prefix_from_root_path: bool = False,
     store: FilesystemGroupStore | None = None,
+    default_mode: Literal["annotation", "exploration"] | None = None,
 ) -> FastAPI:
     """Bruegel's annotation server.
 
@@ -1356,6 +1360,7 @@ def create_annotation_app(
     ``proxy_prefix``.
     ``store``: where groups are read and saved (a host's subclass of ``FilesystemGroupStore``;
     ``current_request()`` tells it whose request it serves).
+    ``default_mode``: the mode a project opens in the first time (ALN: exploration).
     """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
@@ -1557,6 +1562,8 @@ def create_annotation_app(
             restart_available=restart_callback is not None,
             proxy_prefix=prefix_of(request),
         )
+        if default_mode is not None:
+            descriptor = descriptor.model_copy(update={"default_mode": default_mode})
         etag = canonical_revision(descriptor.model_dump(mode="json"))
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})

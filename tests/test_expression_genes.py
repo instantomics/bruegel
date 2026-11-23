@@ -147,7 +147,7 @@ def test_the_reader_knows_the_capture_area_from_every_listed_bin() -> None:
     np.testing.assert_allclose(corners, [[195, 95], [245, 95], [245, 135], [195, 135]])
 
 
-def _big_project(tmp_path: Path, with_area: bool):
+def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING):
     """A grid in a 4096 px image of eight levels: far zoomed out, a bin is under a pixel."""
     root = tmp_path / "big"
     root.mkdir()
@@ -163,7 +163,7 @@ def _big_project(tmp_path: Path, with_area: bool):
         {"name": "c", "type": "channel"}, {"name": "y", "type": "space"},
         {"name": "x", "type": "space"}], "datasets": datasets}]
     jj, ii = np.meshgrid(np.arange(60), np.arange(60))
-    xy = np.column_stack([1000 + jj.ravel() * SPACING, 1000 + ii.ravel() * SPACING])
+    xy = np.column_stack([1000 + jj.ravel() * spacing, 1000 + ii.ravel() * spacing])
     counts = np.column_stack([np.full(len(xy), 5.0), np.full(len(xy), 1.0)]).astype(np.float32)
     adata = anndata.AnnData(
         X=sparse.csr_matrix(counts), obs=pd.DataFrame(index=[f"b{i}" for i in range(len(xy))]),
@@ -230,3 +230,15 @@ def test_without_its_capture_area_the_outline_is_around_the_bins(tmp_path: Path)
     half = SPACING / 2
     np.testing.assert_allclose(outline.min(axis=0), [1000 - half, 1000 - half], atol=0.5)
     np.testing.assert_allclose(outline.max(axis=0), [1000 + 59 * SPACING + half] * 2, atol=0.5)
+
+
+def test_bins_a_pixel_or_two_wide_leave_no_gaps_between_them(tmp_path: Path) -> None:
+    client = _big_project(tmp_path, with_area=True, spacing=5.6)
+    alpha = client.get("/api/v1/annotations/big/expressions/genes/features",
+                       params={"q": "Alpha"}).json()["features"][0]
+    # level 5 of eight: 4 image pixels to a tile pixel, a bin of 5.6 is 1.4 pixels wide
+    tile = _pixels(client.get(
+        "/api/v1/annotations/big/expressions/genes/genes/5/0/0.png",
+        params={"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}"}))
+    inside = tile[252:330, 252:330, 3]  # well within the grid (1000..1330 image pixels)
+    assert (inside > 0).all(), f"{(inside == 0).sum()} empty pixels between bins"

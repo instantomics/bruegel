@@ -75,8 +75,8 @@ RASTER_RENDERER_VERSION = "jpeg-raster-v3"
 RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
-_OVERLAY_RENDERER_VERSION = 5
-_EXPRESSION_RENDERER_VERSION = 4
+_OVERLAY_RENDERER_VERSION = 6
+_EXPRESSION_RENDERER_VERSION = 5
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
@@ -3958,8 +3958,10 @@ def _render_overlay_tile(
         pys = (ys[selected] - ymin) / scale
         side = lattice[0] / scale if lattice else 0.0
         if lattice and side < 2.5:
-            # smaller than a few pixels: each bin fills its pixel(s), strongest on top
-            k = max(1, int(round(side)))
+            # smaller than a few pixels: each bin fills its pixel(s), strongest on top. The
+            # block is the bin's size rounded up: rounded down or to nearest, bins 1.4 px
+            # apart painted 1 px each and left lines of empty pixels between them
+            k = max(1, math.ceil(side))
             order = np.argsort(rgba[:, 3], kind="stable")
             ix = np.floor(pxs - side / 2).astype(np.int64)[order]
             iy = np.floor(pys - side / 2).astype(np.int64)[order]

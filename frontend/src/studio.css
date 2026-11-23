@@ -267,6 +267,16 @@
   letter-spacing: 0.12em;
 }
 
+.studio .layer-section h3 button {
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.studio .layer-section h3 small {
+  white-space: nowrap;
+}
+
 .studio .layer-section-icon {
   margin: 0 2px 0 2px;
   font-size: 12px;
@@ -402,7 +412,7 @@
 
 /* ---- wide enough: everything floats over the map ---- */
 
-@media (min-width: 761px) {
+@media (min-width: 561px) {
   .studio {
     --studio-side: 300px;
   }
@@ -752,8 +762,89 @@
   }
 }
 
-@media (min-width: 761px) and (max-width: 1280px) {
+@media (min-width: 561px) and (max-width: 1280px) {
   .studio {
     --studio-side: 250px;
+  }
+}
+
+/* in a frame beside ALN's chat: the dock takes the bottom row; the table bar and the save
+   button sit above it */
+@media (min-width: 561px) and (max-width: 1080px) {
+  .studio {
+    --studio-side: 236px;
+  }
+
+  .studio .workbench-header {
+    right: 16px;
+    max-width: none;
+    flex-wrap: nowrap;
+  }
+
+  .studio .project-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .studio .project-title code,
+  .studio .header-actions .save-indicator {
+    display: none;
+  }
+
+  .studio .map-toolbar {
+    max-width: calc(100vw - 32px);
+  }
+
+  .studio .annotation-table-panel,
+  .studio-save {
+    bottom: 76px;
+  }
+
+  .studio .workbench-grid.table-open .annotation-table-panel {
+    left: 16px;
+    right: 16px;
+    bottom: 76px;
+  }
+
+  .studio .layers-panel {
+    max-height: calc(100vh - 84px - 140px);
+  }
+
+  .studio .inspector-panel {
+    top: 84px;
+    max-height: calc(100vh - 84px - 140px);
+  }
+
+  .studio .coordinate-readout {
+    display: none;
+  }
+
+  /* below 761 px Bruegel's own layout folds the header and keeps one panel at a time:
+     floating, all show */
+  .studio .header-toggle {
+    display: none;
+  }
+
+  .studio .workbench-header:not(.is-open) .workbench-mode-controls,
+  .studio .workbench-header:not(.is-open) .header-actions > .restart-control {
+    display: flex;
+  }
+
+  .studio .workbench-grid > .layers-panel,
+  .studio .workbench-grid > .inspector-panel {
+    display: block;
+    max-height: calc(100vh - 84px - 140px);
+    border: 1px solid var(--studio-edge);
+    box-shadow: var(--studio-shadow);
+  }
+
+  .studio .workbench-grid > .annotation-table-panel {
+    display: flex;
+    max-height: none;
+    border: 1px solid var(--studio-edge);
+  }
+
+  .studio .workbench-grid > .inspector-panel.is-idle {
+    display: none;
   }
 }

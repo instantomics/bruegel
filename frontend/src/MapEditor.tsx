@@ -175,6 +175,10 @@ export interface MapEditorHandle {
   clearSelection: () => void;
   zoomToSelected: () => void;
   getVisibleExtent: () => [number, number, number, number] | null;
+  /** Zooms in (factor > 1) or out around the middle of the map. */
+  zoomBy: (factor: number) => void;
+  /** Shows the whole project. */
+  fitAll: () => void;
 }
 
 type VectorFeature = OlFeature<Geometry>;
@@ -1870,6 +1874,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         Math.min(projectYmax, -mapYmin)
       ];
       return visible[0] < visible[2] && visible[1] < visible[3] ? visible : null;
+    },
+    zoomBy(factor) {
+      const view = mapRef.current?.getView();
+      const resolution = view?.getResolution();
+      if (!view || !resolution) return;
+      view.animate({ resolution: view.getConstrainedResolution(resolution / factor), duration: 180 });
+    },
+    fitAll() {
+      const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+      mapRef.current?.getView().fit([xmin, -ymax, xmax, -ymin], { padding: [24, 24, 24, 24], duration: 220 });
     },
   }));
 

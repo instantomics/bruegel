@@ -281,6 +281,8 @@ export interface ProjectDetail {
   depth_axis?: DepthAxis | null;
   /** The mode it opens in the first time, when the host says (ALN: exploration). */
   default_mode?: "annotation" | "exploration" | null;
+  /** What the export button says, as the host words it. */
+  export_label?: string | null;
   schema_version: number;
   project_id: string;
   title: string;

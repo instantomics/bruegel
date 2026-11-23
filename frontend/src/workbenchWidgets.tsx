@@ -92,6 +92,10 @@ const TOOL_ICONS = {
   delete: ["M4 5.5h12M8 5.5V3.5h4v2m-6.5 0 1 11h7l1-11M8.5 8.5v5m3-5v5"],
   "grow-to": ["M2.5 10h9m-3-3 3 3-3 3M14 3.5h3.5v13H14"],
   apply: ["M4 10.5 8 14.5 16 5.5"],
+  polygon: ["M10 2.5 17 8l-2.7 8.5H5.7L3 8Z"],
+  point: [{ d: ellipse(10, 10, 3, 3), filled: true }, { d: ellipse(10, 10, 6.5, 6.5) }],
+  path: ["M3 15.5 8 6l4.5 7L17 4.5"],
+  body: [CELL_OUTLINE, "M7 8.5h6"],
   genes: ["M3 16.5h14M5 14V9m3.5 5V4m3.5 10V7m3.5 7v-3"],
   next: ["M3 10h12m-4.5-4.5L15 10l-4.5 4.5M17 4v12"],
   help: ["M10 2.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15ZM7.7 7.8a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.5M10 14.2v.3"]
@@ -130,8 +134,14 @@ export function ToolButton({ icon, label, shortcut, help, ...props }: Omit<Compo
   help: string;
 }) {
   return (
-    <Button {...props} title={shortcut ? `${help} (${shortcut})` : help} aria-keyshortcuts={shortcut} data-help={help}>
-      <ToolIcon name={icon} />{labelWithShortcut(label, shortcut)}
+    <Button
+      {...props}
+      title={shortcut ? `${help} (${shortcut})` : help}
+      aria-keyshortcuts={shortcut}
+      data-help={help}
+      data-key={shortcut && /^[A-Z]$/.test(shortcut) ? shortcut : undefined}
+    >
+      <ToolIcon name={icon} /><span className="tool-label">{labelWithShortcut(label, shortcut)}</span>
     </Button>
   );
 }
@@ -244,11 +254,14 @@ export function EyeIcon({ visible }: { visible: boolean }) {
 /** A sidebar section that folds behind its heading; the choice is remembered in this browser. */
 export function LayerSection({
   title,
+  icon,
   meta,
   defaultOpen = true,
   children
 }: {
   title: string;
+  /** A Bootstrap Icons name, without its "bi-". */
+  icon?: string;
   meta?: React.ReactNode;
   defaultOpen?: boolean;
   children: React.ReactNode;
@@ -271,6 +284,7 @@ export function LayerSection({
       <h3>
         <button type="button" aria-expanded={open} onClick={toggle}>
           <Caret open={open} />
+          {icon && <i className={`bi bi-${icon} layer-section-icon`} aria-hidden="true" />}
           {title}
         </button>
         {meta && <small>{meta}</small>}
@@ -300,4 +314,22 @@ export function SaveIndicator({ documents }: { documents: GroupDocument[] }) {
 
 export function ErrorNotice({ message }: { message: string }) {
   return <Notice tone="danger" className="error-notice" role="alert"><strong>Could not continue</strong><span>{message}</span></Notice>;
+}
+
+/** Fills the screen with the page, and back; follows Escape and the browser's own controls. */
+export function FullScreenButton() {
+  const [full, setFull] = useState(() => Boolean(document.fullscreenElement));
+  useEffect(() => {
+    const changed = () => setFull(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", changed);
+    return () => document.removeEventListener("fullscreenchange", changed);
+  }, []);
+  return (
+    <button
+      type="button"
+      title={full ? "Leave full screen" : "Full screen"}
+      aria-label={full ? "Leave full screen" : "Full screen"}
+      onClick={() => void (full ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => undefined)}
+    ><i className={`bi bi-${full ? "fullscreen-exit" : "arrows-fullscreen"}`} aria-hidden="true" /></button>
+  );
 }

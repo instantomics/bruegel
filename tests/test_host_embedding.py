@@ -214,3 +214,14 @@ def test_a_host_chooses_the_mode_a_project_opens_in(tmp_path: Path) -> None:
     aln = TestClient(create_annotation_app(catalog=_Catalog([project]),
                                            default_mode="exploration"))
     assert aln.get("/api/v1/annotations/sample").json()["default_mode"] == "exploration"
+
+
+def test_a_host_words_the_export_button(tmp_path: Path) -> None:
+    project = _host_project(tmp_path)
+    plain = TestClient(create_annotation_app(catalog=_Catalog([project])))
+    assert plain.get("/api/v1/annotations/sample").json()["export_label"] is None
+    aln = TestClient(create_annotation_app(catalog=_Catalog([project]),
+                                           export_label="Save to experiment"))
+    described = aln.get("/api/v1/annotations/sample").json()
+    assert described["export_label"] == "Save to experiment"
+    assert described["default_mode"] is None

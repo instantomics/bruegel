@@ -395,6 +395,9 @@ class ProjectDescriptor(ApiModel):
     #: the mode a project opens in the first time (a host's choice); else annotation when a
     #: group can be edited
     default_mode: Literal["annotation", "exploration"] | None = None
+    #: what the button that exports a reviewed group says (a host's word; ALN: "Save to
+    #: experiment"); else "Export reviewed"
+    export_label: str | None = None
 
 
 class GroupPutRequest(ApiModel):
@@ -1348,6 +1351,7 @@ def create_annotation_app(
     prefix_from_root_path: bool = False,
     store: FilesystemGroupStore | None = None,
     default_mode: Literal["annotation", "exploration"] | None = None,
+    export_label: str | None = None,
 ) -> FastAPI:
     """Bruegel's annotation server.
 
@@ -1361,6 +1365,7 @@ def create_annotation_app(
     ``store``: where groups are read and saved (a host's subclass of ``FilesystemGroupStore``;
     ``current_request()`` tells it whose request it serves).
     ``default_mode``: the mode a project opens in the first time (ALN: exploration).
+    ``export_label``: what the export button says (ALN: "Save to experiment").
     """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
@@ -1562,8 +1567,11 @@ def create_annotation_app(
             restart_available=restart_callback is not None,
             proxy_prefix=prefix_of(request),
         )
-        if default_mode is not None:
-            descriptor = descriptor.model_copy(update={"default_mode": default_mode})
+        host_words = {"default_mode": default_mode, "export_label": export_label}
+        if any(value is not None for value in host_words.values()):
+            descriptor = descriptor.model_copy(
+                update={key: value for key, value in host_words.items() if value is not None}
+            )
         etag = canonical_revision(descriptor.model_dump(mode="json"))
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})

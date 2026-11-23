@@ -9,6 +9,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "bootstrap-icons": "1.13.2",
     "ol": "10.10.0",
     "polygon-clipping": "^0.15.7",
     "react": "19.0.0",

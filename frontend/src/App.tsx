@@ -88,7 +88,7 @@ TypeAreaComparisonResult,
 TypingComparisonResult
 } from "./types";
 import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
-import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection } from "./workbenchWidgets";
+import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection,FullScreenButton } from "./workbenchWidgets";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
@@ -2032,9 +2032,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }
 
   return (
-    <main className={`workbench ${isProfile ? "profile-workbench" : ""} ${workingMode}-workbench`}>
+    <main className={`workbench ${isProfile ? "profile-workbench" : "studio"} ${workingMode}-workbench`}>
       <header className={`workbench-header${headerOpen ? " is-open" : ""}`}>
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
+          <i className="bi bi-hexagon-half" aria-hidden="true" />
           <span>Bruegel</span>
         </a>
         <div className="project-title">
@@ -2071,14 +2072,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           onClick={() => setHeaderOpen(!headerOpen)}
         >{headerOpen ? "✕" : "⋯"}</button>
         <div className="workbench-mode-controls">
-          <label>Mode
-            <select aria-label="Working mode" value={workingMode} onChange={(event) => changeWorkingMode(event.target.value as WorkingMode)}>
-              <option value="annotation">Annotation</option>
-              <option value="exploration">Exploration</option>
-              <option value="comparison">Comparison</option>
-            </select>
-          </label>
-          {workingMode !== "comparison" && <label>View
+          <div className="mode-switch" role="group" aria-label="Working mode">
+            {([
+              ["exploration", "Explore", "eye", "Look around: read-only, search genes and inspect features"],
+              ["annotation", "Annotate", "vector-pen", "Draw and edit annotations"],
+              ["comparison", "Compare", "layout-split", "Compare an imported candidate with the reference"]
+            ] as Array<[WorkingMode, string, string, string]>)
+              .filter(([mode]) => mode !== "comparison" || workingMode === "comparison" || project.groups.some((group) => group.comparison_url))
+              .map(([mode, label, icon, help]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  title={help}
+                  aria-pressed={workingMode === mode}
+                  className={workingMode === mode ? "active" : ""}
+                  onClick={() => changeWorkingMode(mode)}
+                ><i className={`bi bi-${icon}`} aria-hidden="true" />{label}</button>
+              ))}
+          </div>
+          {workingMode !== "comparison" && segmentationGroupId && <label>View
             <select aria-label="Display view" value={displayView} onChange={(event) => changeDisplayView(event.target.value as DisplayView)}>
               <option value="standard">Standard</option>
               <option value="segmentation" disabled={!segmentationGroupId}>Segmentation</option>
@@ -2187,6 +2199,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           />
           <LayerSection
             title="Raster evidence"
+            icon="image"
             meta={`${rasterPresentation.stacks.filter((stack) => stack.planes.some((item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible)).length +
               rasterPresentation.ordinary.filter((layer) => layerSettings[`raster:${layer.raster_id}`]?.visible).length} of ${rasterPresentation.stacks.length + rasterPresentation.ordinary.length} shown`}
           >
@@ -2263,7 +2276,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               </div>
             ))}
           </LayerSection>
-          <LayerSection title="Point overlays">
+          <LayerSection title="Point overlays" icon="grid-3x3-gap">
             {project.overlays.map((layer) => <div key={layer.overlay_id}>{workingMode !== "annotation" ? (
               <ExploreTranscriptControl
                 depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
@@ -2314,7 +2327,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             )}
             </div>)}
           </LayerSection>
-          {project.expressions.length > 0 && <LayerSection title="Gene expression">
+          {project.expressions.length > 0 && <LayerSection title="Gene expression" icon="bar-chart-line">
             {project.expressions.map((expression) => (
               <ExpressionControl
                 key={expression.expression_id}
@@ -2326,7 +2339,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               />
             ))}
           </LayerSection>}
-          <LayerSection title="Vector groups">
+          <LayerSection title="Vector groups" icon="bounding-box">
             {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
             {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
               ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
@@ -2415,9 +2428,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             {workingMode !== "annotation" ? (
               <div className="tool-group">
                 <span className="mode-description">Inspect and navigate</span>
-                <Button active={!bulkSelectMode} onClick={() => setBulkSelectMode(false)}>Single</Button>
-                <Button active={bulkSelectMode} onClick={() => setBulkSelectMode(!bulkSelectMode)}>Multiple</Button>
-                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate</Button>
+                <ToolButton icon="select" label="Single" help="Select one feature at a time" active={!bulkSelectMode} onClick={() => setBulkSelectMode(false)} />
+                <ToolButton icon="bulk" label="Multiple" help="Select several features by tapping them" active={bulkSelectMode} aria-pressed={bulkSelectMode} onClick={() => setBulkSelectMode(!bulkSelectMode)} />
+                <ToolButton icon="focus" label="Locate" shortcut="L" help="Zoom to the selection" disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()} />
               </div>
             ) : isProfile ? (
               <div className="tool-group profile-tools" ref={profileToolsRef}>
@@ -2789,51 +2802,54 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             <div className="tool-group">
               {annotationDocument && (
                 <div className="annotation-mode-tools" aria-label="Annotation modes">
-                  <Button
+                  <ToolButton
+                    icon="cell"
+                    label="Cell"
+                    shortcut="C"
+                    help="Draw cells with a visible nucleus; Shift+C changes the selected polygon"
                     active={annotationMode === "cell"}
-                    aria-keyshortcuts="C"
-                    title="Draw cells with a visible nucleus (C); Shift+C changes the selected polygon"
                     onClick={() => activateAnnotationMode("cell", false)}
-                  >
-                    <kbd>C</kbd> Cell
-                  </Button>
-                  <Button
+                  />
+                  <ToolButton
+                    icon="nucleus"
+                    label="Nucleus"
+                    shortcut="N"
+                    help="Draw nuclei; Shift+N changes the selected polygon"
                     active={annotationMode === "nucleus"}
-                    aria-keyshortcuts="N"
-                    title="Draw nuclei (N); Shift+N changes the selected polygon"
                     onClick={() => activateAnnotationMode("nucleus", false)}
-                  >
-                    <kbd>N</kbd> Nucleus
-                  </Button>
-                  <Button
+                  />
+                  <ToolButton
+                    icon="body"
+                    label="No nucleus"
+                    shortcut="B"
+                    help="Draw cells without a visible nucleus; Shift+B changes the selected polygon"
                     active={annotationMode === "body"}
-                    aria-keyshortcuts="B"
-                    title="Draw cells without a visible nucleus (B); Shift+B changes the selected polygon"
                     onClick={() => activateAnnotationMode("body", false)}
-                  >
-                    <kbd>B</kbd> No nucleus
-                  </Button>
+                  />
                   {defaultCellType && <span className="next-cell-type">Next: {defaultCellType}</span>}
                 </div>
               )}
-              <Button
-                active={!drawMode && !polygonOperation && !vertexMode}
-                aria-keyshortcuts="V"
-                title="Select and edit features (V)"
+              <ToolButton
+                icon="select"
+                label="Select"
+                shortcut="V"
+                help="Select and edit features"
+                active={!drawMode && !polygonOperation && !vertexMode && !bulkSelectMode}
                 onClick={() => {
                   setDrawMode(null);
                   setAnnotationMode(null);
                   setPolygonOperation(null);
                   setVertexMode(null);
+                  setBulkSelectMode(false);
                   setOperationError(null);
                 }}
-              >
-                Select
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="bulk"
+                label="Bulk select"
+                help="Toggle several annotations by tapping them; Shift-click works without this mode"
                 active={bulkSelectMode}
                 aria-pressed={bulkSelectMode}
-                title="Toggle several annotations by tapping them; Shift-click works without this mode"
                 onClick={() => {
                   setBulkSelectMode(!bulkSelectMode);
                   setDrawMode(null);
@@ -2841,44 +2857,16 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   setPolygonOperation(null);
                   setVertexMode(null);
                 }}
-              >
-                Bulk select
-              </Button>
-              <Button
-                active={vertexMode === "edit"}
-                aria-keyshortcuts="M"
-                title="Move, add, or remove the vertices of the selected polygon (M)"
-                onClick={() => {
-                  toggleVertexMode("edit");
-                  setDrawMode(null);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setOperationError(null);
-                }}
-              >
-                Edit vertices
-              </Button>
-              <Button
-                active={vertexMode === "delete"}
-                disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
-                title="Select a polygon, then tap or click one of its red vertex handles"
-                onClick={() => {
-                  toggleVertexMode("delete");
-                  setDrawMode(null);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setOperationError(null);
-                }}
-              >
-                Remove vertex
-              </Button>
+              />
               {activeDocument?.spec.geometry_types.map((kind) => (
-                <Button
+                <ToolButton
                   key={kind}
+                  icon={kind === "polygon" ? "polygon" : kind === "path" ? "path" : "point"}
+                  label={kind === "path" ? "Draw path" : `Draw ${kind}`}
+                  shortcut={kind === "polygon" ? "P" : undefined}
+                  help={`Draw a ${kind} in ${activeDocument.spec.label}; Escape cancels`}
                   disabled={!activeDocument.spec.editable || activeDocument.status === "conflict"}
                   active={drawMode === kind}
-                  aria-keyshortcuts={kind === "polygon" ? "P" : undefined}
-                  title={kind === "polygon" ? "Draw polygon (P); Escape cancels" : `Draw ${kind}; Escape cancels`}
                   onClick={() => {
                     setDrawMode(drawMode === kind ? null : kind);
                     setAnnotationMode(null);
@@ -2887,66 +2875,91 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setOperationError(null);
                     updateLayer(`group:${activeDocument.spec.group_id}`, { visible: true });
                   }}
-                >
-                  {kind === "path" ? "Draw path" : `Draw ${kind}`}
-                </Button>
+                />
               ))}
-              {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
-                <Button
+              <ToolButton
+                icon="vertices"
+                label="Edit vertices"
+                shortcut="M"
+                help="Move, add, or remove the vertices of the selected polygon"
+                active={vertexMode === "edit"}
+                onClick={() => {
+                  toggleVertexMode("edit");
+                  setDrawMode(null);
+                  setAnnotationMode(null);
+                  setPolygonOperation(null);
+                  setOperationError(null);
+                }}
+              />
+              <ToolButton
+                icon="vertex"
+                label="Remove vertex"
+                help="Select a polygon, then tap or click one of its red vertex handles"
+                active={vertexMode === "delete"}
+                disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
+                onClick={() => {
+                  toggleVertexMode("delete");
+                  setDrawMode(null);
+                  setAnnotationMode(null);
+                  setPolygonOperation(null);
+                  setOperationError(null);
+                }}
+              />
+            </div>
+            <div className="tool-group">
+              {(["union", "difference", "intersection"] as PolygonOperation[]).map((operation) => (
+                <ToolButton
                   key={operation}
+                  icon={operation === "intersection" ? "intersect" : operation === "difference" ? "subtract" : "union"}
+                  label={operation === "intersection" ? "Intersect" : operation === "difference" ? "Subtract" : "Union"}
+                  help={operation === "intersection"
+                    ? "Select a polygon, then draw an area whose overlap should be kept"
+                    : operation === "difference"
+                      ? "Select a polygon, then draw an area to cut out of it"
+                      : "Select a polygon, then draw an area to add to it"}
                   disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
                   active={polygonOperation === operation}
-                  title="Select a polygon, then draw the polygon operand"
                   onClick={() => {
                     setPolygonOperation(polygonOperation === operation ? null : operation);
                     setDrawMode(null);
                     setVertexMode(null);
                     setOperationError(null);
                   }}
-                >
-                  {operation === "intersection"
-                    ? "Intersect"
-                    : operation === "difference"
-                      ? "Subtract"
-                      : "Union"}
-                </Button>
+                />
               ))}
             </div>
             <div className="tool-group secondary-tools">
               <span className="shortcut-hint"><kbd>V</kbd> select <kbd>P</kbd> polygon <kbd>G</kbd> top genes <kbd>Esc</kbd> cancel</span>
-              <Button
+              <ToolButton
+                icon="undo"
+                label="Undo"
+                help="Undo the last geometry or field change (Ctrl/Command+Z)"
                 disabled={!canUndo}
-                aria-keyshortcuts="Control+Z Meta+Z"
-                title="Undo the last geometry or field change (Ctrl/Command+Z)"
                 onClick={() => moveThroughHistory("undo")}
-              >
-                Undo
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="redo"
+                label="Redo"
+                help="Redo the last undone change (Ctrl/Command+Shift+Z)"
                 disabled={!canRedo}
-                aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y"
-                title="Redo the last undone change"
                 onClick={() => moveThroughHistory("redo")}
-              >
-                Redo
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="focus"
+                label="Locate"
+                shortcut="L"
+                help="Zoom to the selection"
                 disabled={selections.length === 0}
-                aria-keyshortcuts="L"
-                title="Locate selected feature (L)"
                 onClick={() => mapEditorRef.current?.zoomToSelected()}
-              >
-                Locate
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="delete"
+                label={`Delete${editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}`}
+                help="Delete the selected annotations (Delete or Backspace)"
                 tone="danger"
                 disabled={editableSelectionCount === 0}
-                aria-keyshortcuts="Delete Backspace"
-                title="Delete selected annotations (Delete or Backspace)"
                 onClick={() => mapEditorRef.current?.deleteSelected()}
-              >
-                Delete{editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}
-              </Button>
+              />
             </div>
               </>
             )}
@@ -3137,12 +3150,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 </div>
               </div>
             )}
+            <div className="map-navigation" role="group" aria-label="View">
+              <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => mapEditorRef.current?.zoomBy(2)}><i className="bi bi-plus-lg" aria-hidden="true" /></button>
+              <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => mapEditorRef.current?.zoomBy(0.5)}><i className="bi bi-dash-lg" aria-hidden="true" /></button>
+              <button type="button" title="Whole section" aria-label="Show everything" onClick={() => mapEditorRef.current?.fitAll()}><i className="bi bi-bullseye" aria-hidden="true" /></button>
+              {window.document.fullscreenEnabled && <FullScreenButton />}
+            </div>
             <div className="coordinate-readout" ref={coordinateRef}>x --  y --</div>
             <div className="map-scale-label">full-resolution x/y</div>
           </div>
         </section>
 
-        <aside className="inspector-panel panel">
+        <aside className={`inspector-panel panel${workingMode === "exploration" && !selection ? " is-idle" : ""}`}>
           <PanelHeader
             title="Inspector"
             meta={
@@ -3356,7 +3375,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   disabled={activeDocument.status !== "clean"}
                   onClick={() => void runExport(activeDocument)}
                 >
-                  Export reviewed
+                  {project.export_label ?? "Export reviewed"}
                 </Button>
                 {activeDocument.status !== "clean" && (
                   <small>Export is available after the current draft is saved.</small>
@@ -3370,6 +3389,27 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             </div>
           )}
         </aside>
+
+        {workingMode === "annotation" && activeDocument?.spec.editable && activeDocument.spec.export_url && (
+          <div className="studio-save">
+            {exportState?.groupId === activeDocument.spec.group_id && (
+              <div className={exportState.error ? "export-message error-text" : "export-message"} role="status">
+                {exportState.message}
+              </div>
+            )}
+            <Button
+              tone="primary"
+              disabled={activeDocument.status !== "clean"}
+              title={activeDocument.status !== "clean"
+                ? "Available once the current changes are kept as a draft"
+                : `Validate ${activeDocument.spec.label} and keep it as the reviewed version`}
+              onClick={() => void runExport(activeDocument)}
+            >
+              <i className="bi bi-cloud-arrow-up" aria-hidden="true" />
+              {project.export_label ?? "Export reviewed"}
+            </Button>
+          </div>
+        )}
 
         {activeGroupSpec && (
           <AnnotationTable

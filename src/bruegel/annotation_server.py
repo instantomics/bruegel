@@ -1335,6 +1335,7 @@ def create_annotation_app(
     view_roots: list[str | Path] | None = None,
     guard: Guard | None = None,
     frame_ancestors: str = "'none'",
+    prefix_from_root_path: bool = False,
 ) -> FastAPI:
     """Bruegel's annotation server.
 
@@ -1342,6 +1343,9 @@ def create_annotation_app(
     ``refresh`` and iteration over projects, see ``project_from_config``), a ``guard`` that
     says who may read or change which project, and ``frame_ancestors`` (``"'self'"``) to be
     shown in a frame of its own pages. Without them it serves folders on disk, as for Iomix.
+    ``prefix_from_root_path``: the links Bruegel writes start with each request's root path
+    (where the host mounted it, behind whatever prefix the host strips) instead of
+    ``proxy_prefix``.
     """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
@@ -1396,6 +1400,11 @@ def create_annotation_app(
     app.state.external_origin = _normalize_external_origin(external_origin)
     app.state.view_roots = tuple(Path(root).resolve() for root in (view_roots or roots or []))
     normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
+
+    def prefix_of(request: Request) -> str:
+        if prefix_from_root_path:
+            return request.scope.get("root_path", "").rstrip("/")
+        return normalized_prefix
 
     def secure(response: Response) -> Response:
         return _secure_response(response, frame_ancestors)
@@ -1516,7 +1525,7 @@ def create_annotation_app(
                 expression_count=len(project.expressions),
                 group_count=len(project.groups),
                 progress=progress.summarize(project),
-                href=f"{normalized_prefix}/annotations/{project.project_id}/",
+                href=f"{prefix_of(request)}/annotations/{project.project_id}/",
             )
             for project in catalog
             if guard is None or guard(request, project.project_id, "read")
@@ -1534,7 +1543,7 @@ def create_annotation_app(
             project,
             csrf_token,
             restart_available=restart_callback is not None,
-            proxy_prefix=normalized_prefix,
+            proxy_prefix=prefix_of(request),
         )
         etag = canonical_revision(descriptor.model_dump(mode="json"))
         if _etag_matches(request, etag):
@@ -1545,7 +1554,9 @@ def create_annotation_app(
         )
 
     @app.get("/api/v1/evaluations/{evaluation_id}/views", response_model=EvaluationViews)
-    def evaluation_views(evaluation_id: str, dataset_id: str | None = None) -> EvaluationViews:
+    def evaluation_views(
+        evaluation_id: str, request: Request, dataset_id: str | None = None
+    ) -> EvaluationViews:
         views = []
         for entry in catalog:
             project = catalog.get(entry.project_id)
@@ -1565,7 +1576,7 @@ def create_annotation_app(
                         project_id=project.project_id,
                         dataset_id=recorded_dataset,
                         title=f"{project.config.title} · {group.config.label or group.config.group_id}",
-                        href=f"{normalized_prefix}/annotations/{quote(project.project_id, safe='')}/?{query}",
+                        href=f"{prefix_of(request)}/annotations/{quote(project.project_id, safe='')}/?{query}",
                     )
                 )
         return EvaluationViews(evaluation_id=evaluation_id, views=views)
@@ -1578,8 +1589,8 @@ def create_annotation_app(
             project,
             csrf_token,
             restart_available=False,
-            proxy_prefix=normalized_prefix,
-            api_root=f"{normalized_prefix}/api/v1/view",
+            proxy_prefix=prefix_of(request),
+            api_root=f"{prefix_of(request)}/api/v1/view",
             query_suffix=query,
         )
         etag = canonical_revision(payload.model_dump(mode="json"))
@@ -2594,10 +2605,10 @@ def create_annotation_app(
     @app.get("/annotations/{project_id}/")
     @app.get("/view/")
     @app.get("/panels/")
-    def frontend(project_id: str = "") -> HTMLResponse:
+    def frontend(request: Request, project_id: str = "") -> HTMLResponse:
         if project_id:
             _project(catalog, project_id)
-        return HTMLResponse(_frontend_html(project_id, csrf_token, normalized_prefix))
+        return HTMLResponse(_frontend_html(project_id, csrf_token, prefix_of(request)))
 
     @app.get("/assets/{asset_path:path}")
     def frontend_asset(asset_path: str) -> FileResponse:

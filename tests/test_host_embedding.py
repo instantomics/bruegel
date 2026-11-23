@@ -134,3 +134,26 @@ def test_a_host_may_show_bruegel_in_a_frame_of_its_own_pages(tmp_path: Path) -> 
                                               frame_ancestors="'self'"))
     for path in ("/healthz", "/api/v1/annotations/missing"):
         assert "frame-ancestors 'self'" in framed.get(path).headers["content-security-policy"]
+
+
+def test_mounted_behind_a_stripped_prefix_its_links_follow_the_root_path(tmp_path: Path) -> None:
+    """A host that takes /api off (ALN) and mounts Bruegel at /spatial/bruegel: the links in
+    Bruegel's page and descriptors start with /api/spatial/bruegel; without /api, without."""
+    project = _host_project(tmp_path)
+    inner = FastAPI()
+    inner.mount("/spatial/bruegel", create_annotation_app(
+        catalog=_Catalog([project]), allowed_hosts=["*"], prefix_from_root_path=True))
+
+    async def host(scope, receive, send):  # a host behind /api (ASGI: the path keeps it)
+        if scope["type"] == "http" and scope["path"].startswith("/api/"):
+            scope = {**scope, "root_path": "/api"}
+        await inner(scope, receive, send)
+
+    client = TestClient(host)
+    page = client.get("/api/spatial/bruegel/annotations/sample/")
+    assert page.status_code == 200
+    assert "__BASE_PATH__" not in page.text
+    tiles = client.get("/api/spatial/bruegel/api/v1/annotations/sample").json()
+    assert tiles["rasters"][0]["tile_url"].startswith("/api/spatial/bruegel/api/v1/")
+    direct = TestClient(inner).get("/spatial/bruegel/api/v1/annotations/sample").json()
+    assert direct["rasters"][0]["tile_url"].startswith("/spatial/bruegel/api/v1/")

@@ -103,12 +103,30 @@ class OverlayConfig(StrictModel):
         return self
 
 
+class ExpressionGeneConfig(StrictModel):
+    """A gene an expression layer starts with (a host's file names it): its symbol or id,
+    its colour and its range (by default 0 to the gene's 99th percentile where counted)."""
+
+    name: str = Field(min_length=1)
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> ExpressionGeneConfig:
+        if self.minimum is not None and self.maximum is not None and self.minimum >= self.maximum:
+            raise ValueError("a gene's minimum must be smaller than its maximum")
+        return self
+
+
 class ExpressionConfig(StrictModel):
     expression_id: str = Field(pattern=_ID_PATTERN)
     label: str = Field(min_length=1)
     cache_path: str = Field(min_length=1)
     visible: bool = False
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
+    #: the genes the layer starts with, the first on top (one to twelve; none: people pick)
+    genes: list[ExpressionGeneConfig] = Field(default_factory=list, max_length=12)
 
 
 class FieldConfig(StrictModel):

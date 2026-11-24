@@ -1,6 +1,8 @@
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import type {
   ExpressionGene,
+  ExpressionLayerSpec,
+  ExpressionViewState,
   ExpressionViewStates,
   OverlayCategory,
   OverlayViewState,
@@ -414,12 +416,31 @@ function expressionKey(projectId: string): string {
   return `bruegel.ui.expression.v1:${projectId}`;
 }
 
+/** What a layer's start genes are, to know whether a browser's genes began as these. */
+export function startGenesKey(expression: ExpressionLayerSpec): string {
+  return JSON.stringify((expression.genes ?? []).map((gene) =>
+    [gene.feature.feature_index, gene.color, gene.vmin, gene.vmax]));
+}
+
+/** A layer as its project's config starts it: its start genes, or none. */
+export function startExpressionViewState(expression: ExpressionLayerSpec): ExpressionViewState {
+  const genes = (expression.genes ?? []).map((gene) => ({
+    feature: gene.feature,
+    color: gene.color,
+    vmin: String(gene.vmin),
+    vmax: String(gene.vmax)
+  }));
+  return genes.length ? { genes, from: startGenesKey(expression) } : { genes };
+}
+
 /** The genes and marker sets each expression layer showed (an added layer by its own id),
- * with their colours and ranges, as this browser last had them. */
+ * with their colours and ranges, as this browser last had them; a layer whose config names
+ * start genes other than those it began as starts from the config's. */
 export function loadExpressionViewStates(project: ProjectDetail): ExpressionViewStates {
   const states: ExpressionViewStates = Object.fromEntries(
-    project.expressions.map((expression) => [expression.expression_id, { genes: [] }])
+    project.expressions.map((expression) => [expression.expression_id, startExpressionViewState(expression)])
   );
+  const starts = new Map(project.expressions.map((expression) => [expression.expression_id, startGenesKey(expression)]));
   const expressionIds = new Set(project.expressions.map((expression) => expression.expression_id));
   const isFeature = (feature: unknown): feature is ExpressionGene["feature"] =>
     Boolean(feature) &&
@@ -428,8 +449,10 @@ export function loadExpressionViewStates(project: ProjectDetail): ExpressionView
   try {
     const parsed = JSON.parse(window.localStorage.getItem(expressionKey(project.project_id)) ?? "null");
     if (!parsed || typeof parsed !== "object") return states;
-    for (const [layerId, value] of Object.entries(parsed as Record<string, { genes?: unknown }>)) {
+    for (const [layerId, value] of Object.entries(parsed as Record<string, { genes?: unknown; from?: unknown }>)) {
       if (!expressionIds.has(layerId.split("~")[0])) continue;
+      const start = starts.get(layerId);
+      if (start !== undefined && start !== "[]" && value?.from !== start) continue;
       const stored = value?.genes;
       if (!Array.isArray(stored)) continue;
       const genes: ExpressionGene[] = [];
@@ -455,7 +478,7 @@ export function loadExpressionViewStates(project: ProjectDetail): ExpressionView
           });
         }
       }
-      states[layerId] = { genes };
+      states[layerId] = typeof value?.from === "string" ? { genes, from: value.from } : { genes };
     }
   } catch {
     // Unreadable: the layers start without genes.

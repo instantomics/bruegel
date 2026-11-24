@@ -35,4 +35,24 @@ describe("where the user was, kept in the browser", () => {
       { feature: clec4f, color: "#ffea00", vmin: "0.5", vmax: "3" }
     ] } });
   });
+
+  it("starts a layer with its config's genes, keeps changes to them, and starts again when the config changes", () => {
+    const clec4f = { feature_index: 6339, feature_id: "Clec4f", feature_symbol: "Clec4f", nonzero_count: 20808, default_vmin: 0, default_vmax: 4.01 };
+    const cd5l = { ...clec4f, feature_index: 3017, feature_id: "Cd5l", feature_symbol: "Cd5l" };
+    const withGenes = (genes: unknown[]) => ({ project_id: "CAW009", expressions: [
+      { expression_id: "genes" }, { expression_id: "kc", genes }
+    ] }) as unknown as ProjectDetail;
+    const first = withGenes([{ feature: clec4f, color: "#e4572e", vmin: 0, vmax: 3.9 }]);
+    const started = loadExpressionViewStates(first);
+    expect(started.genes).toEqual({ genes: [] });
+    expect(started.kc.genes).toEqual([{ feature: clec4f, color: "#e4572e", vmin: "0", vmax: "3.9" }]);
+    // a person's change is kept while the config names the same genes
+    saveExpressionViewStates("CAW009", { ...started, kc: { ...started.kc, genes: [
+      { feature: clec4f, color: "#e4572e", vmin: "1", vmax: "3.9" }
+    ] } });
+    expect(loadExpressionViewStates(first).kc.genes[0].vmin).toBe("1");
+    // the config names others: the layer starts from them
+    const second = withGenes([{ feature: cd5l, color: "#17becf", vmin: 0, vmax: 3.9 }]);
+    expect(loadExpressionViewStates(second).kc.genes.map((gene) => gene.feature.feature_id)).toEqual(["Cd5l"]);
+  });
 });

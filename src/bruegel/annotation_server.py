@@ -333,6 +333,24 @@ class ExpressionNormalization(ApiModel):
     target_sum: float
 
 
+class ExpressionFeature(ApiModel):
+    feature_index: int
+    feature_id: str
+    feature_symbol: str | None = None
+    nonzero_count: int
+    default_vmin: float = 0.0
+    default_vmax: float
+
+
+class ExpressionStartGene(ApiModel):
+    """A gene the layer starts with, as its project's config names it."""
+
+    feature: ExpressionFeature
+    color: str
+    vmin: float
+    vmax: float
+
+
 class ExpressionDescriptor(ApiModel):
     expression_id: str
     label: str
@@ -353,15 +371,9 @@ class ExpressionDescriptor(ApiModel):
     resolve_url: str = ""
     #: the slide's capture area, image pixels (x, y): the outline where the data can be
     outline: list[list[float]] | None = None
-
-
-class ExpressionFeature(ApiModel):
-    feature_index: int
-    feature_id: str
-    feature_symbol: str | None = None
-    nonzero_count: int
-    default_vmin: float = 0.0
-    default_vmax: float
+    #: the genes the layer starts with (its config's), the first on top; a name that is no
+    #: gene of the layer is left out and said in diagnostics
+    genes: list[ExpressionStartGene] = Field(default_factory=list)
 
 
 class ExpressionSearchResponse(ApiModel):
@@ -2983,6 +2995,11 @@ def _describe_project(
     for expression in project.expressions:
         available, diagnostics, normalization = _expression_status(project, expression)
         config = expression.config
+        start_genes: list[ExpressionStartGene] = []
+        if available and config.genes:
+            start_genes, missing = _expression_start_genes(project, expression)
+            diagnostics = [*diagnostics, *(f"{name!r} is no gene of this layer"
+                                           for name in missing)]
         expressions.append(
             ExpressionDescriptor(
                 expression_id=config.expression_id,
@@ -3009,6 +3026,7 @@ def _describe_project(
                 ),
                 resolve_url=f"{api_root}/expressions/{config.expression_id}/resolve",
                 outline=_expression_outline(project, expression) if available else None,
+                genes=start_genes,
             )
         )
     groups = []
@@ -3371,6 +3389,30 @@ def _initial_revision(project: AnnotationProject, group: ResolvedVectorGroup) ->
         return None
     _assert_runtime_path(project, path)
     return _sha256_file(path) if path.is_file() else None
+
+
+def _expression_start_genes(
+    project: AnnotationProject, expression: ResolvedExpression
+) -> tuple[list[ExpressionStartGene], list[str]]:
+    """The genes a layer's config starts it with, found by symbol or id whatever the case
+    (as a typed list is), and the names that are no gene of it."""
+    cache = _load_expression_cache(project, expression)
+    by_name: dict[str, ExpressionFeature] = {}
+    for feature in cache.features:
+        for value in (feature.feature_symbol, feature.feature_id):
+            if value:
+                by_name.setdefault(value.casefold(), feature)
+    found, missing = [], []
+    for gene in expression.config.genes:
+        feature = by_name.get(gene.name.strip().casefold())
+        if feature is None:
+            missing.append(gene.name)
+            continue
+        low = feature.default_vmin if gene.minimum is None else gene.minimum
+        high = feature.default_vmax if gene.maximum is None else gene.maximum
+        found.append(ExpressionStartGene(feature=feature, color=gene.color.lower(),
+                                         vmin=low, vmax=max(high, low + 1e-6)))
+    return found, missing
 
 
 def _expression_status(

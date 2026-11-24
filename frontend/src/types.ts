@@ -175,6 +175,15 @@ export interface ExpressionLayerSpec {
   resolve_url?: string;
   /** The slide's capture area, image pixels (x, y), clockwise. */
   outline?: number[][] | null;
+  /** The genes the layer starts with (its project's config), the first on top. */
+  genes?: ExpressionStartGene[];
+}
+
+export interface ExpressionStartGene {
+  feature: ExpressionFeature;
+  color: string;
+  vmin: number;
+  vmax: number;
 }
 
 export interface ExpressionFeature {
@@ -205,6 +214,9 @@ export interface ExpressionGene {
 
 export interface ExpressionViewState {
   genes: ExpressionGene[];
+  /** the start genes these began as (startGenesKey): when the project's config names others,
+   * the layer starts from those again */
+  from?: string;
 }
 
 export type ExpressionViewStates = Record<string, ExpressionViewState>;

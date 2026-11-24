@@ -43,7 +43,7 @@ def test_a_grid_is_found_with_its_bin_size_and_turn() -> None:
     assert _lattice(scattered[order, 0], scattered[order, 1]) is None  # transcripts: dots
 
 
-def _project(tmp_path: Path):
+def _project(tmp_path: Path, expressions: list[dict] | None = None):
     root = tmp_path / "section"
     root.mkdir()
     raster = open_group_v2(str(root / "image.zarr"))
@@ -70,8 +70,8 @@ def _project(tmp_path: Path):
         "project_id": "bins", "title": "Bins", "dataset_id": "bins", "output_path": ".",
         "coordinate_extent": [0.0, 0.0, 64.0, 64.0],
         "rasters": [{"raster_id": "image", "path": "image.zarr"}],
-        "expressions": [{"expression_id": "genes", "label": "Genes",
-                         "cache_path": "expression"}],
+        "expressions": expressions or [{"expression_id": "genes", "label": "Genes",
+                                        "cache_path": "expression"}],
     }, root)
 
     class Catalog:
@@ -319,3 +319,24 @@ def test_an_expression_cache_is_read_once_also_from_many_threads(tmp_path: Path)
         replies = list(pool.map(lambda _: client.get(url, params={"q": "a"}).status_code, range(24)))
     assert replies == [200] * 24
     assert len(annotation_server._EXPRESSION_CACHES) == 1
+
+
+def test_a_layer_starts_with_the_genes_its_config_names(tmp_path: Path) -> None:
+    client = _project(tmp_path, [
+        {"expression_id": "genes", "label": "Genes", "cache_path": "expression"},
+        {"expression_id": "kc", "label": "Kupffer-cell genes", "cache_path": "expression",
+         "genes": [{"name": "beta", "color": "#17BECF", "maximum": 2.0},
+                   {"name": "Alpha", "color": "#e4572e"},
+                   {"name": "Gamma", "color": "#000000"}]},
+    ])
+    plain, kc = client.get("/api/v1/annotations/bins").json()["expressions"]
+    assert plain["genes"] == [] and plain["diagnostics"] == []
+    assert [g["feature"]["feature_symbol"] for g in kc["genes"]] == ["Beta", "Alpha"]
+    beta, alpha = kc["genes"]
+    assert beta["color"] == "#17becf" and beta["vmin"] == 0 and beta["vmax"] == 2.0
+    assert alpha["vmax"] == alpha["feature"]["default_vmax"]
+    assert kc["diagnostics"] == ["'Gamma' is no gene of this layer"]
+    # the same counts, drawn the same way
+    tile = client.get(kc["genes_tile_url"].format(z=0, x=0, y=0),
+                      params={"gene": f"{alpha['feature']['feature_index']}:e4572e:0:3"})
+    assert tile.status_code == 200

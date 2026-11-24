@@ -5,6 +5,7 @@ ApiError,basePath
 import {
 missingRequiredFields
 } from "./displayColors";
+import { startExpressionViewState } from "./viewPreferences";
 import type {
 AnnotationValue,ExpressionViewStates,GroupPayload,
 LayerSettings,
@@ -108,7 +109,7 @@ export function initialExpressionViewStates(project: ProjectDetail): ExpressionV
   return Object.fromEntries(
     project.expressions.map((expression) => [
       expression.expression_id,
-      { genes: [] }
+      startExpressionViewState(expression)
     ])
   );
 }

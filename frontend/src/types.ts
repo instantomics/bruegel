@@ -328,6 +328,8 @@ export interface ProjectDetail {
   rasters: RasterLayerSpec[];
   overlays: OverlayLayerSpec[];
   expressions: ExpressionLayerSpec[];
+  /** The layers' order its config gives, top first (raster:, overlay:, expression:, group: keys). */
+  layer_order?: string[];
   groups: VectorGroupSpec[];
 }
 

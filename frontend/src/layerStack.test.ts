@@ -45,6 +45,17 @@ describe("the layer stack", () => {
     expect(reconcileStack(project, "nonsense").order).toEqual(defaultOrder(project));
   });
 
+  it("starts in the order its config gives, keeps a person's order while that stays, and starts again when it changes", () => {
+    const ordered = { ...project, layer_order: ["expression:bins", "group:islands", "raster:he"] } as ProjectDetail;
+    expect(defaultOrder(ordered)).toEqual([
+      "expression:bins", "group:islands", "raster:he", "overlay:score", "group:reference", "raster:dapi"
+    ]);
+    const mine = moveLayer(reconcileStack(ordered, null), "raster:he", 0);
+    expect(reconcileStack(ordered, JSON.parse(JSON.stringify(mine))).order[0]).toBe("raster:he");
+    const changed = { ...project, layer_order: ["group:islands"] } as ProjectDetail;
+    expect(reconcileStack(changed, JSON.parse(JSON.stringify(mine))).order[0]).toBe("group:islands");
+  });
+
   it("moves a layer, and draws the first on top", () => {
     const stack = moveLayer(reconcileStack(project, null), "raster:he", 0);
     expect(stack.order[0]).toBe("raster:he");

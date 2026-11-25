@@ -5,6 +5,7 @@ import json
 import os
 import secrets
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
@@ -339,3 +340,116 @@ def _ordered_string_hash(values: list[str]) -> str:
 
 
 __all__ = ["build_expression_cache"]
+
+
+@dataclass(frozen=True)
+class ExpressionCache:
+    """An expression cache as read: its arrays opened (zarr, read on demand), its feature
+    table in memory. What the tile server and ``bruegel.view`` draw from."""
+
+    path: Path
+    identity: str  # the sha256 of its completion
+    completion: dict[str, Any]
+    coordinates_yx: Any
+    data: Any
+    indices: Any
+    indptr: Any
+    feature_ids: list[str]
+    feature_symbols: list[str | None]
+    nonzero_counts: np.ndarray
+    positive_q99: np.ndarray
+
+    def find(self, name: str) -> int | None:
+        """A gene by its symbol or id, whatever the case (a symbol before an id; of names
+        given twice, the first)."""
+        index = self._names().get(name.strip().casefold())
+        return index
+
+    def _names(self) -> dict[str, int]:
+        names = self.__dict__.get("_by_name")
+        if names is None:
+            names = {}
+            for index in range(len(self.feature_ids)):
+                for value in (self.feature_symbols[index], self.feature_ids[index]):
+                    if value:
+                        names.setdefault(value.casefold(), index)
+            object.__setattr__(self, "_by_name", names)
+        return names
+
+    def name(self, index: int) -> str:
+        return self.feature_symbols[index] or self.feature_ids[index]
+
+    def column(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """(bins, values) where a gene was counted."""
+        start, end = int(self.indptr[index]), int(self.indptr[index + 1])
+        return (np.asarray(self.indices[start:end], dtype=np.int64),
+                np.asarray(self.data[start:end], dtype=np.float64))
+
+
+def read_expression_cache(path: str | Path,
+                          completion_bytes: bytes | None = None) -> ExpressionCache:
+    """An expression cache made by ``build_expression_cache``, checked; ``ValueError`` when
+    it is not one."""
+    import pyarrow.parquet as pq
+    import zarr
+
+    path = Path(path)
+    if completion_bytes is None:
+        completion_bytes = (path / ".complete.json").read_bytes()
+    completion = json.loads(completion_bytes)
+    if not isinstance(completion, dict) or completion.get("schema_version") != 2:
+        raise ValueError("unsupported completion schema")
+    parameters = completion["parameters"]
+    dimensions = completion["dimensions"]
+    observation_count = int(dimensions["observations"])
+    feature_count = int(dimensions["features"])
+    if (
+        parameters.get("normalization") != "log1p(count / library_size * target_sum)"
+        or not isinstance(parameters.get("layer"), str)
+        or float(parameters.get("target_sum")) <= 0
+        or observation_count < 0
+        or feature_count < 0
+    ):
+        raise ValueError("invalid completion metadata")
+    root = zarr.open_group(str(path), mode="r")
+    coordinates = root["coordinates_yx"]
+    data = root["data"]
+    indices = root["indices"]
+    indptr = root["indptr"]
+    if coordinates.shape != (observation_count, 2):
+        raise ValueError("coordinate dimensions do not match completion metadata")
+    if data.shape[0] != indices.shape[0] or indptr.shape[0] != feature_count + 1:
+        raise ValueError("CSC array dimensions do not match completion metadata")
+    table = pq.read_table(path / "features.parquet")
+    required = {"feature_index", "feature_id", "nonzero_count", "positive_q99", "maximum"}
+    if not required.issubset(table.column_names) or table.num_rows != feature_count:
+        raise ValueError("feature table does not match completion metadata")
+    feature_indices = table["feature_index"].to_numpy(zero_copy_only=False)
+    if not np.array_equal(feature_indices, np.arange(feature_count)):
+        raise ValueError("feature indices must be ordered and contiguous")
+    feature_ids = table["feature_id"].to_pylist()
+    feature_symbols = (
+        table["feature_symbol"].to_pylist()
+        if "feature_symbol" in table.column_names
+        else [None] * feature_count
+    )
+    nonzero_counts = table["nonzero_count"].to_numpy(zero_copy_only=False)
+    positive_q99 = table["positive_q99"].to_numpy(zero_copy_only=False)
+    maxima = table["maximum"].to_numpy(zero_copy_only=False)
+    if any(not isinstance(value, str) or not value for value in feature_ids):
+        raise ValueError("feature IDs must be non-empty strings")
+    if any(value is not None and not isinstance(value, str) for value in feature_symbols):
+        raise ValueError("feature symbols must be strings or null")
+    if (
+        np.any(nonzero_counts < 0)
+        or not np.isfinite(positive_q99).all()
+        or np.any(positive_q99 <= 0)
+        or not np.isfinite(maxima).all()
+        or np.any(maxima < 0)
+    ):
+        raise ValueError("feature display statistics are invalid")
+    return ExpressionCache(
+        path=path, identity=hashlib.sha256(completion_bytes).hexdigest(),
+        completion=completion, coordinates_yx=coordinates, data=data, indices=indices,
+        indptr=indptr, feature_ids=feature_ids, feature_symbols=feature_symbols,
+        nonzero_counts=nonzero_counts, positive_q99=positive_q99)

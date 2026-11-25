@@ -35,6 +35,14 @@ from starlette.concurrency import run_in_threadpool
 
 from ._shared_files import open_shared
 from ._tile_cache import TileCache
+from .drawing import channel_values as _channel_values
+from .drawing import draw_points
+from .drawing import expression_lattice as _expression_lattice
+from .drawing import genes_layer as _genes_layer
+from .drawing import lattice as _lattice
+from .drawing import values_rgba
+from .expression_cache import read_expression_cache
+from .view import overlay_values
 from .annotation_assistance import register_annotation_assistance_routes
 from .annotation_panels import register_panel_routes
 from .annotation_profiles import (
@@ -75,7 +83,7 @@ RASTER_RENDERER_VERSION = "jpeg-raster-v3"
 RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
-_OVERLAY_RENDERER_VERSION = 6
+_OVERLAY_RENDERER_VERSION = 7  # 7: a minimum the config says hides the bins at or below it
 _EXPRESSION_RENDERER_VERSION = 5
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
@@ -414,6 +422,8 @@ class ProjectDescriptor(ApiModel):
     rasters: list[RasterDescriptor]
     overlays: list[OverlayDescriptor]
     expressions: list[ExpressionDescriptor]
+    #: the layers' order the config gives, top first (keys as the viewer's layer list has them)
+    layer_order: list[str] = Field(default_factory=list)
     groups: list[GroupDescriptor]
     #: the mode a project opens in the first time (a host's choice); else annotation when a
     #: group can be edited
@@ -2017,7 +2027,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _render_overlay_tile(
-                *loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y
+                *loaded, floor=overlay.config.minimum, dimensions=_project_dimensions(project),
+                z=z, x=x, y=y
             ),
         )
         if tile is None:
@@ -2073,7 +2084,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _render_overlay_tile(
-                *loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y
+                *loaded, floor=overlay.config.minimum, dimensions=_project_dimensions(project),
+                z=z, x=x, y=y
             ),
         )
         if tile is None:
@@ -3115,6 +3127,7 @@ def _describe_project(
         rasters=rasters,
         overlays=overlays,
         expressions=expressions,
+        layer_order=list(project.config.layer_order),
         groups=groups,
     )
 
@@ -3468,93 +3481,31 @@ def _load_expression_cache(
 def _read_expression_cache(
     expression: ResolvedExpression, path: Path, completion_bytes: bytes
 ) -> _ExpressionCache:
-    import pyarrow.parquet as pq
-    import zarr
-
     try:
-        completion = json.loads(completion_bytes)
-        if not isinstance(completion, dict) or completion.get("schema_version") != 2:
-            raise ValueError("unsupported completion schema")
-        parameters = completion["parameters"]
-        dimensions = completion["dimensions"]
-        observation_count = int(dimensions["observations"])
-        feature_count = int(dimensions["features"])
-        if (
-            parameters.get("normalization") != "log1p(count / library_size * target_sum)"
-            or not isinstance(parameters.get("layer"), str)
-            or float(parameters.get("target_sum")) <= 0
-            or observation_count < 0
-            or feature_count < 0
-        ):
-            raise ValueError("invalid completion metadata")
-        root = zarr.open_group(str(path), mode="r")
-        coordinates = root["coordinates_yx"]
-        data = root["data"]
-        indices = root["indices"]
-        indptr = root["indptr"]
-        if coordinates.shape != (observation_count, 2):
-            raise ValueError("coordinate dimensions do not match completion metadata")
-        if data.shape[0] != indices.shape[0] or indptr.shape[0] != feature_count + 1:
-            raise ValueError("CSC array dimensions do not match completion metadata")
-        table = pq.read_table(path / "features.parquet")
-        required = {
-            "feature_index",
-            "feature_id",
-            "nonzero_count",
-            "positive_q99",
-            "maximum",
-        }
-        if not required.issubset(table.column_names) or table.num_rows != feature_count:
-            raise ValueError("feature table does not match completion metadata")
-        feature_indices = table["feature_index"].to_numpy(zero_copy_only=False)
-        if not np.array_equal(feature_indices, np.arange(feature_count)):
-            raise ValueError("feature indices must be ordered and contiguous")
-        feature_ids = table["feature_id"].to_pylist()
-        feature_symbols = (
-            table["feature_symbol"].to_pylist()
-            if "feature_symbol" in table.column_names
-            else [None] * feature_count
-        )
-        nonzero_counts = table["nonzero_count"].to_numpy(zero_copy_only=False)
-        positive_q99 = table["positive_q99"].to_numpy(zero_copy_only=False)
-        maxima = table["maximum"].to_numpy(zero_copy_only=False)
-        if any(not isinstance(value, str) or not value for value in feature_ids):
-            raise ValueError("feature IDs must be non-empty strings")
-        if any(value is not None and not isinstance(value, str) for value in feature_symbols):
-            raise ValueError("feature symbols must be strings or null")
-        if (
-            np.any(nonzero_counts < 0)
-            or not np.isfinite(positive_q99).all()
-            or np.any(positive_q99 <= 0)
-            or not np.isfinite(maxima).all()
-            or np.any(maxima < 0)
-        ):
-            raise ValueError("feature display statistics are invalid")
-        features = tuple(
-            ExpressionFeature(
-                feature_index=index,
-                feature_id=feature_ids[index],
-                feature_symbol=feature_symbols[index],
-                nonzero_count=int(nonzero_counts[index]),
-                default_vmax=float(positive_q99[index]),
-            )
-            for index in range(feature_count)
-        )
-    except BackendError:
-        raise
+        read = read_expression_cache(path, completion_bytes)
     except Exception as error:
         raise BackendError(
             "annotation_expression_invalid",
             f"Expression cache {expression.config.expression_id!r} is invalid: {error}",
             status_code=422,
         ) from error
+    features = tuple(
+        ExpressionFeature(
+            feature_index=index,
+            feature_id=read.feature_ids[index],
+            feature_symbol=read.feature_symbols[index],
+            nonzero_count=int(read.nonzero_counts[index]),
+            default_vmax=float(read.positive_q99[index]),
+        )
+        for index in range(len(read.feature_ids))
+    )
     return _ExpressionCache(
-        identity=hashlib.sha256(completion_bytes).hexdigest(),
-        completion=completion,
-        coordinates_yx=coordinates,
-        data=data,
-        indices=indices,
-        indptr=indptr,
+        identity=read.identity,
+        completion=read.completion,
+        coordinates_yx=read.coordinates_yx,
+        data=read.data,
+        indices=read.indices,
+        indptr=read.indptr,
         features=features,
     )
 
@@ -3899,62 +3850,10 @@ def _load_overlay(
     overlay: ResolvedOverlay,
     filters: tuple = (),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
-    config = overlay.config
-    if config.format == "parquet":
-        import pyarrow.parquet as pq
-
-        assert config.coordinate_columns_yx is not None and config.value_column is not None
-        y_column, x_column = config.coordinate_columns_yx
-        table = pq.read_table(
-            overlay.path,
-            columns=[y_column, x_column, config.value_column],
-            filters=list(filters) or None,
-        )
-        ys = table[y_column].to_numpy(zero_copy_only=False)
-        xs = table[x_column].to_numpy(zero_copy_only=False)
-        values = table[config.value_column].to_numpy(zero_copy_only=False)
-    else:
-        assert config.coordinates_key is not None and config.values_key is not None
-        with np.load(overlay.path, allow_pickle=False) as cache:
-            coordinates = np.asarray(cache[config.coordinates_key], dtype=np.float64)
-            if coordinates.ndim != 2 or coordinates.shape[1] != 2:
-                raise BackendError(
-                    "annotation_overlay_invalid",
-                    "NPZ overlay coordinates must have shape (n, 2) in y, x order.",
-                    status_code=422,
-                )
-            ys, xs = coordinates[:, 0], coordinates[:, 1]
-            values = np.asarray(cache[config.values_key])
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
-    if config.coordinate_transform_xy is not None:
-        x_scale, y_scale, x_offset, y_offset = config.coordinate_transform_xy
-        xs = xs * x_scale + x_offset
-        ys = ys * y_scale + y_offset
-    values = np.asarray(values, dtype=np.float64)
-    if xs.shape != ys.shape or xs.shape != values.shape or xs.ndim != 1:
-        raise BackendError(
-            "annotation_overlay_invalid",
-            "Overlay coordinate and value lengths differ.",
-            status_code=422,
-        )
-    finite_rows = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(values)
-    xs, ys, values = xs[finite_rows], ys[finite_rows], values[finite_rows]
-    order = np.argsort(xs, kind="stable")
-    xs, ys, values = xs[order], ys[order], values[order]
-    if len(values):
-        low, high = (float(value) for value in np.quantile(values, [0.02, 0.98]))
-    else:
-        low, high = 0.0, 1.0
-    low = config.minimum if config.minimum is not None else low
-    high = config.maximum if config.maximum is not None else high
-    if high <= low:
-        if config.maximum is not None and config.minimum is None:
-            low = high - 1.0
-        else:
-            high = low + 1.0
-    value_range = (low, high)
-    return xs, ys, values, value_range
+    try:
+        return overlay_values(overlay, filters)
+    except ValueError as error:
+        raise BackendError("annotation_overlay_invalid", str(error), status_code=422) from error
 
 
 def _load_overlay_category_index(overlay: ResolvedOverlay) -> tuple[OverlayCategory, ...]:
@@ -4096,13 +3995,14 @@ def _overlay_tile_image(
     zero_transparent: bool = False,
     lattice: tuple[float, float] | None | bool = True,
     colors: np.ndarray | None = None,
+    floor: float | None = None,
 ) -> Any:
-    """A tile of points: bins of a grid (Visium HD) as squares of the bin's size, turned as
-    the grid is (``lattice``: (side in image pixels, angle in radians); True: found from the
-    points themselves; None/False: dots), at every zoom: a bin smaller than a pixel gives
-    its pixel its colour, the strongest bin of a pixel on top. Other points (transcripts) as
-    dots, only close up. ``colors``: an RGBA per point; else magma over ``value_range``."""
-    from PIL import Image, ImageDraw
+    """A tile of points (``drawing.draw_points``): bins of a grid (Visium HD) as squares of
+    the bin's size, turned as the grid is (``lattice``: (side in image pixels, angle in
+    radians); True: found from the points themselves; None/False: dots), at every zoom;
+    other points (transcripts) as dots, only close up. ``colors``: an RGBA per point; else
+    magma over ``value_range``."""
+    from PIL import Image
 
     height, width, shapes = dimensions
     max_zoom = len(shapes) - 1
@@ -4113,113 +4013,19 @@ def _overlay_tile_image(
         return None
     if lattice is True:
         lattice = _lattice(xs, ys)
-    canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
-    if lattice or z >= max(0, max_zoom - 5):
-        xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
-        ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
-        radius = max(1.0, 4.0 / scale)
-        margin = max(radius * scale, lattice[0] if lattice else 0.0)
-        left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
-        selected = (
-            np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
-            + left
-        )
-        if zero_transparent:
-            selected = selected[values[selected] > 0]
-        if colors is None:
-            low, high = value_range
-            fractions = np.clip((values[selected] - low) / (high - low), 0.0, 1.0)
-            rgba = np.column_stack([
-                _magma_lut()[np.round(fractions * 255).astype(np.int64)],
-                np.full(len(selected), 185, np.uint8),
-            ]).astype(np.uint8)
-        else:
-            rgba = np.asarray(colors[selected], dtype=np.uint8)
-        pxs = (xs[selected] - xmin) / scale
-        pys = (ys[selected] - ymin) / scale
-        side = lattice[0] / scale if lattice else 0.0
-        if lattice and side < 2.5:
-            # smaller than a few pixels: each bin fills its pixel(s), strongest on top. The
-            # block is the bin's size rounded up: rounded down or to nearest, bins 1.4 px
-            # apart painted 1 px each and left lines of empty pixels between them
-            k = max(1, math.ceil(side))
-            order = np.argsort(rgba[:, 3], kind="stable")
-            ix = np.floor(pxs - side / 2).astype(np.int64)[order]
-            iy = np.floor(pys - side / 2).astype(np.int64)[order]
-            painted = rgba[order]
-            raster = np.zeros((TILE_SIZE, TILE_SIZE, 4), np.uint8)
-            for dy in range(k):
-                for dx in range(k):
-                    cx, cy = ix + dx, iy + dy
-                    inside = (cx >= 0) & (cx < TILE_SIZE) & (cy >= 0) & (cy < TILE_SIZE)
-                    raster[cy[inside], cx[inside]] = painted[inside]
-            canvas = Image.fromarray(raster, "RGBA")
-        else:
-            draw = ImageDraw.Draw(canvas, "RGBA")
-            fills = [tuple(int(v) for v in color) for color in rgba]
-            if lattice:
-                corners = _square_corners(side, lattice[1])
-                for px, py, fill in zip(pxs, pys, fills, strict=True):
-                    draw.polygon([(px + cx, py + cy) for cx, cy in corners], fill=fill)
-            else:
-                for px, py, fill in zip(pxs, pys, fills, strict=True):
-                    draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=fill)
-    return canvas
-
-
-_LATTICES: OrderedDict[tuple[Any, ...], tuple[float, float] | None] = OrderedDict()
-
-
-def _lattice(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float] | None:
-    """(side, angle) when the points are the bins of a square grid (most have a nearest
-    neighbour at one same distance), else None. The angle is the grid's turn against the
-    image, in radians (the bins' sides follow it)."""
-    n = len(xs)
-    if n < 50:
-        return None
-    key = (n, float(xs[0]), float(xs[-1]), float(ys[n // 2]), float(ys[n // 3]))
-    if key in _LATTICES:
-        _LATTICES.move_to_end(key)
-        return _LATTICES[key]
-    from scipy.spatial import cKDTree
-
-    points = np.column_stack([np.asarray(xs, np.float64), np.asarray(ys, np.float64)])
-    tree = cKDTree(points)
-    sample = points[np.random.default_rng(0).choice(n, min(n, 4000), replace=False)]
-    distance, index = tree.query(sample, k=2)
-    nearest = distance[:, 1]
-    side = float(np.median(nearest))
-    result = None
-    if side > 0 and float(np.mean(np.abs(nearest - side) < 0.1 * side)) > 0.8:
-        vectors = points[index[:, 1]] - sample
-        theta = np.arctan2(vectors[:, 1], vectors[:, 0])
-        angle = float(np.arctan2(np.mean(np.sin(4 * theta)), np.mean(np.cos(4 * theta))) / 4)
-        result = (side, angle)
-    _LATTICES[key] = result
-    if len(_LATTICES) > 64:
-        _LATTICES.popitem(last=False)
-    return result
-
-
-def _square_corners(side: float, angle: float) -> list[tuple[float, float]]:
-    """The corners of a bin around its centre, turned as the grid is (a hair larger, so
-    neighbours leave no seam)."""
-    half = side / 2 * 1.04
-    cos, sin = math.cos(angle), math.sin(angle)
-    return [(cx * cos - cy * sin, cx * sin + cy * cos)
-            for cx, cy in ((-half, -half), (half, -half), (half, half), (-half, half))]
-
-
-def _expression_lattice(cache: _ExpressionCache) -> tuple[float, float] | None:
-    """The grid of all the cache's bins (a gene's own bins may be few and far apart)."""
-    key = ("expression", cache.identity)
-    if key in _LATTICES:
-        return _LATTICES[key]
-    coordinates = np.asarray(cache.coordinates_yx[:], dtype=np.float64)
-    order = np.argsort(coordinates[:, 1], kind="stable")
-    found = _lattice(coordinates[order, 1], coordinates[order, 0])
-    _LATTICES[key] = found
-    return found
+    if not (lattice or z >= max(0, max_zoom - 5)):
+        return Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
+    # a table's bin at or below the minimum its config says is not drawn (bruegel.view too)
+    keep = values > 0 if zero_transparent else np.ones(len(xs), bool)
+    if floor is not None:
+        keep &= values > floor
+    rgba = (values_rgba(values, value_range) if colors is None
+            else np.asarray(colors, dtype=np.uint8))
+    region = (x * TILE_SIZE * scale, y * TILE_SIZE * scale,
+              (x + 1) * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale)
+    return draw_points(xs[keep], ys[keep], rgba[keep], region=region,
+                       size=(TILE_SIZE, TILE_SIZE), grid=lattice or None,
+                       dot_radius=max(1.0, 4.0 / scale))
 
 
 def _expression_outline(project: AnnotationProject, expression: ResolvedExpression):
@@ -4250,16 +4056,6 @@ def _expression_outline(project: AnnotationProject, expression: ResolvedExpressi
     return [[float(a * cos - b * sin), float(a * sin + b * cos)] for a, b in box]
 
 
-_MAGMA_LUT = None
-
-
-def _magma_lut() -> np.ndarray:
-    global _MAGMA_LUT
-    if _MAGMA_LUT is None:
-        _MAGMA_LUT = np.array([_magma(i / 255) for i in range(256)], dtype=np.uint8)
-    return _MAGMA_LUT
-
-
 def _hex_rgb(value: str) -> tuple[int, int, int]:
     value = value.strip().lstrip("#")
     if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
@@ -4287,64 +4083,6 @@ def _feature_indices(cache: _ExpressionCache, spec: str) -> tuple[int, ...]:
         raise BackendError("annotation_expression_feature_not_found",
                            "Unknown expression feature index.", status_code=404)
     return indices
-
-
-def _channel_values(
-    cache: _ExpressionCache, indices: tuple[int, ...]
-) -> tuple[np.ndarray, np.ndarray]:
-    """(rows, values) of one gene where it was counted; of a marker set the mean of its genes
-    (a gene not counted in a bin counts as 0) where any of them was."""
-    rows_all, values_all = [], []
-    for index in indices:
-        start, end = int(cache.indptr[index]), int(cache.indptr[index + 1])
-        rows_all.append(np.asarray(cache.indices[start:end], dtype=np.int64))
-        values_all.append(np.asarray(cache.data[start:end], dtype=np.float64))
-    if len(indices) == 1:
-        return rows_all[0], values_all[0]
-    rows = np.concatenate(rows_all)
-    values = np.nan_to_num(np.concatenate(values_all), nan=0.0)
-    unique, inverse = np.unique(rows, return_inverse=True)
-    total = np.zeros(len(unique))
-    np.add.at(total, inverse, values)
-    return unique, total / len(indices)
-
-
-def _genes_layer(
-    cache: _ExpressionCache,
-    genes: list[tuple[tuple[int, ...], tuple[int, int, int], float, float]],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Several genes (or marker sets) in their colours, per bin: each one's share of the
-    colour by how far its value is in its range (``low``..``high``), the bin as strong as
-    its strongest; bins where none of them was counted are left out. (xs, ys, strength,
-    RGBA), by x."""
-    rows_all, strengths, color_all = [], [], []
-    for indices, rgb, low, high in genes:
-        rows, values = _channel_values(cache, indices)
-        keep = np.isfinite(values) & (values > low)
-        t = np.clip((values[keep] - low) / (high - low), 0.0, 1.0)
-        rows_all.append(rows[keep])
-        strengths.append(t)
-        color_all.append(np.tile(np.asarray(rgb, np.float64), (int(keep.sum()), 1)))
-    rows = np.concatenate(rows_all) if rows_all else np.empty(0, np.int64)
-    if not len(rows):
-        empty = np.empty(0)
-        return empty, empty, empty, np.empty((0, 4), np.uint8)
-    t = np.concatenate(strengths)
-    rgb = np.concatenate(color_all)
-    unique, inverse = np.unique(rows, return_inverse=True)
-    weight = np.zeros(len(unique))
-    mixed = np.zeros((len(unique), 3))
-    strongest = np.zeros(len(unique))
-    np.add.at(weight, inverse, t)
-    np.add.at(mixed, inverse, rgb * t[:, None])
-    np.maximum.at(strongest, inverse, t)
-    mixed /= np.maximum(weight, 1e-9)[:, None]
-    # transparent at a gene's low end, solid at its high end: faint counts stay faint
-    alpha = (12 + 238 * strongest).clip(0, 255)
-    rgba = np.column_stack([mixed, alpha]).round().astype(np.uint8)
-    coordinates = np.asarray(cache.coordinates_yx[unique], dtype=np.float64)
-    order = np.argsort(coordinates[:, 1], kind="stable")
-    return coordinates[order, 1], coordinates[order, 0], strongest[order], rgba[order]
 
 
 def _render_categorical_overlay_tile(
@@ -4411,24 +4149,6 @@ def _render_categorical_overlay_tile(
     output = io.BytesIO()
     canvas.save(output, format="PNG", optimize=True)
     return output.getvalue()
-
-
-def _magma(value: float) -> tuple[int, int, int]:
-    stops = (
-        (0, 0, 4),
-        (59, 15, 112),
-        (140, 41, 129),
-        (221, 73, 104),
-        (253, 159, 108),
-        (252, 253, 191),
-    )
-    position = value * (len(stops) - 1)
-    index = min(math.floor(position), len(stops) - 2)
-    fraction = position - index
-    return tuple(
-        round(stops[index][channel] * (1 - fraction) + stops[index + 1][channel] * fraction)
-        for channel in range(3)
-    )
 
 
 def _overlay_selectors(overlay: ResolvedOverlay) -> dict[str, Any]:

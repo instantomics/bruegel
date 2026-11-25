@@ -14,6 +14,9 @@ export interface LayerStack {
   /** layer keys, top first: raster:<id>, rasterstack:<id>, overlay:<id>, expression:<layer id>, group:<id> */
   order: string[];
   added: AddedExpressionLayer[];
+  /** the project's layer_order this order began from: when the config gives another, the
+   * order starts from that again */
+  from?: string;
 }
 
 export interface ExpressionLayerInstance {
@@ -34,13 +37,16 @@ export function defaultOrder(project: ProjectDetail): string[] {
   function rank(group: ProjectDetail["groups"][number]): number {
     return group.group_id === zone ? 0 : group.editable ? 2 : 1;
   }
-  return [
+  const defaults = [
     ...project.overlays.map((overlay) => `overlay:${overlay.overlay_id}`),
     ...groups.map((group) => `group:${group.group_id}`),
     ...project.expressions.map((expression) => `expression:${expression.expression_id}`),
     ...rasters.stacks.map((stack) => `rasterstack:${stack.id}`),
     ...rasters.ordinary.map((raster) => `raster:${raster.raster_id}`)
   ];
+  // the config's order first (what it names that this viewer shows), the rest as by default
+  const given = (project.layer_order ?? []).filter((key) => defaults.includes(key));
+  return [...given, ...defaults.filter((key) => !given.includes(key))];
 }
 
 /** A stored stack made to fit the project as it is now: layers it no longer has left out,
@@ -48,7 +54,10 @@ export function defaultOrder(project: ProjectDetail): string[] {
 export function reconcileStack(project: ProjectDetail, stored: unknown): LayerStack {
   const defaults = defaultOrder(project);
   const expressionIds = new Set(project.expressions.map((expression) => expression.expression_id));
+  const from = JSON.stringify(project.layer_order ?? []);
   const value = (stored && typeof stored === "object" ? stored : {}) as Partial<LayerStack>;
+  // a person's order is kept while the config's stays the one it began from
+  const storedOrder = (project.layer_order ?? []).length && value.from !== from ? [] : value.order;
   const added = (Array.isArray(value.added) ? value.added : []).filter(
     (item): item is AddedExpressionLayer =>
       Boolean(item) &&
@@ -59,7 +68,7 @@ export function reconcileStack(project: ProjectDetail, stored: unknown): LayerSt
   );
   const known = new Set([...defaults, ...added.map((item) => `expression:${item.layerId}`)]);
   const order: string[] = [];
-  for (const key of Array.isArray(value.order) ? value.order : []) {
+  for (const key of Array.isArray(storedOrder) ? storedOrder : []) {
     if (typeof key === "string" && known.has(key) && !order.includes(key)) order.push(key);
   }
   for (const item of added) {
@@ -72,7 +81,7 @@ export function reconcileStack(project: ProjectDetail, stored: unknown): LayerSt
     const later = defaults.slice(index + 1).find((other) => order.includes(other));
     order.splice(later ? order.indexOf(later) : order.length, 0, key);
   });
-  return { order, added };
+  return { order, added, from };
 }
 
 export function moveLayer(stack: LayerStack, key: string, to: number): LayerStack {
@@ -94,6 +103,7 @@ export function addExpressionLayer(stack: LayerStack, expressionId: string): { s
   return {
     layerId,
     stack: {
+      ...stack,
       order: [`expression:${layerId}`, ...stack.order],
       added: [...stack.added, { layerId, expressionId }]
     }
@@ -105,6 +115,7 @@ export function removeLayer(stack: LayerStack, key: string): LayerStack {
   const layerId = key.startsWith("expression:") ? key.slice("expression:".length) : null;
   if (!layerId || !stack.added.some((item) => item.layerId === layerId)) return stack;
   return {
+    ...stack,
     order: stack.order.filter((item) => item !== key),
     added: stack.added.filter((item) => item.layerId !== layerId)
   };

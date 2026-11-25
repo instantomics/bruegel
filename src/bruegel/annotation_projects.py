@@ -406,6 +406,9 @@ class ProjectConfig(StrictModel):
     groups: list[VectorGroupConfig] = Field(default_factory=list)
     annotation_profile: AnnotationProfileConfig | None = None
     depth_axis: DepthAxis | None = None
+    #: the layers' order, top first, as keys (``raster:<id>``, ``expression:<id>``,
+    #: ``overlay:<id>``, ``group:<id>``); those not named follow in the viewer's default order
+    layer_order: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_project(self) -> ProjectConfig:
@@ -427,6 +430,16 @@ class ProjectConfig(StrictModel):
                 raise ValueError(f"duplicate {label} IDs in project {self.project_id!r}")
         if self.annotation_profile is not None:
             _validate_annotation_profile(self.annotation_profile, self.groups)
+        keys = {
+            *(f"raster:{item.raster_id}" for item in self.rasters),
+            *(f"overlay:{item.overlay_id}" for item in self.overlays),
+            *(f"expression:{item.expression_id}" for item in self.expressions),
+            *(f"group:{item.group_id}" for item in self.groups),
+        }
+        if unknown := [key for key in self.layer_order if key not in keys]:
+            raise ValueError(f"layer_order names no layer of the project: {unknown}")
+        if len(set(self.layer_order)) != len(self.layer_order):
+            raise ValueError("layer_order names a layer twice")
         return self
 
 

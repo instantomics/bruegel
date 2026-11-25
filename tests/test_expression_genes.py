@@ -10,6 +10,7 @@ from pathlib import Path
 import anndata
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 from PIL import Image
 from scipy import sparse
@@ -340,3 +341,62 @@ def test_a_layer_starts_with_the_genes_its_config_names(tmp_path: Path) -> None:
     tile = client.get(kc["genes_tile_url"].format(z=0, x=0, y=0),
                       params={"gene": f"{alpha['feature']['feature_index']}:e4572e:0:3"})
     assert tile.status_code == 200
+
+
+def test_bins_of_a_few_counts_keep_their_counts(tmp_path: Path) -> None:
+    """2 um bins hold a few counts: per library size, one count in a bin of one would look
+    like a peak. normalization="none" keeps log1p(count), and says so."""
+    from bruegel.expression_cache import read_expression_cache
+
+    xy = _grid(4)
+    counts = np.zeros((len(xy), 2), np.float32)
+    counts[0] = (1, 0)  # a bin of one count, of Alpha
+    counts[1] = (3, 9)
+    adata = anndata.AnnData(
+        X=sparse.csr_matrix(counts), obs=pd.DataFrame(index=[f"b{i}" for i in range(len(xy))]),
+        var=pd.DataFrame({"symbol": ["Alpha", "Beta"]}, index=["a", "b"]))
+    adata.layers["counts"] = sparse.csr_matrix(counts)
+    adata.obsm["spatial"] = xy.astype(np.float32)
+    adata.write_h5ad(tmp_path / "two.h5ad")
+    for how in ("none", "library_size"):
+        build_expression_cache(tmp_path / "two.h5ad", tmp_path / how, layer="counts",
+                               coordinates_obsm="spatial", feature_symbol_column="symbol",
+                               normalization=how)
+    raw = read_expression_cache(tmp_path / "none")
+    rows, values = raw.column(raw.find("Alpha"))
+    assert dict(zip(rows.tolist(), np.round(values, 4).tolist())) == {
+        0: round(float(np.log1p(1)), 4), 1: round(float(np.log1p(3)), 4)}
+    per = read_expression_cache(tmp_path / "library_size")
+    assert per.column(per.find("Alpha"))[1][0] > 9  # log1p(1 / 1 * 10000)
+    with pytest.raises(ValueError, match="normalization"):
+        build_expression_cache(tmp_path / "two.h5ad", tmp_path / "x", layer="counts",
+                               coordinates_obsm="spatial", normalization="per_area")
+
+    root = tmp_path / "section"
+    root.mkdir()
+    raster = open_group_v2(str(root / "image.zarr"))
+    create_array(raster, "0", data=np.full((3, 64, 64), 255, dtype=np.uint8), chunks=(3, 64, 64))
+    raster.attrs["multiscales"] = [{"version": "0.4", "axes": [
+        {"name": "c", "type": "channel"}, {"name": "y", "type": "space"},
+        {"name": "x", "type": "space"}], "datasets": [{"path": "0"}]}]
+    import shutil
+    shutil.copytree(tmp_path / "none", root / "two")
+    project = project_from_config({
+        "project_id": "two", "title": "Two", "dataset_id": "two", "output_path": ".",
+        "coordinate_extent": [0.0, 0.0, 64.0, 64.0],
+        "rasters": [{"raster_id": "image", "path": "image.zarr"}],
+        "expressions": [{"expression_id": "two", "label": "2 um", "cache_path": "two"}]}, root)
+
+    class Catalog:
+        def get(self, project_id):
+            return project
+
+        def refresh(self):
+            pass
+
+        def __iter__(self):
+            return iter([project])
+
+    described = TestClient(create_annotation_app(catalog=Catalog())).get(
+        "/api/v1/annotations/two").json()["expressions"][0]["normalization"]
+    assert described == {"method": "log1p_count", "layer": "counts", "target_sum": None}

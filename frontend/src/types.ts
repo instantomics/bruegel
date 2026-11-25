@@ -157,9 +157,10 @@ export interface ExpressionLayerSpec {
   available: boolean;
   diagnostics: string[];
   normalization: {
-    method: "log1p_library_size";
+    /** log1p(count / library size * target_sum), or log1p(count) (bins of a few counts) */
+    method: "log1p_library_size" | "log1p_count";
     layer: string;
-    target_sum: number;
+    target_sum: number | null;
   } | null;
   visible: boolean;
   opacity: number;

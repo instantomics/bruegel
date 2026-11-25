@@ -679,7 +679,9 @@ export function ExpressionControl({
         label={label ?? expression.label}
         detail={
           expression.available && expression.normalization
-            ? `log1p ${expression.normalization.layer}, target ${expression.normalization.target_sum.toLocaleString()}`
+            ? expression.normalization.method === "log1p_count"
+              ? `log1p ${expression.normalization.layer} per bin`
+              : `log1p ${expression.normalization.layer}, target ${(expression.normalization.target_sum ?? 0).toLocaleString()}`
             : "Unavailable"
         }
         color="#ad5f74"

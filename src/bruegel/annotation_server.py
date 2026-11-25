@@ -336,9 +336,10 @@ class GroupDescriptor(ApiModel):
 
 
 class ExpressionNormalization(ApiModel):
-    method: Literal["log1p_library_size"] = "log1p_library_size"
+    #: log1p(count / library size * target sum), or log1p(count) (bins of a few counts, 2 um)
+    method: Literal["log1p_library_size", "log1p_count"] = "log1p_library_size"
     layer: str
-    target_sum: float
+    target_sum: float | None = None
 
 
 class ExpressionFeature(ApiModel):
@@ -3439,9 +3440,9 @@ def _expression_status(
     return (
         True,
         [],
-        ExpressionNormalization(
-            layer=parameters["layer"], target_sum=float(parameters["target_sum"])
-        ),
+        ExpressionNormalization(layer=parameters["layer"], target_sum=float(parameters["target_sum"]))
+        if parameters["normalization"] == "log1p(count / library_size * target_sum)"
+        else ExpressionNormalization(method="log1p_count", layer=parameters["layer"]),
     )
 
 

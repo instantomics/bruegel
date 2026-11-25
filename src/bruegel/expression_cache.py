@@ -14,6 +14,11 @@ import numpy as np
 from ._zarr import create_array, open_group_v2
 
 _CACHE_SCHEMA_VERSION = 2
+#: what a cache's values are, by ``normalization``
+NORMALIZATIONS = {
+    "library_size": "log1p(count / library_size * target_sum)",
+    "none": "log1p(count)",
+}
 
 
 def build_expression_cache(
@@ -26,9 +31,14 @@ def build_expression_cache(
     feature_id_column: str | None = None,
     feature_symbol_column: str | None = None,
     target_sum: float = 10_000,
+    normalization: Literal["library_size", "none"] = "library_size",
     force: bool = False,
 ) -> Path:
-    """Build an immutable, runtime-safe sparse expression cache from an H5AD file."""
+    """Build an immutable, runtime-safe sparse expression cache from an H5AD file.
+
+    ``normalization``: ``library_size`` stores log1p(count / library_size * target_sum), for
+    bins of many counts (Visium HD's 8 and 16 um); ``none`` stores log1p(count), for bins of a
+    few counts (2 um), where one count over a tiny library would look like a peak."""
 
     source = Path(source_h5ad).resolve(strict=True)
     destination = Path(destination).resolve(strict=False)
@@ -42,6 +52,8 @@ def build_expression_cache(
         raise ValueError("coordinate_order must be 'x_y' or 'y_x'")
     if not np.isfinite(target_sum) or target_sum <= 0:
         raise ValueError("target_sum must be finite and positive")
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f"normalization must be one of {', '.join(NORMALIZATIONS)}")
 
     parameters = {
         "layer": layer,
@@ -50,7 +62,7 @@ def build_expression_cache(
         "feature_id_column": feature_id_column,
         "feature_symbol_column": feature_symbol_column,
         "target_sum": float(target_sum),
-        "normalization": "log1p(count / library_size * target_sum)",
+        "normalization": NORMALIZATIONS[normalization],
     }
     source_sha256 = _sha256_file(source)
     existing = _read_completion(destination)
@@ -77,7 +89,7 @@ def build_expression_cache(
         coordinate_order=coordinate_order,
         feature_id_column=feature_id_column,
         feature_symbol_column=feature_symbol_column,
-        target_sum=float(target_sum),
+        target_sum=float(target_sum) if normalization == "library_size" else None,
     )
     if _sha256_file(source) != source_sha256:
         raise RuntimeError(f"source_h5ad changed while the cache was being built: {source}")
@@ -172,7 +184,7 @@ def _read_h5ad(
     coordinate_order: str,
     feature_id_column: str | None,
     feature_symbol_column: str | None,
-    target_sum: float,
+    target_sum: float | None,
 ) -> tuple[Any, np.ndarray, list[str], list[str] | None, list[str], list[str]]:
     import anndata
     from scipy import sparse
@@ -191,14 +203,15 @@ def _read_h5ad(
             raise ValueError("expression layer dimensions do not match the H5AD dimensions")
         if matrix.data.size and (not np.all(np.isfinite(matrix.data)) or np.any(matrix.data < 0)):
             raise ValueError("expression counts must be finite and non-negative")
-        library_sizes = np.asarray(matrix.sum(axis=1)).reshape(-1)
-        factors = np.divide(
-            target_sum,
-            library_sizes,
-            out=np.zeros_like(library_sizes, dtype=np.float64),
-            where=library_sizes > 0,
-        )
-        matrix = matrix.multiply(factors[:, None]).tocsr()
+        if target_sum is not None:  # per library_size: else the count itself
+            library_sizes = np.asarray(matrix.sum(axis=1)).reshape(-1)
+            factors = np.divide(
+                target_sum,
+                library_sizes,
+                out=np.zeros_like(library_sizes, dtype=np.float64),
+                where=library_sizes > 0,
+            )
+            matrix = matrix.multiply(factors[:, None]).tocsr()
         np.log1p(matrix.data, out=matrix.data)
         matrix = matrix.astype(np.float32).tocsc()
         matrix.sort_indices()
@@ -404,7 +417,7 @@ def read_expression_cache(path: str | Path,
     observation_count = int(dimensions["observations"])
     feature_count = int(dimensions["features"])
     if (
-        parameters.get("normalization") != "log1p(count / library_size * target_sum)"
+        parameters.get("normalization") not in NORMALIZATIONS.values()
         or not isinstance(parameters.get("layer"), str)
         or float(parameters.get("target_sum")) <= 0
         or observation_count < 0

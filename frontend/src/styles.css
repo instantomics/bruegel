@@ -3622,6 +3622,30 @@ code,
   gap: 6px;
 }
 
+/* a fluorescence image's channels under its layer: shown, colour, name, range */
+.raster-channels {
+  margin: 4px 0 6px 14px;
+}
+
+.raster-channel .expression-gene {
+  grid-template-columns: 16px 26px minmax(0, 1fr) auto;
+}
+
+.raster-channel .expression-gene input[type="checkbox"] {
+  margin: 0;
+}
+
+.raster-channel-reset {
+  margin-top: 4px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 11px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
 .expression-gene input[type="color"] {
   width: 24px;
   height: 22px;

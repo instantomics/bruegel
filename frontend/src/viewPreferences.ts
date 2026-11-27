@@ -12,6 +12,9 @@ import type {
   ProfileDisplayMode,
   ProfileLineWeight,
   ProjectDetail,
+  RasterChannelsState,
+  RasterChannelStates,
+  RasterLayerSpec,
   TranscriptColorGroup,
   TranscriptGene
 } from "./types";
@@ -489,6 +492,71 @@ export function loadExpressionViewStates(project: ProjectDetail): ExpressionView
 export function saveExpressionViewStates(projectId: string, states: ExpressionViewStates): void {
   try {
     window.localStorage.setItem(expressionKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
+}
+
+function rasterChannelsKey(projectId: string): string {
+  return `bruegel.ui.raster-channels.v1:${projectId}`;
+}
+
+/** What a raster's configured channels are, to know whether a browser's began as these. */
+function startChannelsKey(raster: RasterLayerSpec): string {
+  return JSON.stringify(raster.channel_display ?? []);
+}
+
+export function startRasterChannels(raster: RasterLayerSpec): RasterChannelsState {
+  return {
+    channels: (raster.channel_display ?? []).map((channel) => ({
+      index: channel.index,
+      name: channel.name,
+      color: channel.color,
+      vmin: String(channel.vmin),
+      vmax: String(channel.vmax),
+      visible: channel.visible
+    })),
+    from: startChannelsKey(raster)
+  };
+}
+
+/** Each fluorescence raster's channels as this browser last showed them, unless the project
+ * names other channels now. */
+export function loadRasterChannelStates(project: ProjectDetail): RasterChannelStates {
+  const states: RasterChannelStates = Object.fromEntries(
+    project.rasters
+      .filter((raster) => (raster.channel_display ?? []).length > 0)
+      .map((raster) => [raster.raster_id, startRasterChannels(raster)])
+  );
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(rasterChannelsKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const [rasterId, value] of Object.entries(parsed as Record<string, RasterChannelsState>)) {
+      const start = states[rasterId];
+      if (!start || value?.from !== start.from || !Array.isArray(value.channels)) continue;
+      const known = new Map(start.channels.map((channel) => [channel.index, channel]));
+      const channels = value.channels.filter(
+        (channel) =>
+          known.has(channel?.index) &&
+          typeof channel.color === "string" &&
+          COLOR_PATTERN.test(channel.color) &&
+          typeof channel.vmin === "string" &&
+          typeof channel.vmax === "string" &&
+          typeof channel.visible === "boolean"
+      );
+      if (channels.length === start.channels.length) {
+        states[rasterId] = { channels: channels.map((c) => ({ ...c, name: known.get(c.index)!.name })), from: start.from };
+      }
+    }
+  } catch {
+    // Browser storage can be unavailable; the project's channels are used then.
+  }
+  return states;
+}
+
+export function saveRasterChannelStates(projectId: string, states: RasterChannelStates): void {
+  try {
+    window.localStorage.setItem(rasterChannelsKey(projectId), JSON.stringify(states));
   } catch {
     // Viewing remains available when browser storage is disabled or full.
   }

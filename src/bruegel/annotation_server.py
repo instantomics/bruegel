@@ -34,6 +34,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
 from . import _stores as stores
+from . import raster_channels
 from ._shared_files import open_shared
 from ._tile_cache import TileCache
 from .drawing import channel_values as _channel_values
@@ -177,7 +178,21 @@ class DashboardResponse(ApiModel):
     restart_available: bool
 
 
+class RasterChannelDescriptor(ApiModel):
+    index: int
+    name: str
+    color: str
+    vmin: float
+    vmax: float
+    visible: bool
+
+
 class RasterDescriptor(ApiModel):
+    #: a fluorescence image's channels, each in its colour over its range (empty: an RGB
+    #: picture); the tile's address then takes channel=<index>:<rrggbb>:<low>:<high> each
+    channel_display: list[RasterChannelDescriptor] = Field(default_factory=list)
+    #: a channel's histogram over the whole slide: {channel}
+    channel_histogram_url: str = ""
     depth: bool = False
     raster_id: str
     label: str
@@ -1887,7 +1902,11 @@ def create_annotation_app(
 
     @app.get("/api/v1/annotations/{project_id}/rasters/{raster_id}/{z}/{x}/{y}.jpg")
     def raster_tile(
-        project_id: str, raster_id: str, z: int, x: int, y: int, request: Request
+        project_id: str, raster_id: str, z: int, x: int, y: int, request: Request,
+        channel: list[str] | None = Query(
+            default=None,
+            description="a fluorescence raster's channels: <index>:<rrggbb>:<low>:<high> each "
+            "(none: the ones its config shows)"),
     ) -> Response:
         project = _project(catalog, project_id)
         try:
@@ -1902,6 +1921,7 @@ def create_annotation_app(
             raise BackendError(
                 "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
             )
+        display = _raster_display(raster, channel)
         etag = _asset_etag(
             raster.path,
             {
@@ -1909,6 +1929,7 @@ def create_annotation_app(
                 "tile_size": TILE_SIZE,
                 "quality": RASTER_JPEG_QUALITY,
                 "channels": raster.config.channels,
+                "display": display,
                 "tile": [z, x, y],
                 "depth": depth.model_dump() if depth else None,
             },
@@ -1918,7 +1939,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _read_raster_tile(
-                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth
+                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth,
+                display=display,
             ),
         )
         if tile is None:
@@ -1929,6 +1951,29 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=86400"},
         )
 
+    @app.get("/api/v1/annotations/{project_id}/rasters/{raster_id}/channels/{channel}/histogram")
+    def raster_channel_histogram(project_id: str, raster_id: str, channel: int) -> dict[str, Any]:
+        """A fluorescence channel's values over the whole slide (its smallest level, zeros left
+        out): ``counts`` in equal steps from 0 to ``max``, and its default range."""
+        project = _project(catalog, project_id)
+        try:
+            raster = project.raster(raster_id)
+        except KeyError as error:
+            raise BackendError(
+                "annotation_raster_not_found", "Unknown raster.", status_code=404
+            ) from error
+        _assert_runtime_path(project, raster.path)
+        if not stores.available(raster.path):
+            raise BackendError(
+                "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
+            )
+        if channel not in [c.index for c in raster.config.channel_display]:
+            raise BackendError("annotation_raster_channel_unknown",
+                               "Not a channel of this raster.", status_code=404)
+        found = raster_channels.stats(raster.path, channel)
+        return {"max": found["max"], "counts": found["counts"], "nonzero": found["nonzero"],
+                "default_vmin": found["floor"], "default_vmax": found["top"]}
+
     @app.get("/api/v1/view/rasters/{raster_id}/{z}/{x}/{y}.jpg")
     def direct_raster_tile(
         raster_id: str,
@@ -1937,6 +1982,7 @@ def create_annotation_app(
         y: int,
         request: Request,
         descriptor: str,
+        channel: list[str] | None = Query(default=None),
     ) -> Response:
         project = _direct_project(descriptor, app.state.view_roots)
         try:
@@ -1947,6 +1993,7 @@ def create_annotation_app(
             ) from error
         _assert_runtime_path(project, raster.path)
         depth = _request_depth(project, raster.config.depth, request)
+        display = _raster_display(raster, channel)
         etag = _asset_etag(
             raster.path,
             {
@@ -1954,6 +2001,7 @@ def create_annotation_app(
                 "tile_size": TILE_SIZE,
                 "quality": RASTER_JPEG_QUALITY,
                 "channels": raster.config.channels,
+                "display": display,
                 "tile": [z, x, y],
                 "depth": depth.model_dump() if depth else None,
             },
@@ -1963,7 +2011,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _read_raster_tile(
-                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth
+                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth,
+                display=display,
             ),
         )
         if tile is None:
@@ -2904,6 +2953,8 @@ def _describe_project(
                     )
             channel_count = shapes[0][0]
             channels = raster.config.channels or list(range(min(channel_count, 3)))
+            if raster.config.channel_display:
+                channels = [c.index for c in raster.config.channel_display]
             if max(channels) >= channel_count:
                 raise BackendError(
                     "annotation_raster_invalid",
@@ -2923,8 +2974,14 @@ def _describe_project(
             )[:16]
             separator = "&" if query_suffix else "?"
             raster_query_suffix = f"{query_suffix}{separator}v={version}"
+        display = (raster_channels.defaults(raster.path, raster.config.channel_display)
+                   if available and raster.config.channel_display else [])
         rasters.append(
             RasterDescriptor(
+                channel_display=[RasterChannelDescriptor(**c) for c in display],
+                channel_histogram_url=(
+                    f"{api_root}/rasters/{raster.config.raster_id}/channels/{{channel}}/"
+                    f"histogram{query_suffix}" if display else ""),
                 depth=raster.config.depth,
                 raster_id=raster.config.raster_id,
                 label=raster.config.label or raster.config.raster_id.replace("_", " ").title(),
@@ -3536,7 +3593,9 @@ def _open_ngff(path: Path):
 
     try:
         root = stores.open_read(path)
-        multiscale = root.attrs["multiscales"][0]
+        # NGFF 0.4 (zarr 2) at the top of the attributes, 0.5 (zarr 3) under "ome"
+        multiscale = (root.attrs.get("multiscales")
+                      or (root.attrs.get("ome") or {}).get("multiscales"))[0]
         axes = [axis["name"] if isinstance(axis, dict) else axis for axis in multiscale["axes"]]
         datasets = multiscale["datasets"]
         arrays = [root[item["path"]] for item in datasets]
@@ -3590,6 +3649,22 @@ def _project_dimensions(project: AnnotationProject) -> tuple[int, int, list[list
     return height, width, [[1, height, width]]
 
 
+def _raster_display(raster: Any, channel: list[str] | None) -> list[Any] | None:
+    """The channels a fluorescence raster's tile draws: those its address asks for, else the
+    ones its config shows (None: an RGB raster)."""
+    if not raster.config.channel_display:
+        return None
+    if not channel:
+        return [list(d) for d in raster_channels.shown(
+            raster_channels.defaults(raster.path, raster.config.channel_display))]
+    try:
+        _, _, shapes = _raster_dimensions(raster.path)
+        return [list(d) for d in raster_channels.parse(channel, shapes[0][0])]
+    except ValueError as error:
+        raise BackendError("annotation_raster_channels_invalid", str(error),
+                           status_code=422) from error
+
+
 def _read_raster_tile(
     path: Path,
     channels: list[int] | None,
@@ -3598,6 +3673,7 @@ def _read_raster_tile(
     x: int,
     y: int,
     depth: DepthRange | None = None,
+    display: list[Any] | None = None,
 ) -> bytes | None:
     from PIL import Image
 
@@ -3617,6 +3693,17 @@ def _read_raster_tile(
     if x0 >= width or y0 >= height:
         return None
     x1, y1 = min(x0 + TILE_SIZE, width), min(y0 + TILE_SIZE, height)
+    if display is not None:  # a fluorescence raster: its channels added up on black
+        pixels = raster_channels.read_composite(
+            array, [(int(i), tuple(rgb), float(lo), float(hi)) for i, rgb, lo, hi in display],
+            slice(y0, y1), slice(x0, x1))
+        canvas = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.uint8)
+        canvas[: pixels.shape[0], : pixels.shape[1]] = pixels
+        output = io.BytesIO()
+        Image.fromarray(canvas, mode="RGB").save(
+            output, format="JPEG", quality=RASTER_JPEG_QUALITY, subsampling=0, optimize=True
+        )
+        return output.getvalue()
     if len(array.shape) == 4:
         if depth is None or depth.end >= array.shape[1]:
             raise BackendError(

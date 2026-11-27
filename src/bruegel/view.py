@@ -184,14 +184,20 @@ def _with_opacity(layer: Any, opacity: float) -> Any:
     return Image.fromarray(rgba, "RGBA")
 
 
-def _raster(project: AnnotationProject, raster_id: str, region, size) -> Any:
+def _raster(project: AnnotationProject, raster_id: str, region, size,
+            channels: list[dict[str, Any]] | None = None) -> Any:
+    """The image of a region. A fluorescence raster (its config's ``channel_display``): its
+    channels added up in their colours over their ranges, ``channels`` (``index``, ``color``,
+    ``vmin``, ``vmax``, ``visible``) instead of its config's when given."""
     from PIL import Image
 
     from . import _stores as stores
+    from . import raster_channels
 
     raster = project.raster(raster_id)
     root = stores.open_read(raster.path)
-    paths = [d["path"] for d in root.attrs["multiscales"][0]["datasets"]]
+    ms = root.attrs.get("multiscales") or (root.attrs.get("ome") or {}).get("multiscales")
+    paths = [d["path"] for d in ms[0]["datasets"]]
     full = root[paths[0]].shape
     x0, y0, x1, y1 = region
     width, height = size
@@ -205,15 +211,23 @@ def _raster(project: AnnotationProject, raster_id: str, region, size) -> Any:
                         max(0, int(x0 // factor)):int(np.ceil(x1 / factor))])
     if sl.ndim == 2:
         sl = sl[None]
-    channels = raster.config.channels or list(range(min(3, sl.shape[0])))
-    sl = sl[channels]
-    if sl.dtype != np.uint8:  # a measured image: each channel up to its 99.5th percentile
-        top = np.percentile(sl, 99.5, axis=(1, 2), keepdims=True)
-        sl = np.clip(sl / np.maximum(top, 1e-9) * 255, 0, 255).astype(np.uint8)
-    rgb = np.repeat(sl, 3, axis=0) if sl.shape[0] == 1 else sl
-    if rgb.shape[0] == 2:
-        rgb = np.concatenate([rgb, np.zeros_like(rgb[:1])])
-    image = Image.fromarray(np.moveaxis(rgb[:3], 0, -1), "RGB")
+    if raster.config.channel_display:  # its channels in their colours, added up on black
+        display = raster_channels.shown(
+            channels if channels is not None
+            else raster_channels.defaults(raster.path, raster.config.channel_display))
+        rgb = (raster_channels.composite(sl[[d[0] for d in display]], display) if display
+               else np.zeros((*sl.shape[1:], 3), dtype=np.uint8))
+        image = Image.fromarray(rgb, "RGB")
+    else:
+        channels = raster.config.channels or list(range(min(3, sl.shape[0])))
+        sl = sl[channels]
+        if sl.dtype != np.uint8:  # a measured image: each channel up to its 99.5th percentile
+            top = np.percentile(sl, 99.5, axis=(1, 2), keepdims=True)
+            sl = np.clip(sl / np.maximum(top, 1e-9) * 255, 0, 255).astype(np.uint8)
+        rgb = np.repeat(sl, 3, axis=0) if sl.shape[0] == 1 else sl
+        if rgb.shape[0] == 2:
+            rgb = np.concatenate([rgb, np.zeros_like(rgb[:1])])
+        image = Image.fromarray(np.moveaxis(rgb[:3], 0, -1), "RGB")
     # the slice may stop at the image's edge: placed where it belongs in the region
     canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     scale = width / (x1 - x0)

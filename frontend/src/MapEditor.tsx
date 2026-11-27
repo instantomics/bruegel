@@ -49,7 +49,8 @@ import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
 import { zoneChoices,zoneColor } from "./zones";
 import type { DrawingPreferences } from "./viewPreferences";
-import { loadMapPlace, saveMapPlace } from "./viewPreferences";
+import { loadMapPlace, saveMapPlace, startRasterChannels } from "./viewPreferences";
+import { rasterChannelQuery } from "./RasterChannels";
 import { profileClass,type ProfileClassView } from "./profileClasses";
 import type {
 AnnotationDiagnostic,
@@ -70,6 +71,9 @@ ProfileDisplayMode,
 ProfileAnnotationKind,
 ProfileLineWeight,
 ProjectDetail,
+RasterChannelsState,
+RasterChannelStates,
+RasterLayerSpec,
 SelectedAnnotation,
 VectorGroupSpec
 } from "./types";
@@ -88,6 +92,8 @@ interface MapEditorProps {
   comparisonStyles?: Record<string, Record<string, ComparisonFeatureStyle>>;
   typeAgreementOverlay?: FeatureCollection;
   expressionViewStates: ExpressionViewStates;
+  /** Each fluorescence raster's channels as shown now: the tiles ask for them. */
+  rasterChannelStates?: RasterChannelStates;
   /** The expression layers, the project's and those added: their view states are by layer id. */
   expressionLayers: ExpressionLayerInstance[];
   /** Each layer's place in the drawing order (the map's layer keys). */
@@ -245,6 +251,18 @@ function tileUrl(template: string, levelCount: number, tileCoordinate: number[] 
     .replaceAll("{level}", String(sourceLevel))
     .replaceAll("{x}", String(x))
     .replaceAll("{y}", String(y));
+}
+
+/** A raster tile's address; of a fluorescence raster with the channels shown (none: no tile). */
+function rasterTileUrl(
+  raster: RasterLayerSpec,
+  state: RasterChannelsState | undefined,
+  tileCoordinate: number[] | null
+): string | undefined {
+  const path = tileUrl(raster.tile_url, raster.level_count, tileCoordinate);
+  if (!path || !(raster.channel_display ?? []).length) return path;
+  const query = rasterChannelQuery(state ?? startRasterChannels(raster));
+  return query ? `${path}${path.includes("?") ? "&" : "?"}${query}` : undefined;
 }
 
 function expressionTileUrl(
@@ -576,6 +594,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     comparisonStyles,
     typeAgreementOverlay,
     expressionViewStates,
+    rasterChannelStates = {},
     expressionLayers,
     layerZ,
     overlayViewStates,
@@ -625,6 +644,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const mapProjectionRef = useRef<Projection | null>(null);
   const canonicalProjectionRef = useRef<Projection | null>(null);
   const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer>());
+  const rasterChannelsRef = useRef<RasterChannelStates>(rasterChannelStates);
   const expressionSourcesRef = useRef(new globalThis.Map<string, ViewerTileSource>());
   // the latest drawing order and settings, for layers made later than the map
   const layerZRef = useRef(layerZ);
@@ -1948,7 +1968,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         source: new ViewerTileSource({
           projection: mapProjection,
           tileGrid,
-          tileUrlFunction: (coordinate) => tileUrl(raster.tile_url, raster.level_count, coordinate),
+          tileUrlFunction: (coordinate) =>
+            rasterTileUrl(raster, rasterChannelsRef.current[raster.raster_id], coordinate),
           interpolate: true,
           wrapX: false,
           transition: 0
@@ -2421,6 +2442,22 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       groupSpecsRef.current.clear();
     };
   }, [project.project_id]);
+
+  // a fluorescence raster's channels changed: its tiles are asked for again with them
+  useEffect(() => {
+    rasterChannelsRef.current = rasterChannelStates;
+    for (const raster of project.rasters) {
+      if (!(raster.channel_display ?? []).length) continue;
+      const source = layersRef.current.get(rasterKey(raster.raster_id))?.getSource();
+      if (source instanceof ViewerTileSource) {
+        const state = rasterChannelStates[raster.raster_id];
+        source.setTileUrlFunction(
+          (coordinate) => rasterTileUrl(raster, state, coordinate),
+          `${raster.tile_url}#${rasterChannelQuery(state) ?? "none"}`
+        );
+      }
+    }
+  }, [rasterChannelStates, project]);
 
   useEffect(() => {
     for (const raster of project.rasters) {

@@ -35,7 +35,40 @@ export interface ProjectIndex {
   restart_available: boolean;
 }
 
+/** A channel of a fluorescence image: drawn in its colour from transparent at vmin to full at
+ * vmax, the channels shown added up on black. */
+export interface RasterChannelSpec {
+  index: number;
+  name: string;
+  color: string;
+  vmin: number;
+  vmax: number;
+  visible: boolean;
+}
+
+/** A channel as shown now (its range as typed). */
+export interface RasterChannelState {
+  index: number;
+  name: string;
+  color: string;
+  vmin: string;
+  vmax: string;
+  visible: boolean;
+}
+
+export interface RasterChannelsState {
+  channels: RasterChannelState[];
+  /** the config's channels these began as: when the project names others, they start again */
+  from: string;
+}
+
+export type RasterChannelStates = Record<string, RasterChannelsState>;
+
 export interface RasterLayerSpec {
+  /** a fluorescence image's channels (none: a colour picture) */
+  channel_display?: RasterChannelSpec[];
+  /** a channel's histogram over the whole slide: {channel} */
+  channel_histogram_url?: string;
   depth?: boolean;
   selected_depth?: DepthRange;
   raster_id: string;

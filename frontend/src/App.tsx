@@ -53,6 +53,8 @@ import { robustDensityMaximum } from "./cellViewSemantics";
 import {
 loadProfileViewPreferences,
 loadExpressionViewStates,
+loadRasterChannelStates,
+saveRasterChannelStates,
 saveExpressionViewStates,
 loadOverlayViewStates,
 mergeRestoredOverlayCategories,
@@ -75,6 +77,7 @@ AnnotationValue,
 AnnotationRegion,CellTranscriptDensityResponse,
 CellViewColorBy,ExpressionViewState,
 ExpressionViewStates,
+RasterChannelStates,
 GeometryKind,LayerSettings,OverlayCategory,OverlayViewState,
 OverlayViewStates,
 PolygonOperation,
@@ -94,6 +97,7 @@ import {
   type Backdrop,type ExpressionLayerInstance,type LayerStack
 } from "./layerStack";
 import { AddLayerMenu,LayerList } from "./layerList";
+import { RasterChannels } from "./RasterChannels";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
@@ -138,6 +142,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
+  const [rasterChannelStates, setRasterChannelStates] = useState<RasterChannelStates>({});
   const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
   const [backdrop, setBackdrop] = useState<Backdrop | null>(null);
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
@@ -335,6 +340,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setExpandToGapMode(false);
         setCombineWithMode(null);
         setExpressionViewStates(loadExpressionViewStates(detail));
+        setRasterChannelStates(loadRasterChannelStates(detail));
         setLayerStack(loadLayerStack(detail));
         setBackdrop(loadBackdrop(detail.project_id));
         setAnnotationOverlayStates(restoredOverlayStates);
@@ -550,6 +556,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!project || !overlayPreferencesReady) return;
     saveExpressionViewStates(project.project_id, expressionViewStates);
   }, [project, overlayPreferencesReady, expressionViewStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveRasterChannelStates(project.project_id, rasterChannelStates);
+  }, [project, overlayPreferencesReady, rasterChannelStates]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -2167,12 +2178,19 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               <div key={layer.raster_id}>
               <LayerControl
                 label={rasterDisplayLabel(layer)}
-                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : `${layer.level_count} pyramid levels` : "Unavailable"}
+                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : layer.channel_display?.length ? `${layer.channel_display.length} channels` : `${layer.level_count} pyramid levels` : "Unavailable"}
                 color="#d49145"
                 disabled={!layer.available}
                 setting={layerSettings[`raster:${layer.raster_id}`]}
                 onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
               />
+              {layer.available && (layer.channel_display?.length ?? 0) > 0 && (
+                <RasterChannels
+                  raster={layer}
+                  state={rasterChannelStates[layer.raster_id]}
+                  onChange={(state) => setRasterChannelStates((states) => ({ ...states, [layer.raster_id]: state }))}
+                />
+              )}
               {layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`raster:${layer.raster_id}`]} label={layer.label} onChange={range => setLayerDepth(`raster:${layer.raster_id}`, range)} />}
               </div>
       );
@@ -3062,6 +3080,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               comparisonStyles={comparisonStyles}
               typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
+              rasterChannelStates={rasterChannelStates}
               expressionLayers={expressionInstances}
               layerZ={mapLayerZ}
               overlayViewStates={mapOverlayViewStates}

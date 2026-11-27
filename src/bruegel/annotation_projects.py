@@ -28,11 +28,32 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class RasterChannelConfig(StrictModel):
+    """A channel of a fluorescence raster (``channel_display``): which plane of the image, its
+    name, colour and range (by default from the whole slide), and whether it starts shown."""
+
+    index: int = Field(ge=0)
+    name: str = Field(min_length=1)
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    minimum: float | None = None
+    maximum: float | None = None
+    visible: bool = True
+
+    @model_validator(mode="after")
+    def validate_range(self) -> RasterChannelConfig:
+        if self.minimum is not None and self.maximum is not None and self.minimum >= self.maximum:
+            raise ValueError("a channel's minimum must be smaller than its maximum")
+        return self
+
+
 class RasterConfig(StrictModel):
     raster_id: str = Field(pattern=_ID_PATTERN)
     path: str = Field(min_length=1)
     label: str | None = None
     channels: list[int] | None = None
+    #: a fluorescence image: each channel in its colour over its range, added up on black
+    #: (raster_channels.py); people switch them on and off and set colour and range
+    channel_display: list[RasterChannelConfig] = Field(default_factory=list, max_length=8)
     visible: bool = True
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     depth: bool = False
@@ -43,6 +64,15 @@ class RasterConfig(StrictModel):
         if value is not None and (not value or len(value) > 3 or min(value) < 0):
             raise ValueError("channels must contain one to three non-negative channel indices")
         return value
+
+    @model_validator(mode="after")
+    def validate_channel_display(self) -> RasterConfig:
+        if self.channel_display and (self.channels is not None or self.depth):
+            raise ValueError("channel_display draws the channels itself: no channels, no depth")
+        indices = [c.index for c in self.channel_display]
+        if len(set(indices)) != len(indices):
+            raise ValueError("channel_display names a channel twice")
+        return self
 
 
 class OverlayConfig(StrictModel):

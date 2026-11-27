@@ -33,6 +33,7 @@ from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from starlette.concurrency import run_in_threadpool
 
+from . import _stores as stores
 from ._shared_files import open_shared
 from ._tile_cache import TileCache
 from .drawing import channel_values as _channel_values
@@ -1897,7 +1898,7 @@ def create_annotation_app(
             ) from error
         _assert_runtime_path(project, raster.path)
         depth = _request_depth(project, raster.config.depth, request)
-        if not raster.path.is_dir():
+        if not stores.available(raster.path):
             raise BackendError(
                 "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
             )
@@ -2884,7 +2885,7 @@ def _describe_project(
     rasters = []
     for raster in project.rasters:
         _assert_runtime_path(project, raster.path)
-        available = raster.path.is_dir()
+        available = stores.available(raster.path)
         height, width, shapes = (0, 0, [])
         channels = list(raster.config.channels or [])
         if available:
@@ -3458,14 +3459,13 @@ def _load_expression_cache(
     (segmentation fault)."""
     path = expression.cache_path
     _assert_runtime_path(project, path)
-    completion_path = path / ".complete.json"
-    if not completion_path.is_file():
+    completion_bytes = stores.member(path, ".complete.json")
+    if completion_bytes is None:
         raise BackendError(
             "annotation_expression_unavailable",
             f"Expression cache {expression.config.expression_id!r} is missing or incomplete.",
             status_code=404,
         )
-    completion_bytes = completion_path.read_bytes()
     key = (str(path.resolve()), hashlib.sha256(completion_bytes).hexdigest())
     with _EXPRESSION_CACHES_LOCK:
         cache = _EXPRESSION_CACHES.get(key)
@@ -3533,10 +3533,9 @@ def _load_expression_column(
 
 
 def _open_ngff(path: Path):
-    import zarr
 
     try:
-        root = zarr.open_group(str(path), mode="r")
+        root = stores.open_read(path)
         multiscale = root.attrs["multiscales"][0]
         axes = [axis["name"] if isinstance(axis, dict) else axis for axis in multiscale["axes"]]
         datasets = multiscale["datasets"]
@@ -3583,7 +3582,7 @@ def _raster_dimensions(path: Path) -> tuple[int, int, list[list[int]]]:
 def _project_dimensions(project: AnnotationProject) -> tuple[int, int, list[list[int]]]:
     for raster in project.rasters:
         _assert_runtime_path(project, raster.path)
-        if raster.path.is_dir():
+        if stores.available(raster.path):
             return _raster_dimensions(raster.path)
     xmin, ymin, xmax, ymax = project.config.coordinate_extent
     height = max(1, math.ceil(ymax - min(0.0, ymin)))

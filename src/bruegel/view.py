@@ -91,9 +91,13 @@ _CACHES: dict[tuple[str, str], ExpressionCache] = {}
 
 def expression_cache(expression: ResolvedExpression) -> ExpressionCache:
     """An expression layer's cache, read once while it stays the same."""
-    complete = expression.cache_path / ".complete.json"
-    data = complete.read_bytes()
     import hashlib
+
+    from . import _stores as stores
+
+    data = stores.member(expression.cache_path, ".complete.json")
+    if data is None:
+        raise FileNotFoundError(expression.cache_path / ".complete.json")
 
     key = (str(expression.cache_path), hashlib.sha256(data).hexdigest())
     if key not in _CACHES:
@@ -181,11 +185,12 @@ def _with_opacity(layer: Any, opacity: float) -> Any:
 
 
 def _raster(project: AnnotationProject, raster_id: str, region, size) -> Any:
-    import zarr
     from PIL import Image
 
+    from . import _stores as stores
+
     raster = project.raster(raster_id)
-    root = zarr.open_group(str(raster.path), mode="r")
+    root = stores.open_read(raster.path)
     paths = [d["path"] for d in root.attrs["multiscales"][0]["datasets"]]
     full = root[paths[0]].shape
     x0, y0, x1, y1 = region

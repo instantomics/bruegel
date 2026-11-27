@@ -404,11 +404,14 @@ def read_expression_cache(path: str | Path,
     """An expression cache made by ``build_expression_cache``, checked; ``ValueError`` when
     it is not one."""
     import pyarrow.parquet as pq
-    import zarr
+
+    from . import _stores as stores
 
     path = Path(path)
     if completion_bytes is None:
-        completion_bytes = (path / ".complete.json").read_bytes()
+        completion_bytes = stores.member(path, ".complete.json")
+        if completion_bytes is None:
+            raise ValueError(f"{path} has no .complete.json")
     completion = json.loads(completion_bytes)
     if not isinstance(completion, dict) or completion.get("schema_version") != 2:
         raise ValueError("unsupported completion schema")
@@ -424,7 +427,7 @@ def read_expression_cache(path: str | Path,
         or feature_count < 0
     ):
         raise ValueError("invalid completion metadata")
-    root = zarr.open_group(str(path), mode="r")
+    root = stores.open_read(path)
     coordinates = root["coordinates_yx"]
     data = root["data"]
     indices = root["indices"]
@@ -433,7 +436,12 @@ def read_expression_cache(path: str | Path,
         raise ValueError("coordinate dimensions do not match completion metadata")
     if data.shape[0] != indices.shape[0] or indptr.shape[0] != feature_count + 1:
         raise ValueError("CSC array dimensions do not match completion metadata")
-    table = pq.read_table(path / "features.parquet")
+    features = stores.member(path, "features.parquet")
+    if features is None:
+        raise ValueError("no feature table (features.parquet)")
+    import pyarrow as pa
+
+    table = pq.read_table(pa.BufferReader(features))
     required = {"feature_index", "feature_id", "nonzero_count", "positive_q99", "maximum"}
     if not required.issubset(table.column_names) or table.num_rows != feature_count:
         raise ValueError("feature table does not match completion metadata")

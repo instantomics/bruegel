@@ -10,6 +10,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ._stores import is_zip
 from .annotations import AnnotationField
 from .depth import DepthAxis
 
@@ -718,10 +719,14 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
     for raster in rasters:
         if not raster.path.exists() and not raster.path.is_relative_to(output_path):
             raise ManifestError(f"raster {raster.config.raster_id!r} does not exist: {raster.path}")
-        if raster.path.exists() and not raster.path.is_dir():
-            raise ManifestError(f"OME-Zarr raster is not a directory: {raster.path}")
-        if not raster.path.name.endswith(".zarr"):
-            raise ManifestError(f"OME-Zarr raster is not a .zarr directory: {raster.path}")
+        packed = raster.path.name.endswith(".zarr.zip")
+        if raster.path.exists() and not (raster.path.is_file() if packed
+                                         else raster.path.is_dir()):
+            raise ManifestError(f"OME-Zarr raster is not a directory or a .zarr.zip file: "
+                                f"{raster.path}")
+        if not raster.path.name.endswith(".zarr") and not packed:
+            raise ManifestError(f"OME-Zarr raster is not a .zarr directory or a .zarr.zip "
+                                f"file: {raster.path}")
 
     overlays = tuple(
         ResolvedOverlay(
@@ -757,9 +762,13 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
             raise ManifestError(
                 f"expression {expression.config.expression_id!r} cache_path must be below output_path"
             )
-        if expression.cache_path.exists() and not expression.cache_path.is_dir():
+        if expression.cache_path.exists() and not (
+            expression.cache_path.is_file() if is_zip(expression.cache_path)
+            else expression.cache_path.is_dir()
+        ):
             raise ManifestError(
-                f"expression {expression.config.expression_id!r} cache_path must be a directory"
+                f"expression {expression.config.expression_id!r} cache_path must be a directory "
+                "or a .zip file"
             )
 
     groups = tuple(_resolve_group(root, output_path, group) for group in config.groups)

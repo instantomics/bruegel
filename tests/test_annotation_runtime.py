@@ -13,6 +13,7 @@ from bruegel import (
     AnnotationField,
     AnnotationSession,
     PolygonAnnotation,
+    convert_regions_to_ome_ngff,
     convert_tiff_to_ome_ngff,
     read_annotations_geojson,
     validate_annotations_geojson,
@@ -199,3 +200,38 @@ def test_session_defaults_autosave_reload_and_reviewed_export(tmp_path):
         reloaded.update_metadata(reviewed.instance_id, {"source": "other"})
     reloaded.delete(draft.instance_id)
     assert len(read_annotations_geojson(session_path, require_complete=False)) == 1
+
+
+def test_a_pyramid_from_a_reader_of_regions_equals_the_tiffs(tmp_path):
+    """A host's own reader (a CZI scene) makes the same pyramid as the TIFF of its pixels."""
+    y, x = np.indices((35, 33))
+    image = np.stack(((x * 7) % 256, (y * 11) % 256, (x + y * 3) % 256), axis=2).astype(np.uint8)
+    source = tmp_path / "source.btf"
+    tifffile.imwrite(source, image, bigtiff=True, photometric="rgb", tile=(16, 16),
+                     metadata=None)
+    from_tiff = convert_tiff_to_ome_ngff(source, tmp_path / "tiff.zarr", chunk_shape=(7, 9),
+                                         min_level_size=1, compression_level=1)
+    asked = []
+
+    def read(x0, y0, w, h):
+        asked.append((x0, y0, w, h))
+        return image[y0:y0 + h, x0:x0 + w]
+
+    made = convert_regions_to_ome_ngff(read, (35, 33), tmp_path / "regions.zarr",
+                                       name="scene", source={"scene": 1}, chunk_shape=(7, 9),
+                                       min_level_size=1, compression_level=1)
+    a, b = zarr.open_group(str(from_tiff), mode="r"), zarr.open_group(str(made), mode="r")
+    for level in range(7):
+        assert np.array_equal(np.asarray(a[str(level)]), np.asarray(b[str(level)]))
+    assert dict(b.attrs)["bruegel"] == dict(a.attrs)["bruegel"]
+    assert dict(b.attrs)["multiscales"][0]["name"] == "scene"
+    marker = json.loads((made / ".complete.json").read_text())
+    assert marker["source"] == {"scene": 1, "original_shape_yx": [35, 33]}
+    assert max(w for *_, w, _h in asked) <= 9 and max(h for *_, h in asked) <= 7
+    with pytest.raises(FileExistsError):
+        convert_regions_to_ome_ngff(read, (35, 33), made, name="again")
+    grey = convert_regions_to_ome_ngff(lambda x0, y0, w, h: image[y0:y0 + h, x0:x0 + w, 0],
+                                       (35, 33), tmp_path / "grey.zarr", name="grey",
+                                       min_level_size=64)
+    level0 = np.asarray(zarr.open_group(str(grey), mode="r")["0"])
+    assert np.array_equal(level0[1, :35, :33], image[..., 0])

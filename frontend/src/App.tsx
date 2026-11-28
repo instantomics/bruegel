@@ -1616,8 +1616,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setExpandToGapMode(false);
     }
     if (next.length > 0) {
-      setActiveGroupId(next[next.length - 1].groupId);
-      if (!annotationMode) setDrawMode(null);
+      const groupId = next[next.length - 1].groupId;
+      setActiveGroupId(groupId);
+      // Drawing goes on after each new shape (which is selected when it is finished), as it
+      // does for cells; it ends where the selection moves to a group that cannot take it.
+      const spec = project?.groups.find((group) => group.group_id === groupId);
+      if (!annotationMode && drawMode && !(spec?.editable && spec.geometry_types.includes(drawMode))) setDrawMode(null);
     }
   }
 

@@ -106,6 +106,60 @@ export interface TranscriptCertainty {
   misidentified: number | null;
 }
 
+/** A table of a segmentation's cells by type: each cell's type at ``url`` (binary). */
+export interface CellTypesSpec {
+  types_id: string;
+  label: string;
+  url: string;
+  colors: Record<string, string>;
+}
+
+/** A segmentation's cells: outlines on the finest ``outline_levels`` levels, a dot a cell on
+ * the coarser ones (cell_index.py). */
+export interface CellLayerSpec {
+  layer_id: string;
+  label: string;
+  available: boolean;
+  visible: boolean;
+  opacity: number;
+  color: string;
+  fill_opacity: number;
+  tile_url: string;
+  at_url: string;
+  tile_size: number;
+  levels: number;
+  outline_levels: number;
+  cells: number;
+  repaired: number;
+  dropped: number;
+  plane: number | null;
+  types: CellTypesSpec[];
+  color_by: string | null;
+  diagnostics: string[];
+}
+
+/** A table of types as read: the types, how many cells of each, each cell's type by its
+ * number (``none``: no type). */
+export interface CellTypesData {
+  categories: string[];
+  counts: number[];
+  unmatched: number;
+  codes: Uint16Array;
+  none: number;
+}
+
+/** A cell layer as shown now: its colour, what colours it, how filled, the types hidden and
+ * the colours changed, per table of types. */
+export interface CellViewState {
+  color: string;
+  color_by: string | null;
+  fill: number;
+  hidden: Record<string, string[]>;
+  colors: Record<string, Record<string, string>>;
+}
+
+export type CellViewStates = Record<string, CellViewState>;
+
 /** A puncta layer as shown now. */
 export interface TranscriptViewState {
   genes: Array<{ gene: TranscriptLayerGene; color: string; size: number; hidden?: boolean }>;
@@ -417,6 +471,7 @@ export interface ProjectDetail {
   rasters: RasterLayerSpec[];
   /** transcripts as puncta, drawn in the browser */
   transcripts?: TranscriptLayerSpec[];
+  cells?: CellLayerSpec[];
   overlays: OverlayLayerSpec[];
   expressions: ExpressionLayerSpec[];
   /** The layers' order its config gives, top first (raster:, overlay:, expression:, group: keys). */

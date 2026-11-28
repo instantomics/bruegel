@@ -515,7 +515,9 @@ function freehandTracing(freehand: boolean, space: { held: () => boolean }, sket
     },
     drawStarted: () => {
       tracing = last;
-    }
+    },
+    /** Whether the outline drawn last was traced (Freehand, or a Shift-drag), not clicked. */
+    traced: () => tracing
   };
 }
 
@@ -2918,7 +2920,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!spec || !groupIsEditable(groupId) || !source || !spec.geometry_types.includes(drawMode)) return;
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
     const profileOutline = groupId === profileGroupId && olType === "Polygon";
-    const freehand = profileOutline && profileDrawing.freehand;
+    // Freehand traces the outlines of every polygon group, not only a profile's cells.
+    const freehand = olType === "Polygon" && profileDrawing.freehand;
     const space = holdSpaceToPan(map.getTargetElement());
     const shift = trackShift(map.getTargetElement());
     const tracing = freehandTracing(freehand, space, sketchingRef);
@@ -2935,7 +2938,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     draw.on("drawend", (event) => {
       const geometry = event.feature.getGeometry();
       const resolution = map.getView().getResolution();
-      if (profileOutline && geometry instanceof OlPolygon && resolution) {
+      // A profile's outlines are always cleaned up; another group's when they were traced.
+      if ((profileOutline || tracing.traced()) && geometry instanceof OlPolygon && resolution) {
         const { trimWidth, smoothing } = profileDrawingRef.current;
         try {
           const cleaned = cleanDrawnOutline(geometry.getCoordinates()[0], trimWidth * resolution, smoothing * resolution);
@@ -3020,7 +3024,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!polygonCoordinates(subject)) return;
 
     // Areas are traced like new outlines: freehand when that is on, and cleaned up the same way.
-    const freehand = Boolean(profileGroupId) && profileDrawing.freehand;
+    const freehand = profileDrawing.freehand;
     const space = holdSpaceToPan(map.getTargetElement());
     const shift = trackShift(map.getTargetElement());
     const tracing = freehandTracing(freehand, space, sketchingRef);

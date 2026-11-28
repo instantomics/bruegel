@@ -1303,7 +1303,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         mapEditorRef.current?.removeFocusedOverlaps();
         return;
       }
-      if (isProfile && key === "h" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (key === "h" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }));
         return;
@@ -2001,7 +2001,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     : combineWithMode
       ? `Click cells or standalone nuclei to ${combineWithMode === "union" ? "merge each into" : "cut each out of"} the focused cell; Esc when done.`
     : polygonOperation
-      ? isProfile && drawingPreferences.freehand
+      ? drawingPreferences.freehand
         ? `Press and trace the area to ${polygonOperation === "union" ? "add to" : polygonOperation === "difference" ? "cut out of" : "keep of"} the focused annotation; release to finish${polygonOperation === "union" ? ", holding Shift to eat into the shapes underneath" : ""}. Hold Space to pan.`
         : `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish${polygonOperation === "union" ? ", holding Shift to eat into the shapes underneath" : ""}.`
       : fillEmptyRegionType
@@ -2018,7 +2018,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ? drawingPreferences.freehand
                   ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish, holding Shift to eat into the shapes underneath. Hold Space to pan.`
                   : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish, holding Shift to eat into the shapes underneath.`
-                : null;
+                : !isProfile && drawMode === "polygon" && drawingPreferences.freehand
+                  ? "Press and trace the outline; release to finish. Hold Space to pan."
+                  : null;
   const touchScreen = window.matchMedia("(pointer: coarse)").matches;
   const toolHint = touchScreen && activeToolHint
     ? activeToolHint.replaceAll("double-click", "double-tap").replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap")
@@ -2979,6 +2981,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   updateLayer(`group:${activeDocument!.spec.group_id}`, { visible: true });
                 }
               }))} />
+              {activeDocument?.spec.geometry_types.includes("polygon") && activeDocument.spec.editable && (
+                <ToolButton
+                  icon="freehand"
+                  label="Freehand"
+                  shortcut="H"
+                  help="Trace new outlines, and areas to add, cut or intersect, by dragging instead of clicking each point"
+                  active={drawingPreferences.freehand}
+                  aria-pressed={drawingPreferences.freehand}
+                  onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
+                />
+              )}
               <ToolChoice label="Vertices" tools={[
                 {
                   key: "edit",
@@ -3166,7 +3179,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))}
               loading={depthLoading || appliedDepth !== depthPreferences}
             />}
-            {((drawMode === "polygon" && !(isProfile && drawingPreferences.freehand)) || polygonOperation) && !splitNucleusMode && (
+            {((drawMode === "polygon" && !drawingPreferences.freehand) || polygonOperation) && !splitNucleusMode && (
               <div className="map-fab-group touch-only">
                 <button
                   type="button"

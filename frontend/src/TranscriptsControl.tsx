@@ -22,7 +22,7 @@ function percent(share: number): string {
 
 /** A certainty as chosen: how many are likely misidentified and how many it keeps. */
 function certaintyLabel(c: TranscriptCertainty): string {
-  if (c.score === null) return c.misidentified !== null ? `All (≈ ${percent(c.misidentified)} misidentified)` : "All";
+  if (c.score === null) return c.misidentified !== null ? `All · ≈ ${percent(c.misidentified)} misidentified` : "All";
   const kept = `${percent(c.kept)} kept`;
   return c.misidentified !== null ? `≈ ${percent(c.misidentified)} misidentified · ${kept}` : `Score ≥ ${c.score} · ${kept}`;
 }
@@ -49,6 +49,7 @@ export function TranscriptsControl({
     onViewStateChange({ ...viewState, genes: genes.map((g) => (g.gene.index === index ? { ...g, ...change } : g)) });
   const planes = spec.planes ?? [];
   const certainty = spec.certainty ?? [];
+  const chosen = Math.max(0, certainty.findIndex((c) => c.score === (viewState.score_min ?? null)));
   return (
     <div className="transcripts-control">
       <LayerControl
@@ -141,20 +142,27 @@ export function TranscriptsControl({
             </label>
           )}
           {certainty.length > 1 && (
-            <label className="puncta-planes puncta-certainty">
-              <span>Certainty</span>
-              <select
-                value={viewState.score_min === null || viewState.score_min === undefined ? "all" : String(viewState.score_min)}
-                title="Only transcripts the decoder is this sure of; misidentified as estimated from the blank barcodes"
-                onChange={(event) => onViewStateChange({ ...viewState, score_min: event.target.value === "all" ? null : Number(event.target.value) })}
-              >
-                {certainty.map((c) => (
-                  <option key={c.score ?? "all"} value={c.score === null ? "all" : String(c.score)} title={c.score === null ? undefined : `score ≥ ${c.score}`}>
-                    {certaintyLabel(c)}
-                  </option>
+            <div className="puncta-certainty" title="Only transcripts the decoder is surer of; misidentified as estimated from the blank barcodes">
+              <label>
+                <span>Certainty</span>
+                <input
+                  type="range"
+                  min={0}
+                  max={certainty.length - 1}
+                  step={1}
+                  list={`certainty-${spec.layer_id}`}
+                  value={chosen}
+                  aria-valuetext={certaintyLabel(certainty[chosen])}
+                  onChange={(event) => onViewStateChange({ ...viewState, score_min: certainty[Number(event.target.value)]?.score ?? null })}
+                />
+              </label>
+              <datalist id={`certainty-${spec.layer_id}`}>
+                {certainty.map((c, i) => (
+                  <option key={c.score ?? "all"} value={i} />
                 ))}
-              </select>
-            </label>
+              </datalist>
+              <small title={certainty[chosen].score !== null ? `score ≥ ${certainty[chosen].score}` : undefined}>{certaintyLabel(certainty[chosen])}</small>
+            </div>
           )}
           {sampled && (genes.length > 0 || viewState.all.enabled) && (
             <p className="puncta-note">Zoomed out: a sample, the same share of a gene everywhere. Zoom in for every transcript.</p>

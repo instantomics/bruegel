@@ -440,3 +440,86 @@ def cell_types_of(path: str | Path, index: CellIndex, *, column: str,
         while len(_TYPES) > 32:
             _TYPES.popitem(last=False)
     return types
+
+
+@dataclass
+class CellEmbedding:
+    """An embedding of a segmentation's cells (a UMAP): a position each (``xy``, NaN for the
+    cells it leaves out, as a zoom of some cells does), by the cell's number; how many it
+    places and how many rows of its table name no cell of the segmentation."""
+
+    xy: np.ndarray
+    placed: int
+    unmatched: int
+
+    def to_bytes(self, header: dict[str, Any]) -> bytes:
+        """A JSON header (its length first, 4 bytes, little endian; padded to 4 bytes: the
+        cells, how many placed, the positions' extent), then x and y (float32), by the cell's
+        number."""
+        shown = self.xy[~np.isnan(self.xy[:, 0])]
+        extent = ([float(shown[:, 0].min()), float(shown[:, 1].min()),
+                   float(shown[:, 0].max()), float(shown[:, 1].max())] if len(shown) else None)
+        head = json.dumps({**header, "cells": int(len(self.xy)), "placed": self.placed,
+                           "unmatched": self.unmatched, "extent": extent}).encode()
+        head += b" " * (-(len(head) + 4) % 4)
+        return b"".join([len(head).to_bytes(4, "little"), head,
+                         np.ascontiguousarray(self.xy[:, 0], dtype="<f4").tobytes(),
+                         np.ascontiguousarray(self.xy[:, 1], dtype="<f4").tobytes()])
+
+
+def read_embedding(path: str | Path, index: CellIndex, *, x: str = "x", y: str = "y",
+                   id_column: str | None = None) -> CellEmbedding:
+    """An embedding from a table (CSV, TSV or parquet): a column of the cells' ids
+    (``id_column``, else one of ``ID_COLUMNS``, else the first) and their positions."""
+    import pandas as pd
+
+    path = Path(path)
+    if path.suffix.lower() == ".parquet":
+        table = pd.read_parquet(path)
+    else:
+        table = pd.read_csv(path, sep="\t" if path.suffix.lower() in (".tsv", ".tab") else ",")
+    names = [str(c) for c in table.columns]
+    idc = _id_column(names, id_column, path)
+    for c in (x, y):
+        if c not in names:
+            raise ValueError(f"{path.name}: no column {c!r}: it has {', '.join(names)}")
+    number = index.number()
+    found = np.asarray([number.get(str(c), -1) for c in table[idc].tolist()], dtype=np.int64)
+    ok = found >= 0
+    xy = np.full((index.count, 2), np.nan, dtype=np.float32)
+    xy[found[ok], 0] = table[x].to_numpy(dtype=np.float32)[ok]
+    xy[found[ok], 1] = table[y].to_numpy(dtype=np.float32)[ok]
+    return CellEmbedding(xy, int(ok.sum()), int((~ok).sum()))
+
+
+_EMBEDDINGS: OrderedDict[tuple[str, int, int, str, str, str | None, str], CellEmbedding] = \
+    OrderedDict()
+
+
+def embedding_of(path: str | Path, index: CellIndex, *, x: str = "x", y: str = "y",
+                 id_column: str | None = None) -> CellEmbedding:
+    """A table's embedding, read once while the table and the index stay the same."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, x, y, id_column, str(index.folder))
+    with _OPEN_LOCK:
+        got = _EMBEDDINGS.get(key)
+        if got is not None:
+            _EMBEDDINGS.move_to_end(key)
+            return got
+    embedding = read_embedding(p, index, x=x, y=y, id_column=id_column)
+    with _OPEN_LOCK:
+        _EMBEDDINGS[key] = embedding
+        while len(_EMBEDDINGS) > 16:
+            _EMBEDDINGS.popitem(last=False)
+    return embedding
+
+
+def centres_bytes(index: CellIndex) -> bytes:
+    """Each cell's centre (project units) as the browser reads them: a JSON header (its length
+    first, 4 bytes) with how many, then x and y (float32), by the cell's number."""
+    head = json.dumps({"cells": index.count}).encode()
+    head += b" " * (-(len(head) + 4) % 4)
+    return b"".join([len(head).to_bytes(4, "little"), head,
+                     np.ascontiguousarray(index.cx, dtype="<f4").tobytes(),
+                     np.ascontiguousarray(index.cy, dtype="<f4").tobytes()])

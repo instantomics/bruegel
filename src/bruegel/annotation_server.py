@@ -431,6 +431,16 @@ class CellTypesDescriptor(ApiModel):
     colors: dict[str, str] = Field(default_factory=dict)
 
 
+class CellEmbeddingDescriptor(ApiModel):
+    """An embedding of the cells (a UMAP): each cell's position at ``url`` (binary: a JSON
+    header with how many it places and their extent, then x and y as float32, by the cell's
+    number; NaN for the cells it leaves out)."""
+
+    embedding_id: str
+    label: str
+    url: str
+
+
 class CellLayerDescriptor(ApiModel):
     """A segmentation's cells (cell_index.py): the browser asks for a tile's cells, outlines on
     the finest ``outline_levels`` levels and a dot at each cell's centre on the coarser ones,
@@ -461,6 +471,11 @@ class CellLayerDescriptor(ApiModel):
     plane: int | None = None
     types: list[CellTypesDescriptor] = Field(default_factory=list)
     color_by: str | None = None
+    #: its embeddings, shown beside the map
+    embeddings: list[CellEmbeddingDescriptor] = Field(default_factory=list)
+    #: each cell's centre (binary: a JSON header, then x and y as float32, by the cell's
+    #: number): to select cells by drawing around them, and to find one on the map
+    centres_url: str = ""
     diagnostics: list[str] = Field(default_factory=list)
 
 
@@ -2784,6 +2799,50 @@ def create_annotation_app(
                         media_type="application/octet-stream",
                         headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
 
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/embeddings/{embedding_id}.bin")
+    def cell_embedding(project_id: str, layer_id: str, embedding_id: str,
+                       request: Request) -> Response:
+        """Each cell's position in an embedding (a UMAP), by the cell's number."""
+        from .cell_index import embedding_of
+
+        project, layer, index = _cells(project_id, layer_id)
+        config = next((e for e in layer.config.embeddings if e.embedding_id == embedding_id),
+                      None)
+        if config is None:
+            raise BackendError("annotation_cell_embedding_not_found", "Unknown embedding.",
+                               status_code=404)
+        path = layer.embeddings[embedding_id]
+        _assert_runtime_path(project, path)
+        try:
+            st = path.stat()
+            got = embedding_of(path, index, x=config.x, y=config.y, id_column=config.id_column)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_cell_embedding_invalid",
+                               f"The embedding cannot be read: {error}",
+                               status_code=422) from error
+        etag = hashlib.sha256(json.dumps(
+            [str(path), st.st_mtime_ns, st.st_size, str(index.folder),
+             index.about.get("seconds")]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return Response(got.to_bytes({"embedding_id": embedding_id}),
+                        media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/centres.bin")
+    def cell_centres(project_id: str, layer_id: str, request: Request) -> Response:
+        """Each cell's centre, by the cell's number."""
+        from .cell_index import centres_bytes
+
+        _, _, index = _cells(project_id, layer_id)
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("cells"),
+             index.about.get("seconds")]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return Response(centres_bytes(index), media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
     @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/at")
     def cell_at(project_id: str, layer_id: str, x: float, y: float) -> dict[str, Any]:
         """The cell under a point (project units): its id and its type in each table."""
@@ -3519,7 +3578,14 @@ def _cells_descriptor(project: AnnotationProject, layer: Any, api_root: str,
         types=[CellTypesDescriptor(types_id=t.types_id, label=t.label or t.column,
                                    url=f"{base}/types/{t.types_id}.bin{suffix}",
                                    colors=t.colors) for t in config.types],
-        color_by=config.color_by, diagnostics=diagnostics)
+        color_by=config.color_by,
+        embeddings=[CellEmbeddingDescriptor(
+            embedding_id=e.embedding_id, label=e.label or e.embedding_id,
+            url=f"{base}/embeddings/{e.embedding_id}.bin{suffix}") for e in config.embeddings],
+        centres_url=f"{base}/centres.bin{suffix}",
+        diagnostics=diagnostics + [
+            f"embedding {e.embedding_id!r}: no file {layer.embeddings[e.embedding_id].name}"
+            for e in config.embeddings if not layer.embeddings[e.embedding_id].is_file()])
 
 
 def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: str,

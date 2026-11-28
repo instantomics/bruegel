@@ -142,6 +142,8 @@ def _project(tmp_path: Path):
     ci.build_cell_index(tmp_path / "cells.parquet", root / "cells", transform_xy=(2, 2, 0, 0),
                         extent_xy=(SIDE, SIDE))
     (root / "types.csv").write_text("EntityID,leiden\nc-2-0,B\nc-1-0,A\n")
+    # a zoom of two cells, and a row of a cell the segmentation lacks
+    (root / "umap.csv").write_text("cell_id,x,y\nc-2-0,1.5,-2\nc-1-0,3,4\nnope,0,0\n")
     raster = open_group_v2(str(root / "image.zarr"))
     create_array(raster, "0", data=np.zeros((3, 64, 64), dtype=np.uint8), chunks=(3, 64, 64))
     raster.attrs["multiscales"] = [{"version": "0.4", "axes": [
@@ -154,7 +156,8 @@ def _project(tmp_path: Path):
         "cells": [{"layer_id": "vizgen", "label": "Vizgen's cells", "index_path": "cells",
                    "color": "#ff00ff", "color_by": "leiden",
                    "types": [{"types_id": "leiden", "label": "Leiden", "path": "types.csv",
-                              "column": "leiden", "colors": {"A": "#00ff00"}}]}],
+                              "column": "leiden", "colors": {"A": "#00ff00"}}],
+                   "embeddings": [{"embedding_id": "umap", "label": "UMAP", "path": "umap.csv"}]}],
         "layer_order": ["cells:vizgen", "raster:image"],
     }, root)
 
@@ -197,3 +200,22 @@ def test_the_server_describes_and_sends_cells(tmp_path):
     assert got["cell"] == "c-2-0" and got["types"] == {"leiden": "B"}
     assert client.get(layer["at_url"], params={"x": 150, "y": 30}).json() == {"cell": None}
     assert client.get("/api/v1/annotations/p/cells/vizgen/types/nope.bin").status_code == 404
+
+
+def test_an_embedding_and_the_centres_by_the_cells_number(tmp_path):
+    client = _client(_project(tmp_path))
+    layer = client.get("/api/v1/annotations/p").json()["cells"][0]
+    assert [(e["embedding_id"], e["label"]) for e in layer["embeddings"]] == [("umap", "UMAP")]
+    body = client.get(layer["embeddings"][0]["url"]).content
+    head, at = _read(body)
+    assert (head["cells"], head["placed"], head["unmatched"]) == (625, 2, 1)
+    assert head["extent"] == [1.5, -2.0, 3.0, 4.0]
+    xy = np.frombuffer(body, "<f4", 2 * head["cells"], at).reshape(2, -1)
+    index = ci.open_cell_index(tmp_path / "section" / "cells")
+    n = index.number()["c-1-0"]
+    assert xy[:, n].tolist() == [3.0, 4.0] and int(np.isnan(xy[0]).sum()) == 623
+    body = client.get(layer["centres_url"]).content
+    head, at = _read(body)
+    centres = np.frombuffer(body, "<f4", 2 * head["cells"], at).reshape(2, -1)
+    assert centres[:, n].tolist() == index.centres[n].tolist()
+    assert client.get("/api/v1/annotations/p/cells/vizgen/embeddings/nope.bin").status_code == 404

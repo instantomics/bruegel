@@ -2,6 +2,7 @@
 // off), all transcripts at once in one colour, the planes, and, zoomed out, how many of each
 // gene the view shows of how many it holds.
 import { useState } from "react";
+import { DepthControl } from "./DepthControl";
 import { GeneCombobox } from "./geneInput";
 import { LayerControl } from "./layerControls";
 import type { PunctaStatus } from "./PunctaLayer";
@@ -49,6 +50,10 @@ export function TranscriptsControl({
     onViewStateChange({ ...viewState, genes: genes.map((g) => (g.gene.index === index ? { ...g, ...change } : g)) });
   const planes = spec.planes ?? [];
   const certainty = spec.certainty ?? [];
+  // the planes as a range of their positions (all of them when none is chosen)
+  const from = viewState.planes ? planes.indexOf(viewState.planes[0]) : -1;
+  const to = viewState.planes ? planes.indexOf(viewState.planes[1]) : -1;
+  const planeRange = from >= 0 && to >= from ? { start: from, end: to } : { start: 0, end: Math.max(0, planes.length - 1) };
   const chosen = Math.max(0, certainty.findIndex((c) => c.score === (viewState.score_min ?? null)));
   return (
     <div className="transcripts-control">
@@ -112,34 +117,14 @@ export function TranscriptsControl({
             )}
           </label>
           {planes.length > 1 && (
-            <label className="puncta-planes">
-              <span>Planes</span>
-              <select
-                value={viewState.planes ? `${viewState.planes[0]}` : "all"}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  onViewStateChange({ ...viewState, planes: value === "all" ? null : [Number(value), viewState.planes ? Math.max(Number(value), viewState.planes[1]) : Number(value)] });
-                }}
-              >
-                <option value="all">all</option>
-                {planes.map((p) => (
-                  <option key={p} value={p}>
-                    from {p}
-                  </option>
-                ))}
-              </select>
-              {viewState.planes && (
-                <select value={viewState.planes[1]} onChange={(event) => onViewStateChange({ ...viewState, planes: [viewState.planes![0], Number(event.target.value)] })}>
-                  {planes
-                    .filter((p) => p >= viewState.planes![0])
-                    .map((p) => (
-                      <option key={p} value={p}>
-                        to {p}
-                      </option>
-                    ))}
-                </select>
-              )}
-            </label>
+            <div className="puncta-depth">
+              <DepthControl
+                axis={{ positions: planes, unit: "plane", initial: 0, transcript_edges: [] }}
+                label="Planes"
+                value={planeRange}
+                onChange={(range) => onViewStateChange({ ...viewState, planes: range.start === 0 && range.end === planes.length - 1 ? null : [planes[range.start], planes[range.end]] })}
+              />
+            </div>
           )}
           {certainty.length > 1 && (
             <div className="puncta-certainty" title="Only transcripts the decoder is surer of; misidentified as estimated from the blank barcodes">

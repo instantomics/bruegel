@@ -4150,8 +4150,7 @@ code,
   margin: 0;
 }
 
-.puncta-all,
-.puncta-planes {
+.puncta-all {
   display: flex;
   align-items: center;
   gap: 6px;
@@ -4172,8 +4171,34 @@ code,
   color: var(--pt-text-muted, #68717d);
 }
 
-.puncta-planes select {
+.puncta-depth {
+  min-width: 0;
+}
+
+.puncta-depth .depth-control {
+  width: auto;
+  margin: 0;
+  color: inherit;
   font-size: 11px;
+}
+
+.puncta-depth .depth-heading {
+  gap: 2px;
+}
+
+.puncta-depth .depth-heading strong {
+  font-size: 11px;
+  font-weight: normal;
+}
+
+.puncta-depth .depth-heading button {
+  min-height: 22px;
+  padding: 1px 5px;
+}
+
+.puncta-depth .depth-track {
+  height: 30px;
+  margin: 0 8px;
 }
 
 .puncta-certainty {

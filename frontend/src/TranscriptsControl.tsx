@@ -5,7 +5,7 @@ import { useState } from "react";
 import { GeneCombobox } from "./geneInput";
 import { LayerControl } from "./layerControls";
 import type { PunctaStatus } from "./PunctaLayer";
-import type { TranscriptLayerSpec, TranscriptViewState } from "./types";
+import type { TranscriptCertainty, TranscriptLayerSpec, TranscriptViewState } from "./types";
 
 /** Colours of genes added, in turn: distinct on a dark slide. */
 export const PUNCTA_COLORS = ["#ffd23d", "#00e5ff", "#ff4b3d", "#3ddc5f", "#e040fb", "#ff8a3d", "#ffffff", "#7c9cff", "#b4ff3d", "#ff7fbf", "#3dffd2", "#c8a2ff"];
@@ -13,6 +13,18 @@ export const MAX_PUNCTA_GENES = 24;
 
 function count(n: number): string {
   return n.toLocaleString("en-US");
+}
+
+function percent(share: number): string {
+  const p = share * 100;
+  return `${p < 1 ? p.toFixed(1) : p < 10 ? p.toFixed(1).replace(/\.0$/, "") : Math.round(p)}%`;
+}
+
+/** A certainty as chosen: how many are likely misidentified and how many it keeps. */
+function certaintyLabel(c: TranscriptCertainty): string {
+  if (c.score === null) return c.misidentified !== null ? `All (≈ ${percent(c.misidentified)} misidentified)` : "All";
+  const kept = `${percent(c.kept)} kept`;
+  return c.misidentified !== null ? `≈ ${percent(c.misidentified)} misidentified · ${kept}` : `Score ≥ ${c.score} · ${kept}`;
 }
 
 export function TranscriptsControl({
@@ -36,6 +48,7 @@ export function TranscriptsControl({
   const update = (index: number, change: Partial<TranscriptViewState["genes"][number]>) =>
     onViewStateChange({ ...viewState, genes: genes.map((g) => (g.gene.index === index ? { ...g, ...change } : g)) });
   const planes = spec.planes ?? [];
+  const certainty = spec.certainty ?? [];
   return (
     <div className="transcripts-control">
       <LayerControl
@@ -73,7 +86,7 @@ export function TranscriptsControl({
                   <input type="color" value={g.color} aria-label={`Colour of ${g.gene.name}`} onChange={(event) => update(g.gene.index, { color: event.target.value })} />
                   <strong title={`${count(g.gene.total)} transcripts in the section`}>{g.gene.name}</strong>
                   <button type="button" className="expression-gene-range" aria-expanded={open === g.gene.index} title="The dots' size" onClick={() => setOpen(open === g.gene.index ? null : g.gene.index)}>
-                    <span>{sampled && shown && shown[0] < shown[1] ? `${count(shown[0])} of ${count(shown[1])}` : count(shown ? shown[1] : g.gene.total)}</span>
+                    <span>{shown && shown[0] < shown[1] ? `${count(shown[0])} of ${count(shown[1])}` : count(shown ? shown[1] : g.gene.total)}</span>
                   </button>
                   <button type="button" className="expression-gene-remove" aria-label={`Remove ${g.gene.name}`} title={`Remove ${g.gene.name}`} onClick={() => onViewStateChange({ ...viewState, genes: genes.filter((x) => x.gene.index !== g.gene.index) })}>
                     ×
@@ -125,6 +138,22 @@ export function TranscriptsControl({
                     ))}
                 </select>
               )}
+            </label>
+          )}
+          {certainty.length > 1 && (
+            <label className="puncta-planes puncta-certainty">
+              <span>Certainty</span>
+              <select
+                value={viewState.score_min === null || viewState.score_min === undefined ? "all" : String(viewState.score_min)}
+                title="Only transcripts the decoder is this sure of; misidentified as estimated from the blank barcodes"
+                onChange={(event) => onViewStateChange({ ...viewState, score_min: event.target.value === "all" ? null : Number(event.target.value) })}
+              >
+                {certainty.map((c) => (
+                  <option key={c.score ?? "all"} value={c.score === null ? "all" : String(c.score)} title={c.score === null ? undefined : `score ≥ ${c.score}`}>
+                    {certaintyLabel(c)}
+                  </option>
+                ))}
+              </select>
             </label>
           )}
           {sampled && (genes.length > 0 || viewState.all.enabled) && (

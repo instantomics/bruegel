@@ -574,6 +574,7 @@ export function startTranscriptViewState(spec: TranscriptLayerSpec): TranscriptV
     genes: spec.genes.map((g) => ({ gene: g.gene, color: g.color, size: g.size })),
     all: { enabled: false, color: "#d9d9d9", size: 2 },
     planes: null,
+    score_min: null,
     from: JSON.stringify(spec.genes.map((g) => [g.gene.name, g.color, g.size]))
   };
 }
@@ -595,7 +596,9 @@ export function loadTranscriptViewStates(project: ProjectDetail): TranscriptView
       );
       const all = value.all && typeof value.all.enabled === "boolean" && COLOR_PATTERN.test(value.all.color ?? "") ? value.all : start.all;
       const planes = Array.isArray(value.planes) && value.planes.length === 2 ? (value.planes as [number, number]) : null;
-      states[layerId] = { genes, all, planes, from: start.from };
+      const offered = (project.transcripts ?? []).find((spec) => spec.layer_id === layerId)?.certainty ?? [];
+      const score_min = typeof value.score_min === "number" && offered.some((c) => c.score === value.score_min) ? value.score_min : null;
+      states[layerId] = { genes, all, planes, score_min, from: start.from };
     }
   } catch {
     // Browser storage can be unavailable; the project's start genes are used then.

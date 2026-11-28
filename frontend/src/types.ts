@@ -92,8 +92,18 @@ export interface TranscriptLayerSpec {
   z_range: number[];
   gene_cap: number;
   all_cap: number;
+  /** the certainties to choose from, the first all transcripts; empty without scores */
+  certainty?: TranscriptCertainty[];
   genes: Array<{ gene: TranscriptLayerGene; color: string; size: number }>;
   diagnostics: string[];
+}
+
+/** A certainty to choose: transcripts at or above a score (null: all), the share of the genes'
+ * transcripts that keeps, and of those the share likely misidentified (null without blanks). */
+export interface TranscriptCertainty {
+  score: number | null;
+  kept: number;
+  misidentified: number | null;
 }
 
 /** A puncta layer as shown now. */
@@ -101,6 +111,8 @@ export interface TranscriptViewState {
   genes: Array<{ gene: TranscriptLayerGene; color: string; size: number; hidden?: boolean }>;
   all: { enabled: boolean; color: string; size: number };
   planes: [number, number] | null;
+  /** only transcripts at or above this score (certainty); null: all */
+  score_min?: number | null;
   /** the start genes these began as: when the project names others, the layer starts again */
   from?: string;
 }

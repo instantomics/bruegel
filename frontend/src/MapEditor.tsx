@@ -2929,7 +2929,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       layer.setStyle({
         genes: state.genes.filter((g) => !g.hidden).map((g) => ({ index: g.gene.index, color: g.color, size: g.size })),
         all: state.all,
-        planes: state.planes
+        planes: state.planes,
+        scoreMin: state.score_min ?? null
       });
     }
   }, [transcriptViewStates, project]);

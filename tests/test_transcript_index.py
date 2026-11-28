@@ -131,6 +131,54 @@ def test_all_transcripts_zoomed_out_are_a_sample(tmp_path, monkeypatch):
     assert len(ix.tile(0, 0, 0, None).x) == ix.held_in(0, 0, 0)  # every one at level 0
 
 
+def _scored(path: Path) -> pd.DataFrame:
+    """Gene A (10 barcodes' worth: A0..A9) and two blank barcodes; the decoder's score from 0.9
+    to 1. Blanks score low: the stricter the score, the fewer are misidentified."""
+    rng = np.random.default_rng(2)
+    parts = []
+    for i in range(10):
+        parts.append(pd.DataFrame({"gene": f"A{i}", "score": rng.uniform(0.9, 1.0, 1000)}))
+    for i in range(2):
+        parts.append(pd.DataFrame({"gene": f"Blank-{i}", "score": rng.uniform(0.9, 0.95, 50)}))
+    table = pd.concat(parts, ignore_index=True)
+    table["x"] = rng.uniform(0, SIDE, len(table)) / 2
+    table["y"] = rng.uniform(0, SIDE, len(table)) / 2
+    table.to_parquet(path)
+    return table
+
+
+def test_transcripts_at_or_above_a_certainty(tmp_path):
+    table = _scored(tmp_path / "t.parquet")
+    about = ti.build_transcript_index(tmp_path / "t.parquet", tmp_path / "index", x="x", y="y",
+                                      gene="gene", score="score", transform_xy=(2, 2, 0, 0),
+                                      extent_xy=(SIDE, SIDE))
+    ix = ti.TranscriptIndex(tmp_path / "index")
+    # all of them: 50 a blank barcode, 1,000 a gene's: 5% likely misidentified
+    choices = ti.certainty_choices(about)
+    assert choices[0] == {"score": None, "kept": 1.0, "misidentified": pytest.approx(0.05)}
+    assert len(choices) == 1 + len(ti.MISIDENTIFIED) - 1  # 4% down to 0.25%
+    assert all(c["misidentified"] <= t for c, t in zip(choices[1:], ti.MISIDENTIFIED[1:]))
+    assert [c["score"] for c in choices[1:]] == sorted(c["score"] for c in choices[1:])
+    strict = choices[-1]  # the blanks all score below 0.95: about half the genes' are kept
+    assert 0.945 <= strict["score"] <= 0.951 and strict["kept"] == pytest.approx(0.5, abs=0.05)
+    # a tile at full resolution: those at or above the score, counted as shown
+    a0 = ix.find("A0")
+    every = [ix.tile(0, tx, ty, [a0], score=0.97) for ty in range(4) for tx in range(4)]
+    kept = int((table[table.gene == "A0"].score >= 0.97).sum())
+    assert sum(len(p.x) for p in every) == kept
+    assert sum(p.counts[a0][0] for p in every if a0 in p.counts) == kept
+    assert sum(p.counts[a0][1] for p in every if a0 in p.counts) == 1000
+    all_ = ix.tile(2, 0, 0, None, score=0.96)
+    assert all_.shown_of[1] == len(table) and all_.shown_of[0] == len(all_.x) < len(table)
+    # an index without scores offers no choice and ignores one
+    _table(tmp_path / "plain.parquet")
+    plain = ti.build_transcript_index(tmp_path / "plain.parquet", tmp_path / "plain", x="x",
+                                      y="y", gene="gene", transform_xy=(2, 2, 0, 0))
+    assert ti.certainty_choices(plain) == []
+    p = ti.TranscriptIndex(tmp_path / "plain")
+    assert len(p.tile(0, 0, 0, None, score=0.99).x) == p.held_in(0, 0, 0)
+
+
 def _project(tmp_path: Path, genes: list[dict] | None = None):
     _table(tmp_path / "t.parquet")
     root = tmp_path / "section"
@@ -188,6 +236,8 @@ def test_the_server_describes_and_sends_tiles(tmp_path):
     assert head["n"] > 0 and (gene == 1).all() and x.max() < 512
     assert head["counts"]["1"][0] == head["n"]
     assert client.get(f"{url}&genes=x").status_code == 422
+    assert client.get(f"{url}&genes=1&smin=2").status_code == 422
+    assert layer["certainty"] == [] and "-s2" in layer["tile_url"]
     assert client.get(layer["tile_url"].replace("{level}", "9").replace("{x}", "0")
                       .replace("{y}", "0")).status_code == 404
     found = client.get(layer["search_url"], params={"q": "al"}).json()["features"]

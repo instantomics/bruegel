@@ -23,6 +23,8 @@ export interface PunctaStyle {
   all: { enabled: boolean; color: string; size: number };
   /** the planes shown, inclusive; null: all */
   planes: [number, number] | null;
+  /** only transcripts at or above this score (certainty); null: all */
+  scoreMin: number | null;
 }
 
 /** What the view shows now: of each gene, and of all, how many of how many in the tiles drawn. */
@@ -96,7 +98,7 @@ export function readTile(buffer: ArrayBuffer): { header: { n: number; counts: Re
 
 export class PunctaLayer extends Layer {
   private spec: TranscriptLayerSpec;
-  private style: PunctaStyle = { genes: [], all: { enabled: false, color: "#ffffff", size: 2 }, planes: null };
+  private style: PunctaStyle = { genes: [], all: { enabled: false, color: "#ffffff", size: 2 }, planes: null, scoreMin: null };
   private canvas = document.createElement("canvas");
   private gl: WebGLRenderingContext | null;
   private program: WebGLProgram | null = null;
@@ -104,6 +106,7 @@ export class PunctaLayer extends Layer {
   private loading = new Set<string>();
   private failed = new Set<string>();
   private drawn: Array<{ key: string; gene: number | "all" }> = [];
+  private generation = 0;
   private lastLevel = 0;
   private onStatus: (status: PunctaStatus) => void;
   private statusKey = "";
@@ -123,9 +126,9 @@ export class PunctaLayer extends Layer {
   }
 
   setStyle(style: PunctaStyle): void {
-    const planesChanged = JSON.stringify(style.planes) !== JSON.stringify(this.style.planes);
+    const tilesChanged = JSON.stringify(style.planes) !== JSON.stringify(this.style.planes) || style.scoreMin !== this.style.scoreMin;
     this.style = style;
-    if (planesChanged) this.forget();
+    if (tilesChanged) this.forget();
     this.changed();
   }
 
@@ -135,6 +138,7 @@ export class PunctaLayer extends Layer {
   }
 
   private forget(): void {
+    this.generation += 1; // tiles asked for before: dropped when they come
     for (const part of this.parts.values()) if (part.buffer && this.gl) this.gl.deleteBuffer(part.buffer);
     this.parts.clear();
     this.loading.clear();
@@ -183,6 +187,7 @@ export class PunctaLayer extends Layer {
 
   private fetchTile(level: number, tx: number, ty: number, genes: Array<number | "all">): void {
     const keys = genes.map((g) => this.partKey(level, tx, ty, g));
+    const generation = this.generation;
     for (const key of keys) this.loading.add(key);
     const url = new URL(this.spec.tile_url.replace("{level}", String(level)).replace("{x}", String(tx)).replace("{y}", String(ty)), window.location.href);
     const wantAll = genes.includes("all");
@@ -192,12 +197,14 @@ export class PunctaLayer extends Layer {
       url.searchParams.set("zmin", String(this.style.planes[0]));
       url.searchParams.set("zmax", String(this.style.planes[1]));
     }
+    if (this.style.scoreMin !== null) url.searchParams.set("smin", String(this.style.scoreMin));
     fetch(url, { headers: { Accept: "application/octet-stream" } })
       .then((response) => {
         if (!response.ok) throw new Error(`transcripts ${response.status}`);
         return response.arrayBuffer();
       })
       .then((buffer) => {
+        if (generation !== this.generation) return;
         const tile = readTile(buffer);
         if (wantAll) {
           this.parts.set(this.partKey(level, tx, ty, "all"), { x: tile.x, y: tile.y, z: tile.z, gene: tile.gene, buffer: null, shown: tile.header.shown_of[0], total: tile.header.shown_of[1] });
@@ -213,9 +220,10 @@ export class PunctaLayer extends Layer {
         }
       })
       .catch(() => {
-        for (const key of keys) this.failed.add(key);
+        if (generation === this.generation) for (const key of keys) this.failed.add(key);
       })
       .finally(() => {
+        if (generation !== this.generation) return;
         for (const key of keys) this.loading.delete(key);
         this.changed();
       });

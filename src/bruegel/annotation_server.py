@@ -420,6 +420,16 @@ class TranscriptStartGene(ApiModel):
     size: float
 
 
+class TranscriptCertainty(ApiModel):
+    """A certainty to choose: transcripts at or above ``score`` (None: all of them), the share
+    of the genes' transcripts that keeps, and the share of those likely misidentified (from the
+    blank barcodes; None without them)."""
+
+    score: float | None = None
+    kept: float = 1.0
+    misidentified: float | None = None
+
+
 class TranscriptLayerDescriptor(ApiModel):
     """Transcripts as puncta (transcript_index.py): the browser asks for a tile's transcripts
     of the genes shown and draws each a dot."""
@@ -429,7 +439,7 @@ class TranscriptLayerDescriptor(ApiModel):
     available: bool
     visible: bool
     opacity: float
-    #: {level}/{x}/{y}: then ?genes=<i,j,...> (or all=1), and zmin, zmax; little-endian
+    #: {level}/{x}/{y}: then ?genes=<i,j,...> (or all=1), and zmin, zmax, smin; little-endian
     #: binary: a JSON header's length (4 bytes), the header, x, y, z (float32), gene (uint16)
     tile_url: str = ""
     #: genes by name: ?q=<start of a name>
@@ -449,6 +459,8 @@ class TranscriptLayerDescriptor(ApiModel):
     #: zoomed out: at most this many of a gene a tile; of all transcripts
     gene_cap: int = 0
     all_cap: int = 0
+    #: the certainties to choose from (smin), the first all transcripts; empty without scores
+    certainty: list[TranscriptCertainty] = Field(default_factory=list)
     genes: list[TranscriptStartGene] = Field(default_factory=list)
     diagnostics: list[str] = Field(default_factory=list)
 
@@ -2667,10 +2679,14 @@ def create_annotation_app(
         all: bool = Query(default=False, description="all transcripts (sampled when zoomed "
                           "out), whatever their gene"),
         zmin: float | None = None, zmax: float | None = None,
+        smin: float | None = Query(default=None, ge=0, le=1, description="only transcripts "
+                                   "at or above this score (certainty)"),
     ) -> Response:
         """A tile's transcripts: every one at level 0, zoomed out a share of each gene, the
         same in every tile of the level (about gene_cap of a gene in its densest tile; of all
         every n-th, about all_cap in the densest), each with its gene and plane."""
+        from .transcript_index import SAMPLING
+
         index = _transcripts(project_id, layer_id)
         if not 0 <= level < index.levels:
             raise BackendError("annotation_transcripts_level", "No such level.",
@@ -2688,10 +2704,11 @@ def create_annotation_app(
             if zmin is not None or zmax is not None else None
         etag = hashlib.sha256(json.dumps(
             [str(index.folder), index.about.get("transcripts"), index.about.get("seconds"),
-             level, x, y, wanted, zrange is not None and list(zrange)]).encode()).hexdigest()[:32]
+             level, x, y, wanted, zrange is not None and list(zrange), smin,
+             SAMPLING]).encode()).hexdigest()[:32]
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-        points = index.tile(level, x, y, wanted, zrange)
+        points = index.tile(level, x, y, wanted, zrange, smin)
         body = points.to_bytes({"level": level, "tile": [x, y]})
         return Response(body, media_type="application/octet-stream",
                         headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
@@ -3338,7 +3355,7 @@ def _describe_project(
 
 def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: str,
                             query_suffix: str) -> TranscriptLayerDescriptor:
-    from .transcript_index import ALL_CAP, GENE_CAP, open_index
+    from .transcript_index import ALL_CAP, GENE_CAP, SAMPLING, certainty_choices, open_index
 
     _assert_runtime_path(project, layer.index_path)
     config = layer.config
@@ -3350,7 +3367,7 @@ def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: st
                                          available=False, visible=config.visible,
                                          opacity=config.opacity, diagnostics=[str(error)])
     about = index.about
-    version = f"v={about.get('transcripts')}-{int(about.get('seconds') or 0)}"
+    version = f"v={about.get('transcripts')}-{int(about.get('seconds') or 0)}-s{SAMPLING}"
     suffix = f"{query_suffix}{'&' if query_suffix else '?'}{version}"
     start = []
     missing = []
@@ -3374,6 +3391,7 @@ def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: st
         transcripts=int(about["transcripts"]), genes_count=int(about["genes"]),
         planes=about.get("planes"), z_range=list(about.get("z") or []),
         gene_cap=GENE_CAP, all_cap=ALL_CAP,
+        certainty=[TranscriptCertainty(**c) for c in certainty_choices(about)],
         genes=start,
         diagnostics=[f"no gene {name!r} in this layer" for name in missing])
 

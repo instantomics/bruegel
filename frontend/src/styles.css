@@ -4176,6 +4176,11 @@ code,
   font-size: 11px;
 }
 
+.puncta-certainty select {
+  flex: 1;
+  min-width: 0;
+}
+
 .puncta-note {
   margin: 0;
   color: var(--pt-text-muted, #68717d);

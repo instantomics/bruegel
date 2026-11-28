@@ -507,6 +507,37 @@ function holdSpaceToPan(target: HTMLElement): { held: () => boolean; dispose: ()
  * Whether Shift is held, read from keys and from every pointer event before the map sees it, so it
  * is right at the moment an outline is finished. While held, the target is marked for the eat cursor.
  */
+/** Whether Shift and Alt are held, while a tool needs to know (the cell lasso: add, take out). */
+function trackModifiers(): { shift: () => boolean; alt: () => boolean; dispose: () => void } {
+  let shift = false;
+  let alt = false;
+  const update = (event: KeyboardEvent | PointerEvent) => {
+    shift = event.shiftKey;
+    alt = event.altKey;
+  };
+  const release = () => {
+    shift = false;
+    alt = false;
+  };
+  const events = ["keydown", "keyup", "pointerdown", "pointermove", "pointerup"] as const;
+  for (const type of events) window.addEventListener(type, update, true);
+  window.addEventListener("blur", release);
+  return {
+    shift: () => shift,
+    alt: () => alt,
+    dispose: () => {
+      for (const type of events) window.removeEventListener(type, update, true);
+      window.removeEventListener("blur", release);
+    }
+  };
+}
+
+/** The outline being drawn around cells: as the embedding's lasso, dashed light blue. */
+const LASSO_STYLE = new Style({
+  stroke: new Stroke({ color: "#8ab4ff", width: 1.5, lineDash: [5, 4] }),
+  fill: new Fill({ color: "rgba(138, 180, 255, 0.12)" })
+});
+
 function trackShift(target: HTMLElement): { held: () => boolean; dispose: () => void } {
   let held = false;
   const update = (event: KeyboardEvent | PointerEvent) => {
@@ -3073,8 +3104,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const layer = layersRef.current.get(`cells:${spec.layer_id}`);
     return spec.available && layer instanceof CellsLayer && layer.getVisible() && cellCentres[spec.layer_id];
   });
-  const cellHandlersRef = useRef({ onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking });
-  cellHandlersRef.current = { onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking };
+  const cellHandlersRef = useRef({ onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking, cellCentres });
+  cellHandlersRef.current = { onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking, cellCentres };
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -3116,27 +3147,32 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       unByKey(click);
     };
   }, [project, cellCentres]);
+  // the lasso stays while it is on: made again mid-drag (each render, when it followed the
+  // centres), it lost the outline being drawn and only clicks chose cells
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !cellLasso) return;
-    const draw = new Draw({ type: "Polygon", freehand: true });
-    const shift = trackShift(map.getTargetElement());
+    const draw = new Draw({ type: "Polygon", freehand: true, style: LASSO_STYLE });
+    const keys = trackModifiers();
     draw.on("drawend", (event) => {
       const geometry = event.feature.getGeometry();
       if (!(geometry instanceof OlPolygon)) return;
       const outline = geometry.getCoordinates()[0].map(([x, y]) => [x, -y] as [number, number]);
       const h = cellHandlersRef.current;
+      const how = keys.alt() ? "remove" : keys.shift() ? "add" : "replace";
       for (const spec of h.shownCellLayers()) {
-        const inside = h.gridOf(cellCentres[spec.layer_id]!).inside(outline);
-        h.onCellChoose?.(spec.layer_id, inside, shift.held() ? "add" : "replace");
+        const inside = h.gridOf(h.cellCentres[spec.layer_id]!).inside(outline);
+        h.onCellChoose?.(spec.layer_id, inside, how);
       }
     });
     map.addInteraction(draw);
+    map.getTargetElement().classList.add("cell-lasso");
     return () => {
       map.removeInteraction(draw);
-      shift.dispose();
+      map.getTargetElement().classList.remove("cell-lasso");
+      keys.dispose();
     };
-  }, [cellLasso, cellCentres]);
+  }, [cellLasso]);
 
   // the map follows its frame's size (an embedding opened beside it takes room)
   useEffect(() => {

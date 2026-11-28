@@ -1177,8 +1177,64 @@
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
-  cursor: crosshair;
+  cursor: grab;
   touch-action: none;
+}
+
+.embedding-plot.is-lasso,
+.cell-lasso,
+.cell-lasso .ol-viewport {
+  cursor: crosshair;
+}
+
+/* Move | Lasso: what dragging does, here and on the map */
+.embedding-tools {
+  display: inline-flex;
+}
+
+.embedding-head .embedding-tools button {
+  border-radius: 0;
+}
+
+.embedding-head .embedding-tools button:first-child {
+  border-radius: 7px 0 0 7px;
+}
+
+.embedding-head .embedding-tools button:last-child {
+  margin-left: -1px;
+  border-radius: 0 7px 7px 0;
+}
+
+.embedding-tools .tool-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.embedding-head .embedding-tools button[aria-pressed="true"] {
+  color: var(--studio-ink-on-accent, #0b1020);
+  background: var(--pt-accent);
+}
+
+/* a segmentation's row: how many of its cells are chosen */
+.cells-chosen {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  color: var(--pt-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cells-chosen button {
+  padding: 2px 8px;
+  color: var(--pt-text);
+  background: none;
+  border: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 400;
+  cursor: pointer;
 }
 
 .embedding-plot canvas {

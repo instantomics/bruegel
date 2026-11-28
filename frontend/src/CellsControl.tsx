@@ -39,7 +39,9 @@ export function CellsControl({
   onViewStateChange,
   embeddingOpen = false,
   onEmbedding,
-  gene = null
+  gene = null,
+  chosen = 0,
+  onClearChosen
 }: {
   spec: CellLayerSpec;
   setting?: { visible: boolean; opacity: number };
@@ -53,6 +55,9 @@ export function CellsControl({
   onEmbedding?: () => void;
   /** the gene colouring the cells, once read */
   gene?: CellGeneData | null;
+  /** how many of its cells are chosen (on the map or in the embedding); chooses none */
+  chosen?: number;
+  onClearChosen?: () => void;
 }) {
   const byGene = typeof viewState.gene === "string";
   const by = byGene ? null : viewState.color_by;
@@ -83,6 +88,16 @@ export function CellsControl({
               <i className="bi bi-diagram-3" aria-hidden="true" />
               {spec.embeddings.map((e) => e.label).join(", ")}
             </button>
+          )}
+          {chosen > 0 && (
+            <div className="cells-chosen">
+              <span>{count(chosen)} chosen</span>
+              {onClearChosen && (
+                <button type="button" title="Choose none (Esc)" onClick={onClearChosen}>
+                  Clear
+                </button>
+              )}
+            </div>
           )}
           {spec.types.length > 0 && (
             <div className="cells-by" role="group" aria-label={`Colour ${spec.label} by`}>

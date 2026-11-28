@@ -1,11 +1,12 @@
 // A segmentation's cells in an embedding (a UMAP, of all cells or a zoom of some), beside the
 // map and linked to it: a dot a cell in the colours the map gives it; the cell pointed at here
 // is marked on the map and the one pointed at on the map here; cells chosen in either (a
-// click, or drawing around them with Shift held) are chosen in both. Drawn with WebGL: a few
-// hundred thousand dots pan and zoom at once.
+// click, or the lasso: drawing around them, the map's tool too; Shift-drag draws one without
+// it) are chosen in both. Drawn with WebGL: a few hundred thousand dots pan and zoom at once.
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { PointGrid } from "./cellLinks";
+import { ToolIcon } from "./workbenchWidgets";
 import type { CellEmbeddingSpec, CellPoints } from "./types";
 
 const VERTEX = `
@@ -54,6 +55,8 @@ export function EmbeddingPanel({
   onChoose,
   onClear,
   onLocate,
+  lasso = false,
+  onLasso,
   onClose
 }: {
   /** the segmentation's name */
@@ -77,6 +80,10 @@ export function EmbeddingPanel({
   onClear: () => void;
   /** show these cells on the map */
   onLocate: (cells: number[] | null) => void;
+  /** whether the lasso is on (dragging draws around cells instead of moving), here and on
+   * the map; turns it on or off */
+  lasso?: boolean;
+  onLasso?: (on: boolean) => void;
   onClose: () => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -86,7 +93,9 @@ export function EmbeddingPanel({
   const [size, setSize] = useState<[number, number]>([0, 0]);
   const [tip, setTip] = useState<{ x: number; y: number; text: string } | null>(null);
   const drag = useRef<{ x: number; y: number; view: View; moved: boolean } | null>(null);
-  const lasso = useRef<Array<[number, number]> | null>(null);
+  // the outline being drawn (embedding units), and where it began (panel pixels)
+  const outlineRef = useRef<Array<[number, number]> | null>(null);
+  const downAt = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const grid = useMemo(() => (points?.placed ? new PointGrid(points) : null), [points]);
 
   // the whole embedding in view, when it changes or the panel first has a size
@@ -204,7 +213,7 @@ export function EmbeddingPanel({
       ctx.arc(x, y, 7, 0, 2 * Math.PI);
       ctx.stroke();
     }
-    const outline = lasso.current;
+    const outline = outlineRef.current;
     if (outline && outline.length > 1) {
       ctx.strokeStyle = "#8ab4ff";
       ctx.setLineDash([5, 4]);
@@ -216,6 +225,8 @@ export function EmbeddingPanel({
         else ctx.moveTo(sx, sy);
       });
       ctx.closePath();
+      ctx.fillStyle = "rgba(138, 180, 255, 0.12)";
+      ctx.fill();
       ctx.stroke();
     }
   };
@@ -249,6 +260,16 @@ export function EmbeddingPanel({
         )}
         {points && <small>{points.placed.toLocaleString("en-US")} cells</small>}
         <span className="embedding-spacer" />
+        {onLasso && (
+          <div className="embedding-tools" role="group" aria-label="Dragging">
+            <button type="button" aria-pressed={!lasso} aria-label="Move" title="Move: drag to move the embedding (Shift-drag still draws around cells)" onClick={() => onLasso(false)}>
+              <i className="bi bi-arrows-move" aria-hidden="true" />
+            </button>
+            <button type="button" aria-pressed={lasso} title="Lasso (R): draw around cells to choose them, here and on the map; Shift adds them to those chosen, Alt takes them out" onClick={() => onLasso(!lasso)}>
+              <ToolIcon name="lasso" /> Lasso
+            </button>
+          </div>
+        )}
         {chosenCount > 0 && (
           <>
             <span className="embedding-chosen">{chosenCount.toLocaleString("en-US")} chosen</span>
@@ -260,7 +281,7 @@ export function EmbeddingPanel({
             </button>
           </>
         )}
-        <span className="embedding-hint" title="Shift-drag around cells to choose them (with Alt: take them out); Ctrl-click adds one; a double-click finds it on the map">
+        <span className="embedding-hint" title="Lasso, or Shift-drag: draw around cells to choose them (Shift adds them to those chosen, Alt takes them out); a click chooses one, Ctrl-click adds it; a double-click finds it on the map; the wheel zooms">
           <i className="bi bi-question-circle" aria-hidden="true" />
         </span>
         <button type="button" title="The whole embedding" aria-label="The whole embedding" onClick={fit}>
@@ -271,20 +292,23 @@ export function EmbeddingPanel({
         </button>
       </header>
       <div
-        className="embedding-plot"
+        className={`embedding-plot${lasso ? " is-lasso" : ""}`}
         onPointerDown={(event) => {
           const [px, py] = local(event);
           (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);
-          if (event.shiftKey && view) {
-            lasso.current = [toEmbedding(px, py)];
+          if ((lasso || event.shiftKey) && view) {
+            outlineRef.current = [toEmbedding(px, py)];
+            downAt.current = { x: px, y: py, moved: false };
             return;
           }
           if (view) drag.current = { x: px, y: py, view, moved: false };
         }}
         onPointerMove={(event) => {
           const [px, py] = local(event);
-          if (lasso.current) {
-            lasso.current.push(toEmbedding(px, py));
+          if (outlineRef.current) {
+            const at = downAt.current;
+            if (at && Math.abs(px - at.x) + Math.abs(py - at.y) > 3) at.moved = true;
+            outlineRef.current.push(toEmbedding(px, py));
             sketch();
             return;
           }
@@ -302,13 +326,26 @@ export function EmbeddingPanel({
           setTip(n === null ? null : { x: px, y: py, text: describe(n) });
         }}
         onPointerUp={(event) => {
-          const outline = lasso.current;
-          lasso.current = null;
+          const outline = outlineRef.current;
+          outlineRef.current = null;
           const d = drag.current;
           drag.current = null;
           if (outline) {
             sketch();
-            if (outline.length > 2 && grid) onChoose(grid.inside(outline), event.altKey ? "remove" : "add");
+            const [px, py] = local(event);
+            const moved = downAt.current?.moved ?? false;
+            downAt.current = null;
+            if (!moved) {
+              // a click, not an outline: the cell under it
+              const n = pointAt(px, py);
+              if (n === null) {
+                if (!event.shiftKey && !event.altKey) onClear();
+              } else onChoose([n], event.altKey ? "remove" : event.ctrlKey || event.metaKey || event.shiftKey ? "add" : "replace");
+              return;
+            }
+            // with the lasso on, a new outline is what is chosen; Shift adds, Alt takes out
+            const how = event.altKey ? "remove" : event.shiftKey || !lasso ? "add" : "replace";
+            if (outline.length > 2 && grid) onChoose(grid.inside(outline), how);
             return;
           }
           if (d && !d.moved) {
@@ -324,7 +361,7 @@ export function EmbeddingPanel({
           if (n !== null) onLocate([n]);
         }}
         onPointerLeave={() => {
-          if (drag.current || lasso.current) return;
+          if (drag.current || outlineRef.current) return;
           onHover(null);
           setTip(null);
         }}

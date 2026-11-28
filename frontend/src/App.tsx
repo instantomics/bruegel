@@ -169,7 +169,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [hoverCell, setHoverCell] = useState<{ layerId: string; n: number } | null>(null);
   const [embeddingOpen, setEmbeddingOpen] = useState<{ layerId: string; embeddingId: string } | null>(null);
   const [cellPoints, setCellPoints] = useState<Record<string, CellPoints | null>>({});
+  // one tool to draw around cells, on the map and in the embedding beside it
   const [cellLassoMode, setCellLassoMode] = useState(false);
+  // each segmentation's centres, the same object while they are (the map's lasso and
+  // pointing follow it: a new one each render rebuilt them, and lost a lasso being drawn)
+  const cellCentres = useMemo(
+    () => Object.fromEntries((project?.cells ?? []).map((c) => [c.layer_id, cellPoints[c.layer_id] ?? null])),
+    [project, cellPoints]
+  );
   // a gene's count in each cell, as read (by layer/gene)
   const [cellGenes, setCellGenes] = useState<Record<string, CellGeneData | null>>({});
   const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
@@ -2450,6 +2457,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           onLayerChange={(change) => updateLayer(`cells:${spec.layer_id}`, change)}
           onViewStateChange={(next) => setCellViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
           embeddingOpen={embeddingOpen?.layerId === spec.layer_id}
+          chosen={cellSelection?.layerId === spec.layer_id ? cellSelection.count : 0}
+          onClearChosen={() => setCellSelection(null)}
           gene={state.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] ?? null : null}
           onEmbedding={spec.embeddings.length ? () => setEmbeddingOpen(embeddingOpen?.layerId === spec.layer_id ? null : { layerId: spec.layer_id, embeddingId: spec.embeddings[0].embedding_id }) : undefined}
         />
@@ -2768,7 +2777,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     icon="lasso"
                     label="Choose cells"
                     shortcut="R"
-                    help="Draw around cells to choose them (Shift: add to those chosen); a click chooses one"
+                    help="Draw around cells to choose them, here and in their embedding (Shift: add to those chosen; Alt: take them out); a click chooses one"
                     active={cellLassoMode}
                     aria-pressed={cellLassoMode}
                     onClick={() => setCellLassoMode(!cellLassoMode)}
@@ -3345,7 +3354,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               cellSelection={cellSelection}
               cellGenes={cellGenes}
               hoverCell={hoverCell}
-              cellCentres={Object.fromEntries((project.cells ?? []).map((c) => [c.layer_id, cellPoints[c.layer_id] ?? null]))}
+              cellCentres={cellCentres}
               cellPicking={workingMode === "exploration"}
               cellLasso={cellLassoMode && workingMode === "exploration"}
               onCellHover={(layerId, n) => setHoverCell((current) => n === null ? (current?.layerId === layerId ? null : current) : { layerId, n })}
@@ -3855,6 +3864,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onChoose={(cells, how) => chooseCells(spec.layer_id, cells, how)}
               onClear={() => setCellSelection(null)}
               onLocate={(cells) => locateCells(spec.layer_id, cells)}
+              lasso={cellLassoMode}
+              onLasso={setCellLassoMode}
               onClose={() => setEmbeddingOpen(null)}
             />
           );

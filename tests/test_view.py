@@ -131,3 +131,53 @@ def test_plot_draws_the_same_in_matplotlib_with_a_legend_of_the_genes(tmp_path: 
     ax = view.plot(project, region=(0, 0, 32, 32), size=200)
     assert ax.get_xlim() == (0, 32) and ax.get_ylim() == (32, 0)
     assert [t.get_text() for t in ax.get_legend().get_texts()] == ["Alpha"]
+
+
+def _cells_project(tmp_path: Path, **cells):
+    """The 64 x 64 project with a segmentation: a 4 x 4 grid of 10 px square cells (every
+    16 px, from 3), the left half of type A, the right of B."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    import shapely
+
+    from bruegel import cell_index as ci
+
+    rows, types = [], []
+    for gy in range(4):
+        for gx in range(4):
+            x, y = gx * 16 + 3, gy * 16 + 3
+            rows.append({"cell_id": f"c{gx}{gy}",
+                         "geometry": shapely.to_wkb(shapely.box(x, y, x + 10, y + 10))})
+            types.append({"cell_id": f"c{gx}{gy}", "kind": "A" if gx < 2 else "B"})
+    root = tmp_path / "section"
+    project = _project(tmp_path)  # makes the folder
+    pq.write_table(pa.Table.from_pylist(rows), str(tmp_path / "cells.parquet"))
+    ci.build_cell_index(tmp_path / "cells.parquet", root / "cells", extent_xy=(SIDE, SIDE))
+    pd.DataFrame(types).to_csv(root / "types.csv", index=False)
+    layer = {"layer_id": "seg", "label": "Cells", "index_path": "cells", "color": "#00ff00",
+             "types": [{"types_id": "kind", "path": "types.csv", "column": "kind",
+                        "colors": {"A": "#ff0000"}}], **cells}
+    config = json.loads(json.dumps(project.config.model_dump(mode="json")))
+    config["cells"] = [layer]
+    return project_from_config(config, root)
+
+
+def test_cells_outlined_where_they_have_room_else_a_dot_each(tmp_path: Path) -> None:
+    project = _cells_project(tmp_path)
+    assert "cells:seg" in view.layer_order(project)
+    near = view.render(project, region=(0, 0, 32, 32), size=320, show=["cells:seg"])
+    assert tuple(_pixel(near, 3.05, 8)[:3]) == (0, 255, 0)  # its outline, in its colour
+    assert tuple(_pixel(near, 8, 8)[:3]) == (255, 255, 255)  # not filled: no types colour it
+    assert tuple(_pixel(near, 1, 1)[:3]) == (255, 255, 255)  # between cells: nothing
+    far = view.render(project, size=24, show=["cells:seg"])  # 16 cells, 576 pixels: dots
+    assert tuple(_pixel(far, 8, 8)[:3]) == (0, 255, 0)  # a dot on the centre
+    assert tuple(_pixel(far, 1, 1)[:3]) == (255, 255, 255)
+
+
+def test_cells_coloured_and_filled_by_the_types_the_layer_opens_with(tmp_path: Path) -> None:
+    project = _cells_project(tmp_path, color_by="kind", fill_opacity=0.5)
+    picture = view.render(project, size=640, show=["cells:seg"])
+    a, b = _pixel(picture, 8, 8), _pixel(picture, 56, 8)
+    assert a[0] > 240 and 100 < a[1] < 160  # A: its own colour (red), half filled over white
+    assert tuple(_pixel(picture, 3.05, 8)[:3]) == (255, 0, 0)  # and outlined in it
+    assert b[0] > 240 and 120 < b[2] < 150  # B: the palette's second colour (orange), half

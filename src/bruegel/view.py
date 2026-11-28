@@ -3,7 +3,7 @@
 for a script (``plot``), so a figure, a view and the viewer show the same thing.
 
 Layers are named by key, as the viewer's layer list has them: ``raster:<id>``,
-``expression:<id>``, ``overlay:<id>``, ``group:<id>``. Their order is the project's
+``expression:<id>``, ``overlay:<id>``, ``group:<id>``, ``transcripts:<id>``, ``cells:<id>``. Their order is the project's
 ``layer_order`` (top first), else the viewer's default (overlays, groups, gene expression,
 images); those drawn are the visible ones unless ``show`` names others. Each is drawn with
 its config's opacity over a white backdrop:
@@ -17,7 +17,10 @@ its config's opacity over a white backdrop:
   it is not drawn (as in the viewer). Categorical
   and transcript overlays are not drawn here yet (``Picture.skipped``);
 - a group's shapes (``shapes`` given, else its reviewed file, else its first file):
-  outlined in its colour, filled lightly.
+  outlined in its colour, filled lightly;
+- a segmentation's cells: their outlines where the picture gives a cell room for one
+  (``CELL_ROOM`` pixels), else a dot each, as the viewer zoomed out; in the layer's colour,
+  or by the types it opens coloured by (``color_by``), filled as the viewer fills them.
 
 numpy, PIL, zarr and pyarrow only; matplotlib for ``plot``.
 """
@@ -37,6 +40,16 @@ from .expression_cache import ExpressionCache, read_expression_cache
 
 GROUP_COLOR = "#f2c744"
 WHITE = (255, 255, 255, 255)
+#: cell types' colours in turn, and a cell of no type: the viewer's (CellsControl.tsx)
+TYPE_COLORS = (
+    "#4e79ff", "#ff7f0e", "#2ca02c", "#e5484d", "#a970ff", "#8c564b", "#ff6ad5", "#9ca3af",
+    "#d8d824", "#17becf", "#ffbb78", "#98df8a", "#ff9896", "#c5b0d5", "#c49c94", "#f7b6d2",
+    "#dbdb8d", "#9edae5", "#1f9e89", "#b5651d",
+)
+NO_TYPE_COLOR = "#6b7280"
+#: the picture's pixels a cell needs (on average, in the region) for its outline to be
+#: drawn; with less, a dot each
+CELL_ROOM = 150
 
 
 @dataclass
@@ -59,6 +72,7 @@ def layer_order(project: AnnotationProject) -> list[str]:
         *(f"overlay:{o.config.overlay_id}" for o in project.overlays),
         *(f"group:{g.config.group_id}" for g in groups),
         *(f"transcripts:{t.config.layer_id}" for t in getattr(project, "transcripts", ())),
+        *(f"cells:{c.config.layer_id}" for c in getattr(project, "cells", ())),
         *(f"expression:{e.config.expression_id}" for e in project.expressions),
         *(f"raster:{r.config.raster_id}" for r in project.rasters),
     ]
@@ -70,7 +84,7 @@ def _config(project: AnnotationProject, key: str) -> Any:
     kind, _, ident = key.partition(":")
     found = {"raster": project.raster, "overlay": project.overlay,
              "expression": project.expression, "group": project.group,
-             "transcripts": project.transcript_layer}.get(kind)
+             "transcripts": project.transcript_layer, "cells": project.cell_layer}.get(kind)
     if found is None:
         raise KeyError(key)
     return found(ident)
@@ -363,6 +377,8 @@ def render(
             if not genes:
                 continue
             layer = _puncta(project, ident, region, out, genes)
+        elif kind == "cells":
+            layer = _cells(project, ident, region, out)
         elif kind == "overlay":
             if config.category_column is not None or config.semantic_type is not None:
                 picture.skipped[key] = "categorical and transcript overlays are not drawn here"
@@ -432,6 +448,69 @@ def _puncta(project: AnnotationProject, layer_id: str, region, size,
             keep = (px >= -r) & (px <= width + r) & (py >= -r) & (py <= height + r)
             for cx, cy in zip(px[keep].tolist(), py[keep].tolist(), strict=True):
                 draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+    return image
+
+
+def _cell_colors(project: AnnotationProject, layer_id: str, index: Any
+                 ) -> tuple[np.ndarray, bool]:
+    """Each cell's colour (RGB, by its number) and whether its types give it: by the types
+    the layer opens coloured by, else all in the layer's colour."""
+    from .cell_index import NO_TYPE, cell_types_of
+
+    layer = project.cell_layer(layer_id)
+    config = layer.config
+    by = next((t for t in config.types if t.types_id == config.color_by), None)
+    if by is None or by.types_id not in layer.types:
+        return np.tile(np.array(drawing.hex_rgb(config.color), np.uint8), (index.count, 1)), False
+    types = cell_types_of(layer.types[by.types_id], index, column=by.column,
+                          id_column=by.id_column)
+    table = np.array([drawing.hex_rgb(by.colors.get(name) or TYPE_COLORS[i % len(TYPE_COLORS)])
+                      for i, name in enumerate(types.categories)]
+                     + [drawing.hex_rgb(NO_TYPE_COLOR)], np.uint8)
+    codes = np.where(types.codes == NO_TYPE, len(types.categories), types.codes)
+    return table[codes], True
+
+
+def _cells(project: AnnotationProject, layer_id: str, region, size) -> Any:
+    """A segmentation's cells in the region: outlines where a cell has ``CELL_ROOM`` picture
+    pixels (outlined in its colour, filled by ``fill_opacity`` when its type colours it),
+    else a dot each."""
+    import shapely
+    from PIL import Image, ImageDraw
+
+    from .cell_index import open_cell_index
+
+    layer = project.cell_layer(layer_id)
+    index = open_cell_index(layer.index_path)
+    x0, y0, x1, y1 = region
+    width, height = size
+    scale = width / (x1 - x0)  # picture pixels per image pixel
+    reach = float(index.about.get("reach") or 0.0)  # an outline beyond its centre, at most
+    numbers = np.flatnonzero((index.cx >= x0 - reach) & (index.cx < x1 + reach)
+                             & (index.cy >= y0 - reach) & (index.cy < y1 + reach))
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    if not len(numbers):
+        return image
+    colors, typed = _cell_colors(project, layer_id, index)
+    colors = colors[numbers]
+    draw = ImageDraw.Draw(image, "RGBA")
+    if len(numbers) * CELL_ROOM > width * height:  # too small for outlines: a dot each
+        r = max(0.6, min(2.0, (width * height / len(numbers)) ** 0.5 / 4))
+        px = (index.cx[numbers] - x0) * scale
+        py = (index.cy[numbers] - y0) * scale
+        for cx, cy, c in zip(px.tolist(), py.tolist(), colors.tolist(), strict=True):
+            draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=(*c, 255))
+        return image
+    fill = round(255 * float(layer.config.fill_opacity)) if typed else 0
+    line = max(1, round(width / 900))
+    wkb = index._outlines()[numbers]
+    polys, of_cell = shapely.get_parts(shapely.from_wkb(wkb), return_index=True)
+    for poly, n in zip(polys, of_cell.tolist(), strict=True):
+        c = tuple(int(v) for v in colors[n])
+        ring = shapely.get_coordinates(shapely.get_exterior_ring(poly))
+        pts = [((x - x0) * scale, (y - y0) * scale) for x, y in ring.tolist()]
+        if len(pts) >= 3:
+            draw.polygon(pts, fill=(*c, fill), outline=(*c, 255), width=line)
     return image
 
 

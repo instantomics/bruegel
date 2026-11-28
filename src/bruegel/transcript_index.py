@@ -33,7 +33,7 @@ import shutil
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -60,6 +60,20 @@ SCORE_STEPS = 65_535
 MISIDENTIFIED = (0.05, 0.04, 0.03, 0.02, 0.01, 0.005, 0.0025)
 
 
+@dataclass
+class TranscriptBatch:
+    """Some transcripts of a table, as a reader gives them to ``build_transcript_index_from``:
+    their x and y (the table's units), plane (``z``), gene (numbers into ``names``, the batch's
+    own list) and decoder's certainty (``score``, 0 to 1)."""
+
+    x: np.ndarray
+    y: np.ndarray
+    gene: np.ndarray
+    names: Sequence[str]
+    z: np.ndarray | None = None
+    score: np.ndarray | None = None
+
+
 def build_transcript_index(
     source: str | Path,
     destination: str | Path,
@@ -80,100 +94,203 @@ def build_transcript_index(
     ``extent_xy`` (width, height) the project's, else the transcripts' own. What it holds."""
     import pyarrow.parquet as pq
 
+    pf = pq.ParquetFile(str(source))
+    columns = [x, y, gene, *([z] if z else []), *([score] if score else [])]
+
+    def batches():
+        for batch in pf.iter_batches(batch_size=4_000_000, columns=columns):
+            codes = batch.column(gene).dictionary_encode()
+            yield TranscriptBatch(
+                x=batch.column(x).to_numpy(zero_copy_only=False),
+                y=batch.column(y).to_numpy(zero_copy_only=False),
+                gene=codes.indices.to_numpy(zero_copy_only=False),
+                names=[str(n) for n in codes.dictionary.to_pylist()],
+                z=batch.column(z).to_numpy(zero_copy_only=False) if z else None,
+                score=batch.column(score).to_numpy(zero_copy_only=False) if score else None)
+
+    try:
+        return build_transcript_index_from(batches(), destination, transform_xy=transform_xy,
+                                           extent_xy=extent_xy, has_z=bool(z),
+                                           has_score=bool(score), seed=seed)
+    except ValueError as error:
+        raise ValueError(f"{source}: {error}") from error
+
+
+#: the build sorts this many rows of tiles at a time (``build_transcript_index_from``)
+BAND_ROWS = 8
+
+
+def is_blank(name: str) -> bool:
+    """A blank barcode (MERSCOPE's ``Blank-…``): its transcripts say how many are misread."""
+    return name.casefold().startswith("blank")
+
+
+def build_transcript_index_from(
+    batches: Iterable[TranscriptBatch],
+    destination: str | Path,
+    *,
+    transform_xy: Sequence[float] = (1.0, 1.0, 0.0, 0.0),
+    extent_xy: Sequence[float] | None = None,
+    has_z: bool = False,
+    has_score: bool = False,
+    blank: Callable[[str], bool] = is_blank,
+    band_rows: int = BAND_ROWS,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Build the index of the transcripts a reader gives in ``batches`` (``TranscriptBatch``) at
+    ``destination``. ``blank``: which genes are blank barcodes (or another reader's negative
+    controls), for the certainty. Built in two passes, so that what it holds in memory is a band
+    of tiles (``band_rows`` rows of them), not the section: the first writes each transcript to
+    the file of its band (beside the index, removed after) and counts genes and certainty; the
+    second sorts one band at a time into the index's columns. What it holds."""
     started = time.time()
     destination = Path(destination)
     staging = destination.with_name(destination.name + ".part")
     shutil.rmtree(staging, ignore_errors=True)
-    staging.mkdir(parents=True)
+    spill = staging / "bands"
+    spill.mkdir(parents=True)
     sx, sy, ox, oy = (float(v) for v in transform_xy)
+    band_px = TILE * max(1, int(band_rows))
+    height_given = float(extent_xy[1]) if extent_xy else None
 
-    pf = pq.ParquetFile(str(source))
     names: dict[str, int] = {}
-    xs, ys, zs, gs, ss = [], [], [], [], []
-    columns = [x, y, gene, *([z] if z else []), *([score] if score else [])]
-    for batch in pf.iter_batches(batch_size=4_000_000, columns=columns):
-        bx = batch.column(x).to_numpy(zero_copy_only=False)
-        by = batch.column(y).to_numpy(zero_copy_only=False)
-        xs.append((bx * sx + ox).astype(np.float32))
-        ys.append((by * sy + oy).astype(np.float32))
-        zs.append(batch.column(z).to_numpy(zero_copy_only=False).astype(np.float32) if z
-                  else np.zeros(len(bx), dtype=np.float32))
-        if score:
-            ss.append(batch.column(score).to_numpy(zero_copy_only=False).astype(np.float32))
-        codes = batch.column(gene).dictionary_encode()
-        local = codes.dictionary.to_pylist()
-        remap = np.asarray([names.setdefault(str(g), len(names)) for g in local], dtype=np.int64)
-        gs.append(remap[codes.indices.to_numpy(zero_copy_only=False)])
-    if not xs:
-        raise ValueError(f"{source}: no transcripts")
-    if len(names) >= 2 ** 16:
-        raise ValueError(f"{len(names)} genes: at most 65,535")
-    px = np.concatenate(xs)
-    del xs
-    py = np.concatenate(ys)
-    del ys
-    pz = np.concatenate(zs)
-    del zs
-    pg = np.concatenate(gs)
-    del gs
+    blanks: list[bool] = []
+    totals = np.zeros(0, dtype=np.int64)
+    hist_real = np.zeros(SCORE_STEPS + 1, dtype=np.int64)
+    hist_blank = np.zeros(SCORE_STEPS + 1, dtype=np.int64)
+    counts: dict[int, int] = {}
+    files: dict[int, dict[str, Any]] = {}
+    planes: set[float] = set()
+    sampled = 0
+    n = 0
+    zmin, zmax = math.inf, -math.inf
+    xmax = ymax = 1.0
+    try:
+        for batch in batches:
+            if not len(batch.x):
+                continue
+            remap = np.asarray([names.setdefault(str(g), len(names)) for g in batch.names],
+                               dtype=np.int64)
+            blanks.extend(blank(name) for name in list(names)[len(blanks):])
+            if len(names) >= 2 ** 16:
+                raise ValueError(f"{len(names)} genes: at most 65,535")
+            px = (np.asarray(batch.x, dtype=np.float64) * sx + ox).astype(np.float32)
+            py = (np.asarray(batch.y, dtype=np.float64) * sy + oy).astype(np.float32)
+            pz = (np.asarray(batch.z, dtype=np.float32) if has_z and batch.z is not None
+                  else np.zeros(len(px), dtype=np.float32))
+            pg = remap[np.asarray(batch.gene, dtype=np.int64)]
+            totals = np.bincount(pg, minlength=len(names)) + np.pad(
+                totals, (0, len(names) - len(totals)))
+            n += len(px)
+            zmin, zmax = min(zmin, float(pz.min())), max(zmax, float(pz.max()))
+            xmax, ymax = max(xmax, float(px.max())), max(ymax, float(py.max()))
+            if has_z and sampled < 5_000_000:
+                planes.update(float(v) for v in np.unique(pz[: 5_000_000 - sampled]))
+                sampled += len(pz)
+            ps = None
+            if has_score:
+                ps = np.rint(np.clip(np.asarray(batch.score, dtype=np.float32), 0, 1)
+                             * SCORE_STEPS).astype(np.uint16)
+                b = np.asarray(blanks, dtype=bool)[pg]
+                hist_real += np.bincount(ps[~b], minlength=SCORE_STEPS + 1)
+                hist_blank += np.bincount(ps[b], minlength=SCORE_STEPS + 1)
+            limit = height_given - 1 if height_given else math.inf
+            band = (np.clip(py, 0, limit) // band_px).astype(np.int64)
+            for k in np.unique(band):
+                at = band == k
+                handles = files.get(int(k))
+                if handles is None:
+                    handles = files[int(k)] = {c: (spill / f"{int(k)}.{c}").open("ab")
+                                               for c in ("x", "y", "z", "g", "s")}
+                handles["x"].write(px[at].tobytes())
+                handles["y"].write(py[at].tobytes())
+                handles["z"].write(pz[at].tobytes())
+                handles["g"].write(pg[at].astype(np.uint16).tobytes())
+                if ps is not None:
+                    handles["s"].write(ps[at].tobytes())
+                counts[int(k)] = counts.get(int(k), 0) + int(at.sum())
+    finally:
+        for handles in files.values():
+            for f in handles.values():
+                f.close()
+    if not n:
+        raise ValueError("no transcripts")
+
     # genes by name: their numbers in the index
     order_names = sorted(names, key=str.casefold)
     renumber = np.empty(len(names), dtype=np.int64)
     for new, name in enumerate(order_names):
         renumber[names[name]] = new
-    pg = renumber[pg]
-    scores = np.concatenate(ss) if score else None
-    del ss
-    certainty = _certainty(scores, pg, order_names) if scores is not None else None
-
-    width, height = (float(v) for v in extent_xy) if extent_xy else (
-        float(max(px.max(), 1.0)), float(max(py.max(), 1.0)))
+    width, height = (float(v) for v in extent_xy) if extent_xy else (xmax, ymax)
     cols = max(1, math.ceil(width / TILE))
     rows = max(1, math.ceil(height / TILE))
     if cols * rows >= 2 ** _CELL_BITS:
         raise ValueError("the section is too large for this index's tiles")
-    cx = np.clip((px // TILE).astype(np.int64), 0, cols - 1)
-    cy = np.clip((py // TILE).astype(np.int64), 0, rows - 1)
-    cell = cy * cols + cx
-    del cx, cy
+
+    out = {c: np.lib.format.open_memmap(staging / f"{c}.npy", mode="w+", dtype=COLUMNS[c],
+                                        shape=(n,)) for c in COLUMNS}
+    score_out = (np.lib.format.open_memmap(staging / "score.npy", mode="w+", dtype=np.uint16,
+                                           shape=(n,)) if has_score else None)
     rng = np.random.default_rng(seed)
-    key = ((cell << (_GENE_BITS + _RAND_BITS)) | (pg << _RAND_BITS)
-           | rng.integers(0, 2 ** _RAND_BITS, len(cell), dtype=np.int64))
-    del cell
-    order = np.argsort(key, kind="stable")
-    key = key[order]
-    for name, values in (("x", px), ("y", py), ("z", pz), ("gene", pg)):
-        np.save(staging / f"{name}.npy", values[order].astype(COLUMNS[name]))
-    if scores is not None:
-        np.save(staging / "score.npy", np.rint(np.clip(scores[order], 0, 1) * SCORE_STEPS)
-                .astype(np.uint16))
-    del px, py, pz, order, scores
-    # the runs: one per tile and gene
-    run_key = key >> _RAND_BITS
-    del key
-    starts = np.flatnonzero(np.r_[True, run_key[1:] != run_key[:-1]])
-    lengths = np.diff(np.r_[starts, len(run_key)])
-    run_ids = run_key[starts]
-    del run_key
-    np.save(staging / "runs_cell.npy", (run_ids >> _GENE_BITS).astype(np.int32))
-    np.save(staging / "runs_gene.npy", (run_ids & (2 ** _GENE_BITS - 1)).astype(np.uint16))
-    np.save(staging / "runs_start.npy", starts.astype(np.int64))
-    np.save(staging / "runs_len.npy", lengths.astype(np.int32))
-    totals = np.bincount(pg, minlength=len(order_names)).astype(np.int64)
-    del pg
+    runs_cell, runs_gene, runs_start, runs_len = [], [], [], []
+    at = 0
+    for k in sorted(files):
+        m = counts[k]
+        px = np.fromfile(spill / f"{k}.x", dtype=np.float32)
+        py = np.fromfile(spill / f"{k}.y", dtype=np.float32)
+        pg = renumber[np.fromfile(spill / f"{k}.g", dtype=np.uint16)]
+        cx = np.clip((px // TILE).astype(np.int64), 0, cols - 1)
+        cy = np.clip((py // TILE).astype(np.int64), 0, rows - 1)
+        key = (((cy * cols + cx) << (_GENE_BITS + _RAND_BITS)) | (pg << _RAND_BITS)
+               | rng.integers(0, 2 ** _RAND_BITS, m, dtype=np.int64))
+        del cx, cy
+        order = np.argsort(key, kind="stable")
+        key = key[order]
+        out["x"][at:at + m] = px[order]
+        out["y"][at:at + m] = py[order]
+        del px, py
+        out["z"][at:at + m] = np.fromfile(spill / f"{k}.z", dtype=np.float32)[order]
+        out["gene"][at:at + m] = pg[order].astype(np.uint16)
+        del pg
+        if score_out is not None:
+            score_out[at:at + m] = np.fromfile(spill / f"{k}.s", dtype=np.uint16)[order]
+        del order
+        run_key = key >> _RAND_BITS
+        del key
+        starts = np.flatnonzero(np.r_[True, run_key[1:] != run_key[:-1]])
+        runs_len.append(np.diff(np.r_[starts, m]).astype(np.int32))
+        run_ids = run_key[starts]
+        runs_cell.append((run_ids >> _GENE_BITS).astype(np.int32))
+        runs_gene.append((run_ids & (2 ** _GENE_BITS - 1)).astype(np.uint16))
+        runs_start.append(starts.astype(np.int64) + at)
+        del run_key
+        for c in ("x", "y", "z", "g", "s"):
+            (spill / f"{k}.{c}").unlink(missing_ok=True)
+        at += m
+    for column in (*out.values(), *([score_out] if score_out is not None else [])):
+        column.flush()
+    del out, score_out
+    shutil.rmtree(spill, ignore_errors=True)
+    np.save(staging / "runs_cell.npy", np.concatenate(runs_cell))
+    np.save(staging / "runs_gene.npy", np.concatenate(runs_gene))
+    np.save(staging / "runs_start.npy", np.concatenate(runs_start))
+    np.save(staging / "runs_len.npy", np.concatenate(runs_len))
+
+    by_name = np.zeros(len(order_names), dtype=np.int64)
+    by_name[renumber] = totals
+    is_blank_name = np.zeros(len(order_names), dtype=bool)
+    is_blank_name[renumber] = np.asarray(blanks, dtype=bool)
+    certainty = (_certainty(hist_real, hist_blank, int(is_blank_name.sum()),
+                            int((~is_blank_name).sum())) if has_score else None)
     levels = 1 + max(0, math.ceil(math.log2(max(cols, rows))))
-    n = int(lengths.sum())
-    z_values = np.load(staging / "z.npy", mmap_mode="r")
-    zmin, zmax = float(z_values.min()), float(z_values.max())
-    planes = sorted({float(v) for v in np.unique(np.asarray(z_values[: 5_000_000]))}) \
-        if z else [0.0]
+    plane_list = sorted(planes) if has_z else [0.0]
     about = {"format": FORMAT, "tile": TILE, "cols": cols, "rows": rows, "levels": levels,
              "extent": [width, height], "transcripts": n, "genes": len(order_names),
-             "z": [zmin, zmax], "planes": planes if len(planes) <= 64 else None,
+             "z": [zmin, zmax], "planes": plane_list if len(plane_list) <= 64 else None,
              "gene_cap": GENE_CAP, "all_cap": ALL_CAP, "certainty": certainty,
              "seconds": round(time.time() - started)}
     (staging / "genes.json").write_text(json.dumps(
-        {"names": order_names, "totals": totals.tolist()}), encoding="utf-8")
+        {"names": order_names, "totals": by_name.tolist()}), encoding="utf-8")
     (staging / "index.json").write_text(json.dumps(about, indent=1), encoding="utf-8")
     if destination.exists():
         shutil.rmtree(destination)
@@ -181,25 +298,28 @@ def build_transcript_index(
     return about
 
 
-def _certainty(scores: np.ndarray, genes: np.ndarray, names: list[str]) -> dict[str, Any]:
-    """For scores from the lowest to the highest: the share of the genes' transcripts at or
-    above it, and, when there are blank barcodes, the share of those likely misidentified:
-    a blank's transcripts a barcode, times the genes' barcodes, of the genes' transcripts."""
-    blank = np.asarray([n.casefold().startswith("blank") for n in names])
-    is_blank = blank[genes]
-    real = np.sort(scores[~is_blank])
-    blanks = np.sort(scores[is_blank])
-    n_blank, n_real = int(blank.sum()), int((~blank).sum())
-    steps = np.unique(np.round(np.quantile(real, np.linspace(0, 0.995, 200)), 4)) \
-        if len(real) else np.empty(0)
+def _certainty(real: np.ndarray, blank: np.ndarray, n_blank: int, n_real: int) -> dict[str, Any]:
+    """For scores from the lowest to the highest (from how many of the genes' transcripts, and
+    of the blanks', have each score step): the share of the genes' transcripts at or above it,
+    and, when there are blank barcodes, the share of those likely misidentified: a blank's
+    transcripts a barcode, times the genes' barcodes, of the genes' transcripts."""
+    total = int(real.sum())
     curve = []
-    for t in steps:
-        kept = len(real) - int(np.searchsorted(real, t, side="left"))
-        wrong = None
-        if n_blank and kept:
-            b = len(blanks) - int(np.searchsorted(blanks, t, side="left"))
-            wrong = round(b / n_blank * n_real / kept, 5)
-        curve.append([float(t), round(kept / len(real), 5), wrong])
+    if total:
+        cdf = np.cumsum(real)
+        at_or_above = total - np.r_[0, cdf[:-1]]
+        blank_above = int(blank.sum()) - np.r_[0, np.cumsum(blank)[:-1]]
+        steps = np.unique(np.searchsorted(cdf, np.linspace(0, 0.995, 200) * total, side="right"))
+        seen = set()
+        for b in steps:
+            t = round(float(b) / SCORE_STEPS, 4)
+            if t in seen:
+                continue
+            seen.add(t)
+            kept = int(at_or_above[b])
+            wrong = (round(int(blank_above[b]) / n_blank * n_real / kept, 5)
+                     if n_blank and kept else None)
+            curve.append([t, round(kept / total, 5), wrong])
     return {"blanks": n_blank, "genes": n_real, "curve": curve}
 
 

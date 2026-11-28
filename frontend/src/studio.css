@@ -1308,6 +1308,16 @@
   .studio.embedding-open .studio-save {
     display: none;
   }
+
+  /* the panels and the zoom keep to the map above the embedding */
+  .studio.embedding-open .layers-panel,
+  .studio.embedding-open .inspector-panel {
+    max-height: calc(100vh - 40vh - 84px - 108px);
+  }
+
+  .studio.embedding-open .map-navigation {
+    top: calc((100vh - 40vh - 92px) / 2);
+  }
 }
 
 .cells-gene {

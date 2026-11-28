@@ -48,6 +48,10 @@ GEOMETRY_COLUMNS = ("geometry", "geometry_wkb", "Geometry")
 PLANE_COLUMNS = ("ZIndex", "z_index")
 #: a cell without a type (``CellTypes.codes``)
 NO_TYPE = 65535
+#: pyarrow from several threads at once crashes the process (pyarrow 25: reading a dataset,
+#: even building its filter; zoomed out over 399,120 cells, 2026-11-28): every read of a
+#: table here holds this. A tile's read takes milliseconds.
+ARROW = threading.RLock()
 
 
 def build_cell_index(
@@ -228,8 +232,9 @@ class CellIndex:
         if self._ids is None:
             import pyarrow.parquet as pq
 
-            self._ids = pq.read_table(str(self.folder / "ids.parquet"))["cell"].to_numpy(
-                zero_copy_only=False).astype(str)
+            with ARROW:
+                self._ids = pq.read_table(str(self.folder / "ids.parquet"))["cell"].to_numpy(
+                    zero_copy_only=False).astype(str)
         return self._ids
 
     def number(self) -> dict[str, int]:
@@ -260,16 +265,27 @@ class CellIndex:
         size = TILE * span
         return tx * size, ty * size, (tx + 1) * size, (ty + 1) * size
 
-    def _rows(self, x0: float, y0: float, x1: float, y1: float) -> Any:
-        """The cells whose centre is in a box: their numbers and outlines (WKB)."""
-        import pyarrow.dataset as ds
+    def _outlines(self) -> np.ndarray:
+        """Every cell's outline (WKB), by the cell's number: read once, so that no request
+        reads the table (pyarrow beside shapely in other threads crashed the process,
+        2026-11-28). About 450 bytes a cell (180 MB for 399,120)."""
+        if self._dataset is None:
+            import pyarrow.parquet as pq
 
-        with self._lock:
-            if self._dataset is None:
-                self._dataset = ds.dataset(str(self.folder / "cells.parquet"))
-        f = ((ds.field("cx") >= x0) & (ds.field("cx") < x1)
-             & (ds.field("cy") >= y0) & (ds.field("cy") < y1))
-        return self._dataset.to_table(filter=f, columns=["n", "geometry"])
+            with ARROW:
+                if self._dataset is None:
+                    t = pq.read_table(str(self.folder / "cells.parquet"), columns=["n", "geometry"],
+                                      use_threads=False)
+                    wkb = np.empty(t.num_rows, dtype=object)
+                    wkb[t["n"].to_numpy()] = t["geometry"].to_pylist()
+                    self._dataset = wkb
+        return self._dataset
+
+    def _rows(self, x0: float, y0: float, x1: float, y1: float) -> tuple[np.ndarray, np.ndarray]:
+        """The cells whose centre is in a box: their numbers and outlines (WKB)."""
+        inside = np.flatnonzero((self.cx >= x0) & (self.cx < x1)
+                                & (self.cy >= y0) & (self.cy < y1))
+        return inside, self._outlines()[inside]
 
     def tile(self, level: int, tx: int, ty: int) -> CellTile:
         """A tile's cells (those whose centre is in it): outlines or dots, as its level does."""
@@ -286,9 +302,8 @@ class CellIndex:
             inside = np.flatnonzero((self.cx >= x0) & (self.cx < x1)
                                     & (self.cy >= y0) & (self.cy < y1))
             return CellTile("dots", inside.astype(np.uint32), self.cx[inside], self.cy[inside])
-        rows = self._rows(x0, y0, x1, y1)
-        numbers = rows["n"].to_numpy()
-        geoms = shapely.from_wkb(rows["geometry"].to_numpy(zero_copy_only=False))
+        numbers, wkb = self._rows(x0, y0, x1, y1)
+        geoms = shapely.from_wkb(wkb)
         polys, of_cell = shapely.get_parts(geoms, return_index=True)
         rings, of_poly = shapely.get_rings(polys, return_index=True)
         outer = np.r_[True, of_poly[1:] != of_poly[:-1]] if len(of_poly) else np.empty(0, bool)
@@ -303,12 +318,11 @@ class CellIndex:
         import shapely
 
         r = float(self.about.get("reach") or TILE)
-        rows = self._rows(x - r, y - r, x + r, y + r)
-        if not rows.num_rows:
+        numbers, wkb = self._rows(x - r, y - r, x + r, y + r)
+        if not len(numbers):
             return None
-        geoms = shapely.from_wkb(rows["geometry"].to_numpy(zero_copy_only=False))
-        inside = np.flatnonzero(shapely.contains_xy(geoms, x, y))
-        return int(rows["n"].to_numpy()[inside[0]]) if len(inside) else None
+        inside = np.flatnonzero(shapely.contains_xy(shapely.from_wkb(wkb), x, y))
+        return int(numbers[inside[0]]) if len(inside) else None
 
 
 @dataclass
@@ -342,13 +356,14 @@ def read_cell_types(path: str | Path, index: CellIndex, *, column: str,
     if path.suffix.lower() == ".parquet":
         import pyarrow.parquet as pq
 
-        names = pq.ParquetFile(str(path)).schema_arrow.names
-        idc = _id_column(names, id_column, path)
-        if column not in names:
-            raise ValueError(f"{path.name}: no column {column!r}: it has {', '.join(names)}")
-        t = pq.read_table(str(path), columns=list(dict.fromkeys([idc, column])))
-        ids = [str(v) for v in t[idc].to_pylist()]
-        labels = t[column].to_pylist()
+        with ARROW:
+            names = pq.ParquetFile(str(path)).schema_arrow.names
+            idc = _id_column(names, id_column, path)
+            if column not in names:
+                raise ValueError(f"{path.name}: no column {column!r}: it has {', '.join(names)}")
+            t = pq.read_table(str(path), columns=list(dict.fromkeys([idc, column])))
+            ids = [str(v) for v in t[idc].to_pylist()]
+            labels = t[column].to_pylist()
     else:
         import csv
 
@@ -475,7 +490,8 @@ def read_embedding(path: str | Path, index: CellIndex, *, x: str = "x", y: str =
 
     path = Path(path)
     if path.suffix.lower() == ".parquet":
-        table = pd.read_parquet(path)
+        with ARROW:
+            table = pd.read_parquet(path)
     else:
         table = pd.read_csv(path, sep="\t" if path.suffix.lower() in (".tsv", ".tab") else ",")
     names = [str(c) for c in table.columns]

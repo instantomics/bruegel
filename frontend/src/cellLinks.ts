@@ -180,8 +180,10 @@ export function rgb(color: string): [number, number, number] {
   return [parseInt(v.slice(0, 2), 16), parseInt(v.slice(2, 4), 16), parseInt(v.slice(4, 6), 16)];
 }
 
-/** How faded a cell is that is not chosen, while some are. */
+/** A cell not chosen, while some are: grey and faint (faint alone adds up to full colour
+ * where hundreds of thousands of dots lie on each other). */
 export const UNCHOSEN_ALPHA = 0.18;
+const UNCHOSEN: [number, number, number] = [96, 102, 112];
 
 /** A colour a cell (RGBA, ``n`` cells): its type's (a hidden type's alpha 0) or the layer's,
  * faded when others are chosen. ``alpha`` scales them all (a fill's opacity). */
@@ -197,12 +199,14 @@ export function paintCells(n: number, paint: CellPaint, alpha = 1): Uint8Array {
     for (let i = 0; i < n; i++) {
       const v = gene.values[i];
       const c = rampColor(v, high);
-      out[4 * i] = c[0];
-      out[4 * i + 1] = c[1];
-      out[4 * i + 2] = c[2];
+      const away = chosen && !chosen[i];
+      const k = away ? UNCHOSEN : c;
+      out[4 * i] = k[0];
+      out[4 * i + 1] = k[1];
+      out[4 * i + 2] = k[2];
       // cells without it stay faint, so those with it stand out
       const a = v > 0 ? full : Math.round(full * 0.35);
-      out[4 * i + 3] = chosen && !chosen[i] ? Math.min(a, faded) : a;
+      out[4 * i + 3] = away ? Math.min(a, faded) : a;
     }
     return out;
   }
@@ -217,10 +221,12 @@ export function paintCells(n: number, paint: CellPaint, alpha = 1): Uint8Array {
       if (isNone ? t.noneHidden : t.hidden[code]) continue;
       c = isNone ? none : table[code];
     }
-    out[4 * i] = c[0];
-    out[4 * i + 1] = c[1];
-    out[4 * i + 2] = c[2];
-    out[4 * i + 3] = chosen && !chosen[i] ? faded : full;
+    const away = chosen && !chosen[i];
+    const k = away ? UNCHOSEN : c;
+    out[4 * i] = k[0];
+    out[4 * i + 1] = k[1];
+    out[4 * i + 2] = k[2];
+    out[4 * i + 3] = away ? faded : full;
   }
   return out;
 }

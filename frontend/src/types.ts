@@ -135,7 +135,45 @@ export interface CellLayerSpec {
   plane: number | null;
   types: CellTypesSpec[];
   color_by: string | null;
+  /** its embeddings (a UMAP, of all cells or a zoom of some), shown beside the map */
+  embeddings: CellEmbeddingSpec[];
+  /** each cell's centre, by the cell's number (binary) */
+  centres_url: string;
+  /** with counts by gene: genes by name (?q=), a gene's count in each cell (?name=) */
+  gene_search_url?: string;
+  gene_url?: string;
   diagnostics: string[];
+}
+
+export interface CellEmbeddingSpec {
+  embedding_id: string;
+  label: string;
+  url: string;
+}
+
+/** A gene's count in each cell, by the cell's number, and how high it goes. */
+export interface CellGeneData {
+  gene: string;
+  values: Float32Array;
+  max: number;
+  p99: number;
+  nonzero: number;
+}
+
+/** Points of a segmentation's cells by the cell's number: x and y (NaN where none). */
+export interface CellPoints {
+  x: Float32Array;
+  y: Float32Array;
+  /** the points' extent, x0, y0, x1, y1 (null: none placed) */
+  extent: [number, number, number, number] | null;
+  placed: number;
+}
+
+/** Cells of one segmentation chosen together (on the map or in an embedding): a flag a cell. */
+export interface CellSelection {
+  layerId: string;
+  cells: Uint8Array;
+  count: number;
 }
 
 /** A table of types as read: the types, how many cells of each, each cell's type by its
@@ -153,6 +191,8 @@ export interface CellTypesData {
 export interface CellViewState {
   color: string;
   color_by: string | null;
+  /** a gene colouring the cells by its count (instead of types; null: none) */
+  gene?: string | null;
   fill: number;
   hidden: Record<string, string[]>;
   colors: Record<string, Record<string, string>>;

@@ -523,3 +523,96 @@ def centres_bytes(index: CellIndex) -> bytes:
     return b"".join([len(head).to_bytes(4, "little"), head,
                      np.ascontiguousarray(index.cx, dtype="<f4").tobytes(),
                      np.ascontiguousarray(index.cy, dtype="<f4").tobytes()])
+
+
+class CellMatrix:
+    """A segmentation's counts by gene: an AnnData of the cells by gene, CSC, in a zarr zip
+    (10x's ``csc_cell_feature_matrix.zarr.zip``), read a gene at a time; each value by the
+    cell's number in the index (cells of the index it lacks: 0). Its genes are those of
+    ``feature_type`` Gene Expression (all, when it says no types)."""
+
+    def __init__(self, path: str | Path, index: CellIndex):
+        from .tenx_insitu import _text, open_zip
+
+        self.path = Path(path)
+        root = open_zip(self.path)
+        x = root["X"]
+        if x.attrs.get("encoding-type") != "csc_matrix":
+            raise ValueError(f"{self.path.name}: counts by gene (CSC) expected")
+        self.indptr = np.asarray(x["indptr"][:], dtype=np.int64)
+        self.indices, self.data = x["indices"], x["data"]
+        var = root["var"]
+        names = _text(var["feature_name"][:] if "feature_name" in var else var["_index"][:])
+        keep = np.ones(len(names), dtype=bool)
+        if "feature_type" in var:
+            kind = var["feature_type"]
+            codes = np.asarray(kind["codes"][:], dtype=np.int64)
+            categories = _text(kind["categories"][:]).tolist()
+            if "Gene Expression" in categories:
+                keep = codes == categories.index("Gene Expression")
+        self.names = [str(n) for n in names]
+        self._column = {n.casefold(): i for i, n in enumerate(self.names) if keep[i]}
+        self.genes = sorted((n for i, n in enumerate(self.names) if keep[i]), key=str.casefold)
+        obs = root["obs"]
+        ids = _text(obs["barcode"][:] if "barcode" in obs else obs["_index"][:])
+        number = index.number()
+        self.row_to_cell = np.asarray([number.get(c, -1) for c in ids.tolist()], dtype=np.int64)
+        self.count = index.count
+        self._lock = threading.Lock()
+
+    def find(self, name: str) -> int | None:
+        return self._column.get(name.strip().casefold())
+
+    def search(self, text: str, limit: int = 20) -> list[str]:
+        """Genes whose name starts with ``text`` first, then those holding it."""
+        t = text.strip().casefold()
+        if not t:
+            return self.genes[:limit]
+        first = [g for g in self.genes if g.casefold().startswith(t)]
+        then = [g for g in self.genes if t in g.casefold() and not g.casefold().startswith(t)]
+        return (first + then)[:limit]
+
+    def values(self, column: int) -> np.ndarray:
+        """A gene's count in each cell, by the cell's number (float32)."""
+        start, stop = int(self.indptr[column]), int(self.indptr[column + 1])
+        with self._lock:
+            rows = np.asarray(self.indices[start:stop], dtype=np.int64)
+            counts = np.asarray(self.data[start:stop], dtype=np.float32)
+        out = np.zeros(self.count, dtype=np.float32)
+        cells = self.row_to_cell[rows]
+        ok = cells >= 0
+        out[cells[ok]] = counts[ok]
+        return out
+
+
+def gene_bytes(values: np.ndarray, header: dict[str, Any]) -> bytes:
+    """A gene's values by the cell's number as the browser reads them: a JSON header (how
+    many cells hold it, the highest value, the 99th percentile of those above 0), then a
+    float32 a cell."""
+    above = values[values > 0]
+    head = json.dumps({**header, "cells": int(len(values)), "nonzero": int(len(above)),
+                       "max": float(above.max()) if len(above) else 0.0,
+                       "p99": float(np.percentile(above, 99)) if len(above) else 0.0}).encode()
+    head += b" " * (-(len(head) + 4) % 4)
+    return len(head).to_bytes(4, "little") + head + values.astype("<f4").tobytes()
+
+
+_MATRICES: OrderedDict[tuple[str, int, int, str], CellMatrix] = OrderedDict()
+
+
+def matrix_of(path: str | Path, index: CellIndex) -> CellMatrix:
+    """A segmentation's counts by gene, opened once while the file and the index stay the same."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, str(index.folder))
+    with _OPEN_LOCK:
+        got = _MATRICES.get(key)
+        if got is not None:
+            _MATRICES.move_to_end(key)
+            return got
+    matrix = CellMatrix(p, index)
+    with _OPEN_LOCK:
+        _MATRICES[key] = matrix
+        while len(_MATRICES) > 4:
+            _MATRICES.popitem(last=False)
+    return matrix

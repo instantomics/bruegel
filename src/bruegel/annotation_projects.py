@@ -237,6 +237,9 @@ class CellLayerConfig(StrictModel):
     #: the types the layer opens coloured by (a ``types_id``; none: its colour)
     color_by: str | None = None
     embeddings: list[CellEmbeddingConfig] = Field(default_factory=list)
+    #: the cells' counts by gene (an AnnData, CSC, in a zarr zip: 10x's
+    #: csc_cell_feature_matrix): to colour the cells by a gene
+    matrix_path: str | None = None
 
     @model_validator(mode="after")
     def validate_types(self) -> CellLayerConfig:
@@ -615,6 +618,8 @@ class ResolvedCells:
     types: dict[str, Path]
     #: the tables of positions, by their id
     embeddings: dict[str, Path] = _field(default_factory=dict)
+    #: the counts by gene, when it has them
+    matrix: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -970,6 +975,8 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
                 {e.embedding_id: _resolve_confined(
                     root, e.path, f"cells {layer.layer_id!r} embedding {e.embedding_id!r}")
                  for e in layer.embeddings},
+                (_resolve_confined(root, layer.matrix_path, f"cells {layer.layer_id!r} matrix")
+                 if layer.matrix_path else None),
             )
             for layer in config.cells
         ),

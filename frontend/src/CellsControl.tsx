@@ -1,8 +1,11 @@
 // A segmentation in the layers panel: its cells' colour, or the table of types colouring them
 // with a legend (a colour each, shown or hidden, how many cells), and how filled typed cells
 // are.
+import { useEffect, useState } from "react";
+
+import { rampColor } from "./cellLinks";
 import { LayerControl } from "./layerControls";
-import type { CellLayerSpec, CellTypesData, CellViewState } from "./types";
+import type { CellGeneData, CellLayerSpec, CellTypesData, CellViewState } from "./types";
 
 /** Colours of types in turn: distinct on a dark slide. */
 export const CELL_PALETTE = [
@@ -20,7 +23,7 @@ export function typeColors(spec: CellLayerSpec, typesId: string, data: CellTypes
 }
 
 export function startCellViewState(spec: CellLayerSpec): CellViewState {
-  return { color: spec.color, color_by: spec.color_by, fill: spec.fill_opacity, hidden: {}, colors: {} };
+  return { color: spec.color, color_by: spec.color_by, gene: null, fill: spec.fill_opacity, hidden: {}, colors: {} };
 }
 
 function count(n: number): string {
@@ -33,7 +36,10 @@ export function CellsControl({
   viewState,
   types,
   onLayerChange,
-  onViewStateChange
+  onViewStateChange,
+  embeddingOpen = false,
+  onEmbedding,
+  gene = null
 }: {
   spec: CellLayerSpec;
   setting?: { visible: boolean; opacity: number };
@@ -42,8 +48,14 @@ export function CellsControl({
   types: CellTypesData | null;
   onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
   onViewStateChange: (state: CellViewState) => void;
+  /** whether its embedding is open beside the map; opens or closes it (none: it has none) */
+  embeddingOpen?: boolean;
+  onEmbedding?: () => void;
+  /** the gene colouring the cells, once read */
+  gene?: CellGeneData | null;
 }) {
-  const by = viewState.color_by;
+  const byGene = typeof viewState.gene === "string";
+  const by = byGene ? null : viewState.color_by;
   const hidden = new Set(by ? viewState.hidden[by] ?? [] : []);
   const colors = by && types ? typeColors(spec, by, types, viewState) : [];
   const toggle = (name: string) => {
@@ -66,20 +78,39 @@ export function CellsControl({
       <LayerControl label={spec.label} detail={detail} color={by ? "#9fd3ff" : viewState.color} disabled={!spec.available} setting={setting} onChange={onLayerChange} />
       {spec.available && (
         <div className="cells-body">
+          {onEmbedding && (
+            <button type="button" className="cells-embedding" aria-pressed={embeddingOpen} title={embeddingOpen ? "Close the embedding" : "Show the cells in their embedding, beside the map"} onClick={onEmbedding}>
+              <i className="bi bi-diagram-3" aria-hidden="true" />
+              {spec.embeddings.map((e) => e.label).join(", ")}
+            </button>
+          )}
           {spec.types.length > 0 && (
             <div className="cells-by" role="group" aria-label={`Colour ${spec.label} by`}>
               <span>Colour by</span>
-              <button type="button" aria-pressed={!by} onClick={() => onViewStateChange({ ...viewState, color_by: null })}>
+              <button type="button" aria-pressed={!by && !byGene} onClick={() => onViewStateChange({ ...viewState, color_by: null, gene: null })}>
                 None
               </button>
               {spec.types.map((t) => (
-                <button key={t.types_id} type="button" aria-pressed={by === t.types_id} onClick={() => onViewStateChange({ ...viewState, color_by: t.types_id })}>
+                <button key={t.types_id} type="button" aria-pressed={by === t.types_id} onClick={() => onViewStateChange({ ...viewState, color_by: t.types_id, gene: null })}>
                   {t.label}
                 </button>
               ))}
+              {spec.gene_url && (
+                <button type="button" aria-pressed={byGene} onClick={() => onViewStateChange({ ...viewState, gene: viewState.gene ?? "" })}>
+                  Gene
+                </button>
+              )}
             </div>
           )}
-          {!by && (
+          {byGene && spec.gene_search_url && (
+            <CellGenePicker
+              searchUrl={spec.gene_search_url}
+              value={viewState.gene ?? ""}
+              data={gene}
+              onPick={(name) => onViewStateChange({ ...viewState, gene: name })}
+            />
+          )}
+          {!by && !byGene && (
             <label className="cells-row">
               <input type="color" value={viewState.color} aria-label={`Colour of ${spec.label}`} onChange={(event) => onViewStateChange({ ...viewState, color: event.target.value })} />
               <span>Outlines</span>
@@ -120,6 +151,64 @@ export function CellsControl({
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+/** The gene colouring the cells: its name (with the genes of the counts as suggestions), and
+ * its colours from none to its 99th percentile of the cells holding it. */
+function CellGenePicker({ searchUrl, value, data, onPick }: {
+  searchUrl: string;
+  value: string;
+  data: CellGeneData | null;
+  onPick: (name: string) => void;
+}) {
+  const [text, setText] = useState(value);
+  const [found, setFound] = useState<string[]>([]);
+  useEffect(() => setText(value), [value]);
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const url = new URL(searchUrl, window.location.href);
+      url.searchParams.set("q", text);
+      void fetch(url)
+        .then((r) => (r.ok ? r.json() : { genes: [] }))
+        .then((got: { genes: string[] }) => setFound(got.genes))
+        .catch(() => undefined);
+    }, 150);
+    return () => window.clearTimeout(t);
+  }, [searchUrl, text]);
+  const id = `cell-genes-${searchUrl.length}`;
+  const high = data ? data.p99 || data.max : 0;
+  return (
+    <div className="cells-gene">
+      <input
+        className="pt-input"
+        list={id}
+        value={text}
+        placeholder="A gene…"
+        aria-label="Gene colouring the cells"
+        onChange={(event) => {
+          setText(event.target.value);
+          if (found.some((g) => g === event.target.value)) onPick(event.target.value);
+        }}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" && text.trim()) onPick(found.find((g) => g.toLowerCase() === text.trim().toLowerCase()) ?? text.trim());
+        }}
+      />
+      <datalist id={id}>
+        {found.map((g) => (
+          <option key={g} value={g} />
+        ))}
+      </datalist>
+      {data && (
+        <div className="cells-ramp" title={`${data.nonzero.toLocaleString("en-US")} cells hold ${data.gene}; up to ${data.max}`}>
+          <span>0</span>
+          <i style={{ background: `linear-gradient(90deg, ${[0.01, 0.25, 0.5, 0.75, 1].map((f) => `rgb(${rampColor(Math.expm1(f * Math.log1p(high)), high).join(",")})`).join(", ")})` }} />
+          <span>{high.toLocaleString("en-US", { maximumFractionDigits: 1 })}+</span>
+        </div>
+      )}
+      {data && <small>{data.nonzero.toLocaleString("en-US")} cells</small>}
+      {value && !data && <small>Reading {value}…</small>}
     </div>
   );
 }

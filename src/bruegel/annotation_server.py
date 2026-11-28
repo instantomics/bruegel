@@ -476,6 +476,10 @@ class CellLayerDescriptor(ApiModel):
     #: each cell's centre (binary: a JSON header, then x and y as float32, by the cell's
     #: number): to select cells by drawing around them, and to find one on the map
     centres_url: str = ""
+    #: with counts by gene: genes by their name (?q=), and a gene's count in each cell
+    #: (?name=; binary: a JSON header with its highest value, then a float32 a cell)
+    gene_search_url: str = ""
+    gene_url: str = ""
     diagnostics: list[str] = Field(default_factory=list)
 
 
@@ -2829,6 +2833,50 @@ def create_annotation_app(
                         media_type="application/octet-stream",
                         headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
 
+    def _cell_matrix(project: Any, layer: Any, index: Any) -> Any:
+        from .cell_index import matrix_of
+
+        if layer.matrix is None:
+            raise BackendError("annotation_cell_genes_none", "These cells have no counts by gene.",
+                               status_code=404)
+        _assert_runtime_path(project, layer.matrix)
+        try:
+            return matrix_of(layer.matrix, index)
+        except (OSError, ValueError, KeyError) as error:
+            raise BackendError("annotation_cell_genes_invalid",
+                               f"The counts by gene cannot be read: {error}",
+                               status_code=422) from error
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/genes")
+    def cell_genes(project_id: str, layer_id: str,
+                   q: str = Query(default="", max_length=100)) -> dict[str, Any]:
+        """Genes of the cells' counts by their name."""
+        project, layer, index = _cells(project_id, layer_id)
+        matrix = _cell_matrix(project, layer, index)
+        return {"genes": matrix.search(q), "count": len(matrix.genes)}
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/gene.bin")
+    def cell_gene(project_id: str, layer_id: str, request: Request,
+                  name: str = Query(min_length=1, max_length=100)) -> Response:
+        """A gene's count in each cell, by the cell's number."""
+        from .cell_index import gene_bytes
+
+        project, layer, index = _cells(project_id, layer_id)
+        matrix = _cell_matrix(project, layer, index)
+        column = matrix.find(name)
+        if column is None:
+            raise BackendError("annotation_cell_gene_not_found", f"No gene {name!r}.",
+                               status_code=404)
+        st = matrix.path.stat()
+        etag = hashlib.sha256(json.dumps(
+            [str(matrix.path), st.st_mtime_ns, st.st_size, str(index.folder),
+             index.about.get("seconds"), column]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        body = gene_bytes(matrix.values(column), {"gene": matrix.names[column]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
     @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/centres.bin")
     def cell_centres(project_id: str, layer_id: str, request: Request) -> Response:
         """Each cell's centre, by the cell's number."""
@@ -3583,6 +3631,8 @@ def _cells_descriptor(project: AnnotationProject, layer: Any, api_root: str,
             embedding_id=e.embedding_id, label=e.label or e.embedding_id,
             url=f"{base}/embeddings/{e.embedding_id}.bin{suffix}") for e in config.embeddings],
         centres_url=f"{base}/centres.bin{suffix}",
+        gene_search_url=f"{base}/genes{query_suffix}" if layer.matrix else "",
+        gene_url=f"{base}/gene.bin{suffix}" if layer.matrix else "",
         diagnostics=diagnostics + [
             f"embedding {e.embedding_id!r}: no file {layer.embeddings[e.embedding_id].name}"
             for e in config.embeddings if not layer.embeddings[e.embedding_id].is_file()])

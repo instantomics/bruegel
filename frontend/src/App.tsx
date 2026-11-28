@@ -107,8 +107,11 @@ import {
 import { AddLayerMenu,LayerList } from "./layerList";
 import { RasterChannels } from "./RasterChannels";
 import { TranscriptsControl } from "./TranscriptsControl";
-import { CellsControl } from "./CellsControl";
+import { CellsControl, NO_TYPE_COLOR, typeColors } from "./CellsControl";
 import { readCellTypes } from "./CellsLayer";
+import { fetchCellGene, fetchCellPoints, paintCells } from "./cellLinks";
+import { EmbeddingPanel } from "./EmbeddingPanel";
+import type { CellGeneData, CellPoints, CellSelection } from "./types";
 import type { PunctaStatus } from "./PunctaLayer";
 import { ProfileInspector,BulkInspector,FeatureInspector,DrawingCleanup } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
@@ -160,6 +163,15 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [cellViewStates, setCellViewStates] = useState<CellViewStates>({});
   // the tables of types read, by "<layer>/<types>" (null: being read or not readable)
   const [cellTypes, setCellTypes] = useState<Record<string, CellTypesData | null>>({});
+  // cells chosen on the map or in an embedding, the cell pointed at, the embedding open beside
+  // the map; the cells' centres and embeddings' positions as read (by layer, by layer/id)
+  const [cellSelection, setCellSelection] = useState<CellSelection | null>(null);
+  const [hoverCell, setHoverCell] = useState<{ layerId: string; n: number } | null>(null);
+  const [embeddingOpen, setEmbeddingOpen] = useState<{ layerId: string; embeddingId: string } | null>(null);
+  const [cellPoints, setCellPoints] = useState<Record<string, CellPoints | null>>({});
+  const [cellLassoMode, setCellLassoMode] = useState(false);
+  // a gene's count in each cell, as read (by layer/gene)
+  const [cellGenes, setCellGenes] = useState<Record<string, CellGeneData | null>>({});
   const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
   const [backdrop, setBackdrop] = useState<Backdrop | null>(null);
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
@@ -616,6 +628,50 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         .catch(() => undefined);
     }
   }, [project, cellViewStates, cellTypes]);
+
+  // the cells' centres (to choose cells on the map) and the open embedding's positions, read
+  // once each
+  useEffect(() => {
+    if (!project) return;
+    const wanted: Array<[string, string]> = [];
+    for (const spec of project.cells ?? []) {
+      if (spec.available && spec.centres_url) wanted.push([spec.layer_id, spec.centres_url]);
+    }
+    if (embeddingOpen) {
+      const spec = (project.cells ?? []).find((c) => c.layer_id === embeddingOpen.layerId);
+      const e = spec?.embeddings.find((x) => x.embedding_id === embeddingOpen.embeddingId);
+      if (e) wanted.push([`${embeddingOpen.layerId}/${e.embedding_id}`, e.url]);
+    }
+    for (const [key, url] of wanted) {
+      if (key in cellPoints) continue;
+      setCellPoints((all) => ({ ...all, [key]: null }));
+      void fetchCellPoints(url)
+        .then((points) => setCellPoints((all) => ({ ...all, [key]: points })))
+        .catch(() => undefined);
+    }
+  }, [project, embeddingOpen, cellPoints]);
+
+  // the gene colouring a segmentation's cells, read once
+  useEffect(() => {
+    if (!project) return;
+    for (const spec of project.cells ?? []) {
+      const name = cellViewStates[spec.layer_id]?.gene;
+      const key = `${spec.layer_id}/${name}`;
+      if (!name || !spec.gene_url || key in cellGenes) continue;
+      setCellGenes((all) => ({ ...all, [key]: null }));
+      void fetchCellGene(spec.gene_url, name)
+        .then((data) => setCellGenes((all) => ({ ...all, [key]: data })))
+        .catch(() => undefined);
+    }
+  }, [project, cellViewStates, cellGenes]);
+
+  // the open embedding's colours: the map's, kept while nothing they follow changes (the
+  // pointed cell changes often)
+  const embeddingColors = useMemo(
+    () => (embeddingOpen ? cellColors(embeddingOpen.layerId) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [embeddingOpen?.layerId, project, cellViewStates, cellTypes, cellSelection, cellGenes]
+  );
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -1222,6 +1278,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           cancelActiveTool();
           return;
         }
+        if (cellLassoMode) {
+          setCellLassoMode(false);
+          return;
+        }
+        if (cellSelection) {
+          setCellSelection(null);
+          return;
+        }
         mapEditorRef.current?.clearSelection();
         return;
       }
@@ -1257,6 +1321,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         if (key === "l" && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault();
           mapEditorRef.current?.zoomToSelected();
+        }
+        if (key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey && workingMode === "exploration" && (project?.cells ?? []).some((c) => c.available)) {
+          event.preventDefault();
+          setCellLassoMode(!cellLassoMode);
         }
         return;
       }
@@ -1480,7 +1548,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, combineWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
+  }, [cellLassoMode, cellSelection, workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, combineWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection, diagnostics?: AnnotationDiagnostic[]): void {
     const existing = documentsRef.current;
@@ -2085,6 +2153,51 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? activeToolHint.replaceAll("double-click", "double-tap").replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap")
     : activeToolHint;
 
+  /** Cells of a segmentation chosen on the map or in its embedding: in place of those chosen,
+   * added to them or taken out of them (none: no cells chosen). */
+  function chooseCells(layerId: string, cells: number[], how: "replace" | "add" | "remove"): void {
+    const spec = (project?.cells ?? []).find((c) => c.layer_id === layerId);
+    if (!spec) return;
+    setCellSelection((current) => {
+      const keep = how !== "replace" && current?.layerId === layerId;
+      const flags = keep ? current!.cells.slice() : new Uint8Array(spec.cells);
+      for (const n of cells) flags[n] = how === "remove" ? 0 : 1;
+      let count = 0;
+      for (let i = 0; i < flags.length; i++) count += flags[i];
+      return count ? { layerId, cells: flags, count } : null;
+    });
+  }
+
+  /** The cells' colours as the map gives them (by their types, faded when not chosen). */
+  function cellColors(layerId: string): Uint8Array | null {
+    const spec = (project?.cells ?? []).find((c) => c.layer_id === layerId);
+    const state = cellViewStates[layerId];
+    if (!spec || !state) return null;
+    const by = state.color_by;
+    const data = by ? cellTypes[`${layerId}/${by}`] ?? null : null;
+    const hidden = new Set(by ? state.hidden[by] ?? [] : []);
+    return paintCells(spec.cells, {
+      gene: state.gene ? cellGenes[`${layerId}/${state.gene}`] ?? null : null,
+      color: state.color,
+      types: by && data ? { data, colors: typeColors(spec, by, data, state), hidden: data.categories.map((c) => hidden.has(c)), noneColor: NO_TYPE_COLOR, noneHidden: hidden.has("") } : null,
+      selected: cellSelection?.layerId === layerId ? cellSelection.cells : null
+    });
+  }
+
+  /** Shows cells on the map: these, or those chosen. */
+  function locateCells(layerId: string, cells: number[] | null): void {
+    const centres = cellPoints[layerId];
+    if (!centres) return;
+    const list = cells ?? (cellSelection?.layerId === layerId ? [...cellSelection.cells.keys()].filter((i) => cellSelection.cells[i]) : []);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of list) {
+      const x = centres.x[n], y = centres.y[n];
+      if (Number.isNaN(x)) continue;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    if (x0 <= x1) mapEditorRef.current?.fitBox([x0, y0, x1, y1]);
+  }
+
   function cancelActiveTool(): void {
     setDrawMode(null);
     setAnnotationMode(null);
@@ -2336,6 +2449,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           types={state.color_by ? cellTypes[`${spec.layer_id}/${state.color_by}`] ?? null : null}
           onLayerChange={(change) => updateLayer(`cells:${spec.layer_id}`, change)}
           onViewStateChange={(next) => setCellViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
+          embeddingOpen={embeddingOpen?.layerId === spec.layer_id}
+          gene={state.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] ?? null : null}
+          onEmbedding={spec.embeddings.length ? () => setEmbeddingOpen(embeddingOpen?.layerId === spec.layer_id ? null : { layerId: spec.layer_id, embeddingId: spec.embeddings[0].embedding_id }) : undefined}
         />
       );
     }
@@ -2462,7 +2578,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }
 
   return (
-    <main className={`workbench ${isProfile ? "profile-workbench" : "studio"} ${workingMode}-workbench${shownBackdrop === "light" ? " light-backdrop" : ""}`}>
+    <main className={`workbench ${isProfile ? "profile-workbench" : "studio"} ${workingMode}-workbench${shownBackdrop === "light" ? " light-backdrop" : ""}${embeddingOpen ? " embedding-open" : ""}`}>
       <header className={`workbench-header${headerOpen ? " is-open" : ""}`}>
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
           <i className="bi bi-hexagon-half" aria-hidden="true" />
@@ -2647,6 +2763,17 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   { key: "multiple", icon: "bulk", label: "Multiple", help: "Select several features by tapping them", active: bulkSelectMode, onClick: () => setBulkSelectMode(!bulkSelectMode) }
                 ]} />
                 <ToolButton icon="focus" label="Locate" shortcut="L" help="Zoom to the selection" disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()} />
+                {!isProfile && (project.cells ?? []).some((c) => c.available) && (
+                  <ToolButton
+                    icon="lasso"
+                    label="Choose cells"
+                    shortcut="R"
+                    help="Draw around cells to choose them (Shift: add to those chosen); a click chooses one"
+                    active={cellLassoMode}
+                    aria-pressed={cellLassoMode}
+                    onClick={() => setCellLassoMode(!cellLassoMode)}
+                  />
+                )}
               </div>
             ) : isProfile ? (
               <div className="tool-group profile-tools" ref={profileToolsRef}>
@@ -3215,6 +3342,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onTranscriptStatus={(layerId, status) => setPunctaStatus((all) => ({ ...all, [layerId]: status }))}
               cellViewStates={cellViewStates}
               cellTypes={cellTypes}
+              cellSelection={cellSelection}
+              cellGenes={cellGenes}
+              hoverCell={hoverCell}
+              cellCentres={Object.fromEntries((project.cells ?? []).map((c) => [c.layer_id, cellPoints[c.layer_id] ?? null]))}
+              cellPicking={workingMode === "exploration"}
+              cellLasso={cellLassoMode && workingMode === "exploration"}
+              onCellHover={(layerId, n) => setHoverCell((current) => n === null ? (current?.layerId === layerId ? null : current) : { layerId, n })}
+              onCellChoose={chooseCells}
               expressionLayers={expressionInstances}
               layerZ={mapLayerZ}
               overlayViewStates={mapOverlayViewStates}
@@ -3690,6 +3825,40 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             </div>
           </div>
         )}
+
+        {embeddingOpen && (() => {
+          const spec = (project.cells ?? []).find((c) => c.layer_id === embeddingOpen.layerId);
+          if (!spec) return null;
+          const by = cellViewStates[spec.layer_id]?.color_by;
+          const types = by ? cellTypes[`${spec.layer_id}/${by}`] ?? null : null;
+          const byLabel = spec.types.find((t) => t.types_id === by)?.label;
+          return (
+            <EmbeddingPanel
+              label={spec.label}
+              embeddings={spec.embeddings}
+              embeddingId={embeddingOpen.embeddingId}
+              points={cellPoints[`${spec.layer_id}/${embeddingOpen.embeddingId}`] ?? null}
+              colors={embeddingColors}
+              chosen={cellSelection?.layerId === spec.layer_id ? cellSelection.cells : null}
+              chosenCount={cellSelection?.layerId === spec.layer_id ? cellSelection.count : 0}
+              hover={hoverCell?.layerId === spec.layer_id ? hoverCell.n : null}
+              describe={(n) => {
+                const state = cellViewStates[spec.layer_id];
+                const geneData = state?.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] : null;
+                if (geneData) return `${geneData.gene}: ${geneData.values[n]}`;
+                const code = types?.codes[n];
+                const name = types && code !== undefined && code !== types.none ? types.categories[code] : null;
+                return byLabel ? `${byLabel}: ${name ?? "no type"}` : `Cell ${n + 1}`;
+              }}
+              onEmbedding={(id) => setEmbeddingOpen({ layerId: spec.layer_id, embeddingId: id })}
+              onHover={(n) => setHoverCell(n === null ? null : { layerId: spec.layer_id, n })}
+              onChoose={(cells, how) => chooseCells(spec.layer_id, cells, how)}
+              onClear={() => setCellSelection(null)}
+              onLocate={(cells) => locateCells(spec.layer_id, cells)}
+              onClose={() => setEmbeddingOpen(null)}
+            />
+          );
+        })()}
 
         {activeGroupSpec && (
           <AnnotationTable

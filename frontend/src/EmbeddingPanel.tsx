@@ -97,6 +97,21 @@ export function EmbeddingPanel({
   const outlineRef = useRef<Array<[number, number]> | null>(null);
   const downAt = useRef<{ x: number; y: number; moved: boolean } | null>(null);
   const grid = useMemo(() => (points?.placed ? new PointGrid(points) : null), [points]);
+  // what a drag does with the keys held, for the cursor: Shift adds (a lasso even without the
+  // tool), Alt takes out (with the tool)
+  const [keys, setKeys] = useState<"add" | "remove" | null>(null);
+  useEffect(() => {
+    const update = (event: KeyboardEvent | PointerEvent) => setKeys(event.altKey ? "remove" : event.shiftKey ? "add" : null);
+    const release = () => setKeys(null);
+    const events = ["keydown", "keyup", "pointermove"] as const;
+    for (const type of events) window.addEventListener(type, update, true);
+    window.addEventListener("blur", release);
+    return () => {
+      for (const type of events) window.removeEventListener(type, update, true);
+      window.removeEventListener("blur", release);
+    };
+  }, []);
+  const cursorKeys = keys === "add" || (keys === "remove" && lasso) ? keys : undefined;
 
   // the whole embedding in view, when it changes or the panel first has a size
   const fit = () => {
@@ -293,6 +308,7 @@ export function EmbeddingPanel({
       </header>
       <div
         className={`embedding-plot${lasso ? " is-lasso" : ""}`}
+        data-keys={cursorKeys}
         onPointerDown={(event) => {
           const [px, py] = local(event);
           (event.currentTarget as HTMLElement).setPointerCapture(event.pointerId);

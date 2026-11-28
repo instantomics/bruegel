@@ -1181,10 +1181,28 @@
   touch-action: none;
 }
 
+/* the cells' lasso, on the map and in the embedding: a crosshair; with Shift a plus (adds to
+   those chosen), with Alt a minus (takes them out). The embedding moves with a hand. */
+.embedding-plot:not([data-keys]):active {
+  cursor: grabbing;
+}
+
 .embedding-plot.is-lasso,
-.cell-lasso,
-.cell-lasso .ol-viewport {
-  cursor: crosshair;
+.map-target[data-tool="cell-lasso"],
+.map-target[data-tool="cell-lasso"] canvas {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='black' stroke-width='1.3'/%3E%3C/svg%3E") 12 12, crosshair;
+}
+
+.embedding-plot[data-keys="add"],
+.map-target[data-tool="cell-lasso"][data-keys="add"],
+.map-target[data-tool="cell-lasso"][data-keys="add"] canvas {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='black' stroke-width='1.3'/%3E%3Ccircle cx='18.2' cy='18.2' r='5.2' fill='white' stroke='black' stroke-width='1.2'/%3E%3Cpath d='M18.2 15.4v5.6M15.4 18.2h5.6' stroke='black' stroke-width='1.7'/%3E%3C/svg%3E") 12 12, copy;
+}
+
+.embedding-plot[data-keys="remove"],
+.map-target[data-tool="cell-lasso"][data-keys="remove"],
+.map-target[data-tool="cell-lasso"][data-keys="remove"] canvas {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='black' stroke-width='1.3'/%3E%3Ccircle cx='18.2' cy='18.2' r='5.2' fill='white' stroke='black' stroke-width='1.2'/%3E%3Cpath d='M15.4 18.2h5.6' stroke='black' stroke-width='1.7'/%3E%3C/svg%3E") 12 12, alias;
 }
 
 /* Move | Lasso: what dragging does, here and on the map */

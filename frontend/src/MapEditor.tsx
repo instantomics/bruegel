@@ -507,17 +507,27 @@ function holdSpaceToPan(target: HTMLElement): { held: () => boolean; dispose: ()
  * Whether Shift is held, read from keys and from every pointer event before the map sees it, so it
  * is right at the moment an outline is finished. While held, the target is marked for the eat cursor.
  */
-/** Whether Shift and Alt are held, while a tool needs to know (the cell lasso: add, take out). */
-function trackModifiers(): { shift: () => boolean; alt: () => boolean; dispose: () => void } {
+/** Whether Shift and Alt are held, while a tool needs to know (the cell lasso: add, take out);
+ * ``target`` says it in ``data-keys`` ("add", "remove"), for its cursor. */
+function trackModifiers(target: HTMLElement): { shift: () => boolean; alt: () => boolean; dispose: () => void } {
   let shift = false;
   let alt = false;
+  const show = () => {
+    const keys = alt ? "remove" : shift ? "add" : "";
+    if ((target.dataset.keys ?? "") !== keys) {
+      if (keys) target.dataset.keys = keys;
+      else delete target.dataset.keys;
+    }
+  };
   const update = (event: KeyboardEvent | PointerEvent) => {
     shift = event.shiftKey;
     alt = event.altKey;
+    show();
   };
   const release = () => {
     shift = false;
     alt = false;
+    show();
   };
   const events = ["keydown", "keyup", "pointerdown", "pointermove", "pointerup"] as const;
   for (const type of events) window.addEventListener(type, update, true);
@@ -528,6 +538,7 @@ function trackModifiers(): { shift: () => boolean; alt: () => boolean; dispose: 
     dispose: () => {
       for (const type of events) window.removeEventListener(type, update, true);
       window.removeEventListener("blur", release);
+      release();
     }
   };
 }
@@ -3153,7 +3164,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     const map = mapRef.current;
     if (!map || !cellLasso) return;
     const draw = new Draw({ type: "Polygon", freehand: true, style: LASSO_STYLE });
-    const keys = trackModifiers();
+    const keys = trackModifiers(map.getTargetElement());
     draw.on("drawend", (event) => {
       const geometry = event.feature.getGeometry();
       if (!(geometry instanceof OlPolygon)) return;
@@ -3166,10 +3177,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       }
     });
     map.addInteraction(draw);
-    map.getTargetElement().classList.add("cell-lasso");
     return () => {
       map.removeInteraction(draw);
-      map.getTargetElement().classList.remove("cell-lasso");
       keys.dispose();
     };
   }, [cellLasso]);
@@ -3774,7 +3783,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       ? "fill"
       : drawMode || lassoMode || polygonOperation || splitNucleusMode
         ? "draw"
-        : vertexMode ? `vertex-${vertexMode}` : undefined;
+        : vertexMode ? `vertex-${vertexMode}` : cellLasso ? "cell-lasso" : undefined;
 
   return (
     <>

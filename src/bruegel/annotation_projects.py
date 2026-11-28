@@ -6,6 +6,7 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass, replace
+from dataclasses import field as _field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -205,6 +206,19 @@ class CellTypesConfig(StrictModel):
         return self
 
 
+class CellEmbeddingConfig(StrictModel):
+    """An embedding of a segmentation's cells (a UMAP, of all of them or of some: a zoom): a
+    table (CSV, TSV or parquet) of the cells' ids (``id_column``, else found) and their
+    positions (``x``, ``y``), shown beside the map and linked to it."""
+
+    embedding_id: str = Field(pattern=_ID_PATTERN)
+    label: str | None = None
+    path: str = Field(min_length=1)
+    id_column: str | None = None
+    x: str = "x"
+    y: str = "y"
+
+
 class CellLayerConfig(StrictModel):
     """A segmentation's cells (cell_index.py): their outlines zoomed in, a dot each zoomed
     out, in the layer's colour or by a table of their types."""
@@ -222,12 +236,19 @@ class CellLayerConfig(StrictModel):
     types: list[CellTypesConfig] = Field(default_factory=list)
     #: the types the layer opens coloured by (a ``types_id``; none: its colour)
     color_by: str | None = None
+    embeddings: list[CellEmbeddingConfig] = Field(default_factory=list)
+    #: the cells' counts by gene (an AnnData, CSC, in a zarr zip: 10x's
+    #: csc_cell_feature_matrix): to colour the cells by a gene
+    matrix_path: str | None = None
 
     @model_validator(mode="after")
     def validate_types(self) -> CellLayerConfig:
         ids = [t.types_id for t in self.types]
         if len(set(ids)) != len(ids):
             raise ValueError(f"cells {self.layer_id!r}: types named twice")
+        named = [e.embedding_id for e in self.embeddings]
+        if len(set(named)) != len(named):
+            raise ValueError(f"cells {self.layer_id!r}: embeddings named twice")
         if self.color_by is not None and self.color_by not in ids:
             raise ValueError(f"cells {self.layer_id!r}: color_by names no types of it")
         return self
@@ -595,6 +616,10 @@ class ResolvedCells:
     index_path: Path
     #: the tables of types, by their id
     types: dict[str, Path]
+    #: the tables of positions, by their id
+    embeddings: dict[str, Path] = _field(default_factory=dict)
+    #: the counts by gene, when it has them
+    matrix: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -947,6 +972,11 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
                 {t.types_id: _resolve_confined(root, t.path,
                                                f"cells {layer.layer_id!r} types {t.types_id!r}")
                  for t in layer.types},
+                {e.embedding_id: _resolve_confined(
+                    root, e.path, f"cells {layer.layer_id!r} embedding {e.embedding_id!r}")
+                 for e in layer.embeddings},
+                (_resolve_confined(root, layer.matrix_path, f"cells {layer.layer_id!r} matrix")
+                 if layer.matrix_path else None),
             )
             for layer in config.cells
         ),

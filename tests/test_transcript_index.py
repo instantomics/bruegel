@@ -255,3 +255,31 @@ def test_a_view_draws_the_puncta(tmp_path):
     ys, xs = np.nonzero(red)
     assert len(xs) and 90 < xs.mean() < 120 and 90 < ys.mean() < 110  # around (201, 200)
     Image.fromarray(pixels.astype(np.uint8)).save(io.BytesIO(), "PNG")
+
+
+def test_built_in_bands_the_index_is_the_same(tmp_path):
+    """A large section is sorted a band of tile rows at a time; the bands change nothing."""
+    _table(tmp_path / "t.parquet")
+    import pyarrow.parquet as pq
+
+    table = pq.read_table(tmp_path / "t.parquet").to_pandas()
+
+    def batches():
+        for part in np.array_split(table, 7):
+            codes, names = pd.factorize(part.gene)
+            yield ti.TranscriptBatch(x=part.x.to_numpy(), y=part.y.to_numpy(), gene=codes,
+                                     names=list(names), z=part.z.to_numpy())
+
+    one = ti.build_transcript_index_from(batches(), tmp_path / "one", transform_xy=(2, 2, 0, 0),
+                                         extent_xy=(SIDE, SIDE), has_z=True, band_rows=100)
+    many = ti.build_transcript_index_from(batches(), tmp_path / "many", transform_xy=(2, 2, 0, 0),
+                                          extent_xy=(SIDE, SIDE), has_z=True, band_rows=1)
+    assert {k: v for k, v in one.items() if k != "seconds"} == \
+        {k: v for k, v in many.items() if k != "seconds"}
+    a, b = ti.TranscriptIndex(tmp_path / "one"), ti.TranscriptIndex(tmp_path / "many")
+    assert a.names == b.names and a.totals.tolist() == b.totals.tolist()
+    for ty in range(4):
+        for tx in range(4):
+            pa_, pb = a.tile(0, tx, ty, None), b.tile(0, tx, ty, None)
+            assert sorted(zip(pa_.x, pa_.y, pa_.gene)) == sorted(zip(pb.x, pb.y, pb.gene))
+    assert not (tmp_path / "many.part").exists()

@@ -8,14 +8,19 @@ import earcut from "earcut";
 import Layer from "ol/layer/Layer";
 import type { FrameState } from "ol/Map";
 
-import type { CellLayerSpec, CellTypesData } from "./types";
+import { paintCells, type CellPaint } from "./cellLinks";
+import type { CellGeneData, CellLayerSpec, CellTypesData } from "./types";
 
 export interface CellsStyle {
   /** the outlines' colour when no types colour the cells */
   color: string;
   /** the types colouring the cells, with a colour each and those hidden; null: none */
   types: { data: CellTypesData; colors: string[]; hidden: boolean[]; noneColor: string; noneHidden: boolean } | null;
-  /** how opaque a typed cell's inside is (0: outlines only) */
+  /** cells chosen (a flag a cell): filled, the others faded; null: none chosen */
+  selected?: Uint8Array | null;
+  /** a gene colouring the cells by its count (before types); null: none */
+  gene?: CellGeneData | null;
+  /** how opaque a typed (or chosen) cell's inside is (0: outlines only) */
   fill: number;
   /** the dots' size in screen pixels (zoomed out) */
   dotSize: number;
@@ -58,11 +63,6 @@ void main() {
   if (a <= 0.0) discard;
   gl_FragColor = vec4(v_color.rgb * a, a);
 }`;
-
-function rgb(color: string): [number, number, number] {
-  const v = color.replace("#", "");
-  return [parseInt(v.slice(0, 2), 16), parseInt(v.slice(2, 4), 16), parseInt(v.slice(4, 6), 16)];
-}
 
 /** A tile's response (cell_index.CellTile.to_bytes). */
 export function readCellTile(buffer: ArrayBuffer): { mode: "dots" | "outlines"; cells: Uint32Array; x: Float32Array; y: Float32Array; ringStart: Uint32Array | null; ringOuter: Uint8Array | null } {
@@ -244,30 +244,20 @@ export class CellsLayer extends Layer {
       });
   }
 
-  /** A colour a cell, for its outline or dot and for its inside. */
+  /** A colour a cell, for its outline or dot and for its inside (typed cells, and chosen
+   * ones: those chosen keep their colour, the others fade). */
   private colors(): [Uint8Array, Uint8Array] {
     if (this.lineColors && this.fillColors) return [this.lineColors, this.fillColors];
     const n = this.spec.cells;
-    const line = new Uint8Array(n * 4);
-    const fill = new Uint8Array(n * 4);
-    const t = this.style.types;
-    const fillAlpha = Math.round(255 * this.style.fill);
-    if (!t) {
-      const [r, g, b] = rgb(this.style.color);
-      for (let i = 0; i < n; i++) line.set([r, g, b, 255], 4 * i);
-    } else {
-      const table = t.colors.map(rgb);
-      const none = rgb(t.noneColor);
-      for (let i = 0; i < n; i++) {
-        const code = t.data.codes[i];
-        const isNone = code === t.data.none || code >= table.length;
-        const hidden = isNone ? t.noneHidden : t.hidden[code];
-        if (hidden) continue;
-        const [r, g, b] = isNone ? none : table[code];
-        line.set([r, g, b, 255], 4 * i);
-        fill.set([r, g, b, fillAlpha], 4 * i);
-      }
-    }
+    const paint: CellPaint = { color: this.style.color, types: this.style.types, selected: this.style.selected ?? null, gene: this.style.gene ?? null };
+    const line = paintCells(n, paint);
+    let fill: Uint8Array;
+    if (this.style.types || this.style.gene) fill = paintCells(n, paint, this.style.fill);
+    else if (paint.selected) {
+      // without types, the chosen cells are filled in the layer's colour
+      fill = paintCells(n, paint, Math.max(this.style.fill, 0.35));
+      for (let i = 0; i < n; i++) if (!paint.selected[i]) fill[4 * i + 3] = 0;
+    } else fill = new Uint8Array(n * 4);
     this.lineColors = line;
     this.fillColors = fill;
     return [line, fill];
@@ -360,7 +350,7 @@ export class CellsLayer extends Layer {
     };
     // insides first, then outlines and dots over them
     gl.uniform1i(uRound, 0);
-    if (this.style.types && this.style.fill > 0) for (const tile of drawn) if (tile.fills) draw(tile.fills, fillColors, gl.TRIANGLES, tile.colored);
+    if ((this.style.types || this.style.gene || this.style.selected) && this.style.fill > 0) for (const tile of drawn) if (tile.fills) draw(tile.fills, fillColors, gl.TRIANGLES, tile.colored);
     for (const tile of drawn) {
       gl.uniform1i(uRound, tile.mode === "dots" ? 1 : 0);
       draw(tile.points, lineColors, tile.mode === "dots" ? gl.POINTS : gl.LINES, tile.colored);

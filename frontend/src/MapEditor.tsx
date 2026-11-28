@@ -80,9 +80,14 @@ RasterLayerSpec,
 TranscriptViewStates,
 CellViewStates,
 CellTypesData,
+CellLayerSpec,
+CellPoints,
+CellSelection,
+CellGeneData,
 SelectedAnnotation,
 VectorGroupSpec
 } from "./types";
+import { PointGrid } from "./cellLinks";
 import { channelIndices, type ExpressionLayerInstance } from "./layerStack";
 
 export interface LoadedGroup {
@@ -107,6 +112,18 @@ interface MapEditorProps {
   /** Each cell layer as shown now, and the table of types colouring it (once read). */
   cellViewStates?: CellViewStates;
   cellTypes?: Record<string, CellTypesData | null>;
+  /** Cells chosen (on the map or in an embedding), the cell pointed at, and the cells'
+   * centres by layer (once read): to find the cell under a point and to mark one. */
+  cellSelection?: CellSelection | null;
+  /** a gene's count in each cell, by layer/gene (once read) */
+  cellGenes?: Record<string, CellGeneData | null>;
+  hoverCell?: { layerId: string; n: number } | null;
+  cellCentres?: Record<string, CellPoints | null>;
+  /** Choosing cells on the map: a click on one (Explore), drawing around them (``cellLasso``). */
+  cellPicking?: boolean;
+  cellLasso?: boolean;
+  onCellHover?: (layerId: string, n: number | null) => void;
+  onCellChoose?: (layerId: string, cells: number[], how: "replace" | "add" | "remove") => void;
   /** The expression layers, the project's and those added: their view states are by layer id. */
   expressionLayers: ExpressionLayerInstance[];
   /** Each layer's place in the drawing order (the map's layer keys). */
@@ -203,6 +220,8 @@ export interface MapEditorHandle {
   zoomBy: (factor: number) => void;
   /** Shows the whole project. */
   fitAll: () => void;
+  /** Shows a box of the project (x0, y0, x1, y1, its units). */
+  fitBox: (box: [number, number, number, number]) => void;
 }
 
 type VectorFeature = OlFeature<Geometry>;
@@ -614,6 +633,14 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     onTranscriptStatus,
     cellViewStates = {},
     cellTypes = {},
+    cellSelection = null,
+    cellGenes = {},
+    hoverCell = null,
+    cellCentres = {},
+    cellPicking = false,
+    cellLasso = false,
+    onCellHover,
+    onCellChoose,
     expressionLayers,
     layerZ,
     overlayViewStates,
@@ -1979,6 +2006,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
       mapRef.current?.getView().fit([xmin, -ymax, xmax, -ymin], { padding: [24, 24, 24, 24], duration: 220 });
     },
+    fitBox([x0, y0, x1, y1]) {
+      const pad = Math.max(x1 - x0, y1 - y0, 60) * 0.15;
+      mapRef.current?.getView().fit([x0 - pad, -(y1 + pad), x1 + pad, -(y0 - pad)], { padding: [24, 24, 24, 24], duration: 260 });
+    },
   }));
 
   useEffect(() => {
@@ -2991,10 +3022,130 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         color: state.color,
         fill: state.fill,
         dotSize: 3,
+        selected: cellSelection?.layerId === spec.layer_id ? cellSelection.cells : null,
+        gene: state.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] ?? null : null,
         types: by && data ? { data, colors: typeColors(spec, by, data, state), hidden: data.categories.map((c) => hidden.has(c)), noneColor: NO_TYPE_COLOR, noneHidden: hidden.has("") } : null
       });
     }
-  }, [cellViewStates, cellTypes, project]);
+  }, [cellViewStates, cellTypes, project, cellSelection, cellGenes]);
+
+  // the cell pointed at (here or in an embedding): a ring at its centre
+  const hoverLayerRef = useRef<VectorLayer<VectorSource<VectorFeature>> | null>(null);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const source = new VectorSource<VectorFeature>({ wrapX: false });
+    const layer = new VectorLayer({
+      source,
+      zIndex: 60,
+      style: new Style({ image: new CircleStyle({ radius: 9, stroke: new Stroke({ color: "#ffffff", width: 2.5 }) }) })
+    });
+    map.addLayer(layer);
+    hoverLayerRef.current = layer;
+    return () => {
+      map.removeLayer(layer);
+      hoverLayerRef.current = null;
+    };
+  }, [project]);
+  useEffect(() => {
+    const source = hoverLayerRef.current?.getSource();
+    if (!source) return;
+    source.clear();
+    const centres = hoverCell ? cellCentres[hoverCell.layerId] : null;
+    if (!hoverCell || !centres) return;
+    const x = centres.x[hoverCell.n];
+    const y = centres.y[hoverCell.n];
+    if (!Number.isNaN(x)) source.addFeature(new OlFeature(new OlPoint([x, -y])));
+  }, [hoverCell, cellCentres]);
+
+  // choosing cells on the map: the cell nearest a click (Explore, off any shape), the cells
+  // whose centre is inside an outline drawn around them; the cell pointed at
+  const gridsRef = useRef(new globalThis.Map<CellPoints, PointGrid>());
+  const gridOf = (points: CellPoints): PointGrid => {
+    let grid = gridsRef.current.get(points);
+    if (!grid) {
+      grid = new PointGrid(points, 512);
+      gridsRef.current.set(points, grid);
+    }
+    return grid;
+  };
+  const shownCellLayers = (): CellLayerSpec[] => (project.cells ?? []).filter((spec) => {
+    const layer = layersRef.current.get(`cells:${spec.layer_id}`);
+    return spec.available && layer instanceof CellsLayer && layer.getVisible() && cellCentres[spec.layer_id];
+  });
+  const cellHandlersRef = useRef({ onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking });
+  cellHandlersRef.current = { onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking };
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const nearest = (coordinate: number[], pixels: number) => {
+      const resolution = map.getView().getResolution() ?? 1;
+      for (const spec of cellHandlersRef.current.shownCellLayers()) {
+        const grid = cellHandlersRef.current.gridOf(cellCentres[spec.layer_id]!);
+        const n = grid.nearest(coordinate[0], -coordinate[1], pixels * resolution);
+        if (n !== null) return { layerId: spec.layer_id, n };
+      }
+      return null;
+    };
+    let last: string | null = null;
+    const move = map.on("pointermove", (event) => {
+      const h = cellHandlersRef.current;
+      if (event.dragging || !h.onCellHover) return;
+      const resolution = map.getView().getResolution() ?? 1;
+      // the cell at the pointer: its centre within about a cell's reach
+      const found = nearest(event.coordinate, Math.max(8, 6 / resolution));
+      const key = found ? `${found.layerId}/${found.n}` : null;
+      if (key === last) return;
+      last = key;
+      for (const spec of h.shownCellLayers()) if (spec.layer_id !== found?.layerId) h.onCellHover(spec.layer_id, null);
+      if (found) h.onCellHover(found.layerId, found.n);
+    });
+    const click = map.on("singleclick", (event) => {
+      const h = cellHandlersRef.current;
+      if (!h.cellPicking || !h.onCellChoose) return;
+      const onShape = map.forEachFeatureAtPixel(event.pixel, () => true, { layerFilter: (l) => l instanceof VectorLayer && l !== hoverLayerRef.current, hitTolerance: 3 });
+      if (onShape) return;
+      const resolution = map.getView().getResolution() ?? 1;
+      const found = nearest(event.coordinate, Math.max(8, 6 / resolution));
+      const add = event.originalEvent.shiftKey || event.originalEvent.ctrlKey || event.originalEvent.metaKey;
+      if (found) h.onCellChoose(found.layerId, [found.n], add ? "add" : "replace");
+      else if (!add) for (const spec of h.shownCellLayers()) h.onCellChoose(spec.layer_id, [], "replace");
+    });
+    return () => {
+      unByKey(move);
+      unByKey(click);
+    };
+  }, [project, cellCentres]);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !cellLasso) return;
+    const draw = new Draw({ type: "Polygon", freehand: true });
+    const shift = trackShift(map.getTargetElement());
+    draw.on("drawend", (event) => {
+      const geometry = event.feature.getGeometry();
+      if (!(geometry instanceof OlPolygon)) return;
+      const outline = geometry.getCoordinates()[0].map(([x, y]) => [x, -y] as [number, number]);
+      const h = cellHandlersRef.current;
+      for (const spec of h.shownCellLayers()) {
+        const inside = h.gridOf(cellCentres[spec.layer_id]!).inside(outline);
+        h.onCellChoose?.(spec.layer_id, inside, shift.held() ? "add" : "replace");
+      }
+    });
+    map.addInteraction(draw);
+    return () => {
+      map.removeInteraction(draw);
+      shift.dispose();
+    };
+  }, [cellLasso, cellCentres]);
+
+  // the map follows its frame's size (an embedding opened beside it takes room)
+  useEffect(() => {
+    const target = targetRef.current;
+    if (!target) return;
+    const observer = new ResizeObserver(() => mapRef.current?.updateSize());
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, []);
 
   // transcripts as puncta: one WebGL layer each, drawn in the browser from the transcripts
   useEffect(() => {

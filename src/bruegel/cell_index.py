@@ -48,6 +48,10 @@ GEOMETRY_COLUMNS = ("geometry", "geometry_wkb", "Geometry")
 PLANE_COLUMNS = ("ZIndex", "z_index")
 #: a cell without a type (``CellTypes.codes``)
 NO_TYPE = 65535
+#: pyarrow from several threads at once crashes the process (pyarrow 25: reading a dataset,
+#: even building its filter; zoomed out over 399,120 cells, 2026-11-28): every read of a
+#: table here holds this. A tile's read takes milliseconds.
+ARROW = threading.RLock()
 
 
 def build_cell_index(
@@ -228,8 +232,9 @@ class CellIndex:
         if self._ids is None:
             import pyarrow.parquet as pq
 
-            self._ids = pq.read_table(str(self.folder / "ids.parquet"))["cell"].to_numpy(
-                zero_copy_only=False).astype(str)
+            with ARROW:
+                self._ids = pq.read_table(str(self.folder / "ids.parquet"))["cell"].to_numpy(
+                    zero_copy_only=False).astype(str)
         return self._ids
 
     def number(self) -> dict[str, int]:
@@ -260,16 +265,27 @@ class CellIndex:
         size = TILE * span
         return tx * size, ty * size, (tx + 1) * size, (ty + 1) * size
 
-    def _rows(self, x0: float, y0: float, x1: float, y1: float) -> Any:
-        """The cells whose centre is in a box: their numbers and outlines (WKB)."""
-        import pyarrow.dataset as ds
+    def _outlines(self) -> np.ndarray:
+        """Every cell's outline (WKB), by the cell's number: read once, so that no request
+        reads the table (pyarrow beside shapely in other threads crashed the process,
+        2026-11-28). About 450 bytes a cell (180 MB for 399,120)."""
+        if self._dataset is None:
+            import pyarrow.parquet as pq
 
-        with self._lock:
-            if self._dataset is None:
-                self._dataset = ds.dataset(str(self.folder / "cells.parquet"))
-        f = ((ds.field("cx") >= x0) & (ds.field("cx") < x1)
-             & (ds.field("cy") >= y0) & (ds.field("cy") < y1))
-        return self._dataset.to_table(filter=f, columns=["n", "geometry"])
+            with ARROW:
+                if self._dataset is None:
+                    t = pq.read_table(str(self.folder / "cells.parquet"), columns=["n", "geometry"],
+                                      use_threads=False)
+                    wkb = np.empty(t.num_rows, dtype=object)
+                    wkb[t["n"].to_numpy()] = t["geometry"].to_pylist()
+                    self._dataset = wkb
+        return self._dataset
+
+    def _rows(self, x0: float, y0: float, x1: float, y1: float) -> tuple[np.ndarray, np.ndarray]:
+        """The cells whose centre is in a box: their numbers and outlines (WKB)."""
+        inside = np.flatnonzero((self.cx >= x0) & (self.cx < x1)
+                                & (self.cy >= y0) & (self.cy < y1))
+        return inside, self._outlines()[inside]
 
     def tile(self, level: int, tx: int, ty: int) -> CellTile:
         """A tile's cells (those whose centre is in it): outlines or dots, as its level does."""
@@ -286,9 +302,8 @@ class CellIndex:
             inside = np.flatnonzero((self.cx >= x0) & (self.cx < x1)
                                     & (self.cy >= y0) & (self.cy < y1))
             return CellTile("dots", inside.astype(np.uint32), self.cx[inside], self.cy[inside])
-        rows = self._rows(x0, y0, x1, y1)
-        numbers = rows["n"].to_numpy()
-        geoms = shapely.from_wkb(rows["geometry"].to_numpy(zero_copy_only=False))
+        numbers, wkb = self._rows(x0, y0, x1, y1)
+        geoms = shapely.from_wkb(wkb)
         polys, of_cell = shapely.get_parts(geoms, return_index=True)
         rings, of_poly = shapely.get_rings(polys, return_index=True)
         outer = np.r_[True, of_poly[1:] != of_poly[:-1]] if len(of_poly) else np.empty(0, bool)
@@ -303,12 +318,11 @@ class CellIndex:
         import shapely
 
         r = float(self.about.get("reach") or TILE)
-        rows = self._rows(x - r, y - r, x + r, y + r)
-        if not rows.num_rows:
+        numbers, wkb = self._rows(x - r, y - r, x + r, y + r)
+        if not len(numbers):
             return None
-        geoms = shapely.from_wkb(rows["geometry"].to_numpy(zero_copy_only=False))
-        inside = np.flatnonzero(shapely.contains_xy(geoms, x, y))
-        return int(rows["n"].to_numpy()[inside[0]]) if len(inside) else None
+        inside = np.flatnonzero(shapely.contains_xy(shapely.from_wkb(wkb), x, y))
+        return int(numbers[inside[0]]) if len(inside) else None
 
 
 @dataclass
@@ -342,13 +356,14 @@ def read_cell_types(path: str | Path, index: CellIndex, *, column: str,
     if path.suffix.lower() == ".parquet":
         import pyarrow.parquet as pq
 
-        names = pq.ParquetFile(str(path)).schema_arrow.names
-        idc = _id_column(names, id_column, path)
-        if column not in names:
-            raise ValueError(f"{path.name}: no column {column!r}: it has {', '.join(names)}")
-        t = pq.read_table(str(path), columns=list(dict.fromkeys([idc, column])))
-        ids = [str(v) for v in t[idc].to_pylist()]
-        labels = t[column].to_pylist()
+        with ARROW:
+            names = pq.ParquetFile(str(path)).schema_arrow.names
+            idc = _id_column(names, id_column, path)
+            if column not in names:
+                raise ValueError(f"{path.name}: no column {column!r}: it has {', '.join(names)}")
+            t = pq.read_table(str(path), columns=list(dict.fromkeys([idc, column])))
+            ids = [str(v) for v in t[idc].to_pylist()]
+            labels = t[column].to_pylist()
     else:
         import csv
 
@@ -440,3 +455,180 @@ def cell_types_of(path: str | Path, index: CellIndex, *, column: str,
         while len(_TYPES) > 32:
             _TYPES.popitem(last=False)
     return types
+
+
+@dataclass
+class CellEmbedding:
+    """An embedding of a segmentation's cells (a UMAP): a position each (``xy``, NaN for the
+    cells it leaves out, as a zoom of some cells does), by the cell's number; how many it
+    places and how many rows of its table name no cell of the segmentation."""
+
+    xy: np.ndarray
+    placed: int
+    unmatched: int
+
+    def to_bytes(self, header: dict[str, Any]) -> bytes:
+        """A JSON header (its length first, 4 bytes, little endian; padded to 4 bytes: the
+        cells, how many placed, the positions' extent), then x and y (float32), by the cell's
+        number."""
+        shown = self.xy[~np.isnan(self.xy[:, 0])]
+        extent = ([float(shown[:, 0].min()), float(shown[:, 1].min()),
+                   float(shown[:, 0].max()), float(shown[:, 1].max())] if len(shown) else None)
+        head = json.dumps({**header, "cells": int(len(self.xy)), "placed": self.placed,
+                           "unmatched": self.unmatched, "extent": extent}).encode()
+        head += b" " * (-(len(head) + 4) % 4)
+        return b"".join([len(head).to_bytes(4, "little"), head,
+                         np.ascontiguousarray(self.xy[:, 0], dtype="<f4").tobytes(),
+                         np.ascontiguousarray(self.xy[:, 1], dtype="<f4").tobytes()])
+
+
+def read_embedding(path: str | Path, index: CellIndex, *, x: str = "x", y: str = "y",
+                   id_column: str | None = None) -> CellEmbedding:
+    """An embedding from a table (CSV, TSV or parquet): a column of the cells' ids
+    (``id_column``, else one of ``ID_COLUMNS``, else the first) and their positions."""
+    import pandas as pd
+
+    path = Path(path)
+    if path.suffix.lower() == ".parquet":
+        with ARROW:
+            table = pd.read_parquet(path)
+    else:
+        table = pd.read_csv(path, sep="\t" if path.suffix.lower() in (".tsv", ".tab") else ",")
+    names = [str(c) for c in table.columns]
+    idc = _id_column(names, id_column, path)
+    for c in (x, y):
+        if c not in names:
+            raise ValueError(f"{path.name}: no column {c!r}: it has {', '.join(names)}")
+    number = index.number()
+    found = np.asarray([number.get(str(c), -1) for c in table[idc].tolist()], dtype=np.int64)
+    ok = found >= 0
+    xy = np.full((index.count, 2), np.nan, dtype=np.float32)
+    xy[found[ok], 0] = table[x].to_numpy(dtype=np.float32)[ok]
+    xy[found[ok], 1] = table[y].to_numpy(dtype=np.float32)[ok]
+    return CellEmbedding(xy, int(ok.sum()), int((~ok).sum()))
+
+
+_EMBEDDINGS: OrderedDict[tuple[str, int, int, str, str, str | None, str], CellEmbedding] = \
+    OrderedDict()
+
+
+def embedding_of(path: str | Path, index: CellIndex, *, x: str = "x", y: str = "y",
+                 id_column: str | None = None) -> CellEmbedding:
+    """A table's embedding, read once while the table and the index stay the same."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, x, y, id_column, str(index.folder))
+    with _OPEN_LOCK:
+        got = _EMBEDDINGS.get(key)
+        if got is not None:
+            _EMBEDDINGS.move_to_end(key)
+            return got
+    embedding = read_embedding(p, index, x=x, y=y, id_column=id_column)
+    with _OPEN_LOCK:
+        _EMBEDDINGS[key] = embedding
+        while len(_EMBEDDINGS) > 16:
+            _EMBEDDINGS.popitem(last=False)
+    return embedding
+
+
+def centres_bytes(index: CellIndex) -> bytes:
+    """Each cell's centre (project units) as the browser reads them: a JSON header (its length
+    first, 4 bytes) with how many, then x and y (float32), by the cell's number."""
+    head = json.dumps({"cells": index.count}).encode()
+    head += b" " * (-(len(head) + 4) % 4)
+    return b"".join([len(head).to_bytes(4, "little"), head,
+                     np.ascontiguousarray(index.cx, dtype="<f4").tobytes(),
+                     np.ascontiguousarray(index.cy, dtype="<f4").tobytes()])
+
+
+class CellMatrix:
+    """A segmentation's counts by gene: an AnnData of the cells by gene, CSC, in a zarr zip
+    (10x's ``csc_cell_feature_matrix.zarr.zip``), read a gene at a time; each value by the
+    cell's number in the index (cells of the index it lacks: 0). Its genes are those of
+    ``feature_type`` Gene Expression (all, when it says no types)."""
+
+    def __init__(self, path: str | Path, index: CellIndex):
+        from .tenx_insitu import _text, open_zip
+
+        self.path = Path(path)
+        root = open_zip(self.path)
+        x = root["X"]
+        if x.attrs.get("encoding-type") != "csc_matrix":
+            raise ValueError(f"{self.path.name}: counts by gene (CSC) expected")
+        self.indptr = np.asarray(x["indptr"][:], dtype=np.int64)
+        self.indices, self.data = x["indices"], x["data"]
+        var = root["var"]
+        names = _text(var["feature_name"][:] if "feature_name" in var else var["_index"][:])
+        keep = np.ones(len(names), dtype=bool)
+        if "feature_type" in var:
+            kind = var["feature_type"]
+            codes = np.asarray(kind["codes"][:], dtype=np.int64)
+            categories = _text(kind["categories"][:]).tolist()
+            if "Gene Expression" in categories:
+                keep = codes == categories.index("Gene Expression")
+        self.names = [str(n) for n in names]
+        self._column = {n.casefold(): i for i, n in enumerate(self.names) if keep[i]}
+        self.genes = sorted((n for i, n in enumerate(self.names) if keep[i]), key=str.casefold)
+        obs = root["obs"]
+        ids = _text(obs["barcode"][:] if "barcode" in obs else obs["_index"][:])
+        number = index.number()
+        self.row_to_cell = np.asarray([number.get(c, -1) for c in ids.tolist()], dtype=np.int64)
+        self.count = index.count
+        self._lock = threading.Lock()
+
+    def find(self, name: str) -> int | None:
+        return self._column.get(name.strip().casefold())
+
+    def search(self, text: str, limit: int = 20) -> list[str]:
+        """Genes whose name starts with ``text`` first, then those holding it."""
+        t = text.strip().casefold()
+        if not t:
+            return self.genes[:limit]
+        first = [g for g in self.genes if g.casefold().startswith(t)]
+        then = [g for g in self.genes if t in g.casefold() and not g.casefold().startswith(t)]
+        return (first + then)[:limit]
+
+    def values(self, column: int) -> np.ndarray:
+        """A gene's count in each cell, by the cell's number (float32)."""
+        start, stop = int(self.indptr[column]), int(self.indptr[column + 1])
+        with self._lock:
+            rows = np.asarray(self.indices[start:stop], dtype=np.int64)
+            counts = np.asarray(self.data[start:stop], dtype=np.float32)
+        out = np.zeros(self.count, dtype=np.float32)
+        cells = self.row_to_cell[rows]
+        ok = cells >= 0
+        out[cells[ok]] = counts[ok]
+        return out
+
+
+def gene_bytes(values: np.ndarray, header: dict[str, Any]) -> bytes:
+    """A gene's values by the cell's number as the browser reads them: a JSON header (how
+    many cells hold it, the highest value, the 99th percentile of those above 0), then a
+    float32 a cell."""
+    above = values[values > 0]
+    head = json.dumps({**header, "cells": int(len(values)), "nonzero": int(len(above)),
+                       "max": float(above.max()) if len(above) else 0.0,
+                       "p99": float(np.percentile(above, 99)) if len(above) else 0.0}).encode()
+    head += b" " * (-(len(head) + 4) % 4)
+    return len(head).to_bytes(4, "little") + head + values.astype("<f4").tobytes()
+
+
+_MATRICES: OrderedDict[tuple[str, int, int, str], CellMatrix] = OrderedDict()
+
+
+def matrix_of(path: str | Path, index: CellIndex) -> CellMatrix:
+    """A segmentation's counts by gene, opened once while the file and the index stay the same."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, str(index.folder))
+    with _OPEN_LOCK:
+        got = _MATRICES.get(key)
+        if got is not None:
+            _MATRICES.move_to_end(key)
+            return got
+    matrix = CellMatrix(p, index)
+    with _OPEN_LOCK:
+        _MATRICES[key] = matrix
+        while len(_MATRICES) > 4:
+            _MATRICES.popitem(last=False)
+    return matrix

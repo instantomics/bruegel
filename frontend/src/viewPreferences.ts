@@ -628,6 +628,7 @@ export function loadCellViewStates(project: ProjectDetail): CellViewStates {
       states[layerId] = {
         color: typeof value.color === "string" && COLOR_PATTERN.test(value.color) ? value.color : start.color,
         color_by: by,
+        gene: typeof value.gene === "string" && spec.gene_url ? value.gene : null,
         fill: typeof value.fill === "number" && value.fill >= 0 && value.fill <= 1 ? value.fill : start.fill,
         hidden: value.hidden && typeof value.hidden === "object" ? value.hidden : {},
         colors: value.colors && typeof value.colors === "object" ? value.colors : {}

@@ -142,6 +142,8 @@ def _project(tmp_path: Path):
     ci.build_cell_index(tmp_path / "cells.parquet", root / "cells", transform_xy=(2, 2, 0, 0),
                         extent_xy=(SIDE, SIDE))
     (root / "types.csv").write_text("EntityID,leiden\nc-2-0,B\nc-1-0,A\n")
+    # a zoom of two cells, and a row of a cell the segmentation lacks
+    (root / "umap.csv").write_text("cell_id,x,y\nc-2-0,1.5,-2\nc-1-0,3,4\nnope,0,0\n")
     raster = open_group_v2(str(root / "image.zarr"))
     create_array(raster, "0", data=np.zeros((3, 64, 64), dtype=np.uint8), chunks=(3, 64, 64))
     raster.attrs["multiscales"] = [{"version": "0.4", "axes": [
@@ -154,7 +156,8 @@ def _project(tmp_path: Path):
         "cells": [{"layer_id": "vizgen", "label": "Vizgen's cells", "index_path": "cells",
                    "color": "#ff00ff", "color_by": "leiden",
                    "types": [{"types_id": "leiden", "label": "Leiden", "path": "types.csv",
-                              "column": "leiden", "colors": {"A": "#00ff00"}}]}],
+                              "column": "leiden", "colors": {"A": "#00ff00"}}],
+                   "embeddings": [{"embedding_id": "umap", "label": "UMAP", "path": "umap.csv"}]}],
         "layer_order": ["cells:vizgen", "raster:image"],
     }, root)
 
@@ -197,3 +200,68 @@ def test_the_server_describes_and_sends_cells(tmp_path):
     assert got["cell"] == "c-2-0" and got["types"] == {"leiden": "B"}
     assert client.get(layer["at_url"], params={"x": 150, "y": 30}).json() == {"cell": None}
     assert client.get("/api/v1/annotations/p/cells/vizgen/types/nope.bin").status_code == 404
+
+
+def test_an_embedding_and_the_centres_by_the_cells_number(tmp_path):
+    client = _client(_project(tmp_path))
+    layer = client.get("/api/v1/annotations/p").json()["cells"][0]
+    assert [(e["embedding_id"], e["label"]) for e in layer["embeddings"]] == [("umap", "UMAP")]
+    body = client.get(layer["embeddings"][0]["url"]).content
+    head, at = _read(body)
+    assert (head["cells"], head["placed"], head["unmatched"]) == (625, 2, 1)
+    assert head["extent"] == [1.5, -2.0, 3.0, 4.0]
+    xy = np.frombuffer(body, "<f4", 2 * head["cells"], at).reshape(2, -1)
+    index = ci.open_cell_index(tmp_path / "section" / "cells")
+    n = index.number()["c-1-0"]
+    assert xy[:, n].tolist() == [3.0, 4.0] and int(np.isnan(xy[0]).sum()) == 623
+    body = client.get(layer["centres_url"]).content
+    head, at = _read(body)
+    centres = np.frombuffer(body, "<f4", 2 * head["cells"], at).reshape(2, -1)
+    assert centres[:, n].tolist() == index.centres[n].tolist()
+    assert client.get("/api/v1/annotations/p/cells/vizgen/embeddings/nope.bin").status_code == 404
+
+
+def _matrix(path: Path) -> None:
+    """Counts by gene (CSC) of three cells, two of them the segmentation's: Alpha 5 in c-2-0
+    and 1 in c-1-0, Beta 7 in a cell it lacks; a control codeword left out of the genes."""
+    import zarr
+    from zarr.storage import ZipStore
+
+    store = ZipStore(str(path), mode="w")
+    root = zarr.open_group(store, mode="w", zarr_format=2)
+    obs = root.create_group("obs")
+    barcode = obs.create_array("barcode", shape=(3,), dtype=str)
+    barcode[:] = np.array(["c-2-0", "c-1-0", "elsewhere"])
+    var = root.create_group("var")
+    names = var.create_array("feature_name", shape=(3,), dtype=str)
+    names[:] = np.array(["Alpha", "Beta", "NegControlCodeword_0001"])
+    kind = var.create_group("feature_type")
+    kind.create_array("codes", data=np.array([0, 0, 1], dtype=np.int8))
+    categories = kind.create_array("categories", shape=(2,), dtype=str)
+    categories[:] = np.array(["Gene Expression", "Negative Control Codeword"])
+    x = root.create_group("X")
+    x.attrs.update({"encoding-type": "csc_matrix", "shape": [3, 3]})
+    x.create_array("indptr", data=np.array([0, 2, 3, 3], dtype=np.int64))
+    x.create_array("indices", data=np.array([0, 1, 2], dtype=np.int64))
+    x.create_array("data", data=np.array([5, 1, 7], dtype=np.int32))
+    store.close()
+
+
+def test_a_genes_count_in_each_cell(tmp_path):
+    project = _project(tmp_path)
+    _matrix(tmp_path / "section" / "matrix.zarr.zip")
+    layer = dict(project.config.cells[0].model_dump())
+    layer["matrix_path"] = "matrix.zarr.zip"
+    config = {**project.config.model_dump(), "cells": [layer]}
+    client = _client(project_from_config(config, tmp_path / "section"))
+    spec = client.get("/api/v1/annotations/p").json()["cells"][0]
+    assert client.get(spec["gene_search_url"], params={"q": "a"}).json() == {
+        "genes": ["Alpha", "Beta"], "count": 2}
+    body = client.get(spec["gene_url"], params={"name": "alpha"}).content
+    head, at = _read(body)
+    values = np.frombuffer(body, "<f4", head["cells"], at)
+    index = ci.open_cell_index(tmp_path / "section" / "cells")
+    n = index.number()
+    assert head["gene"] == "Alpha" and head["nonzero"] == 2 and head["max"] == 5.0
+    assert values[n["c-2-0"]] == 5.0 and values[n["c-1-0"]] == 1.0 and values.sum() == 6.0
+    assert client.get(spec["gene_url"], params={"name": "NegControlCodeword_0001"}).status_code == 404

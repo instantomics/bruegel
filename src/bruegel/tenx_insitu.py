@@ -40,8 +40,10 @@ MATRIX = "cell_feature_matrix.zarr.zip"
 EXPERIMENT = "experiment.spatial"
 #: the stains of ``morphology_2d``, by file name; a stain's own name follows ``chNNNN_``
 MORPHOLOGY = "morphology_2d"
-#: a transcript's quality as the index's certainty (0 to 1): its Phred score over this
+#: a transcript's quality as the index's certainty (0 to 1): its Phred score over this, and
+#: the certainties offered: Q 20 (1 in 100 wrong, by the score) and Q 30 (1 in 1,000)
 QUALITY_SCALE = 60.0
+QUALITY = {"name": "Q", "scale": QUALITY_SCALE, "steps": [20, 30]}
 #: the polygon sets of ``cells.zarr.zip``
 NUCLEUS, CELL = 0, 1
 

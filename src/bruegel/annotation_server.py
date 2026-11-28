@@ -491,6 +491,8 @@ class TranscriptCertainty(ApiModel):
     score: float | None = None
     kept: float = 1.0
     misidentified: float | None = None
+    #: a quality's step it is (Q ≥ 20), when the scores are a quality
+    label: str | None = None
 
 
 class TranscriptLayerDescriptor(ApiModel):

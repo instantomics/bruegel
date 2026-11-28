@@ -25,6 +25,7 @@ function percent(share: number): string {
 function certaintyLabel(c: TranscriptCertainty): string {
   if (c.score === null) return c.misidentified !== null ? `All · ≈ ${percent(c.misidentified)} misidentified` : "All";
   const kept = `${percent(c.kept)} kept`;
+  if (c.label) return `${c.label} · ${kept}`;
   return c.misidentified !== null ? `≈ ${percent(c.misidentified)} misidentified · ${kept}` : `Score ≥ ${c.score} · ${kept}`;
 }
 

@@ -7,6 +7,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
+import pytest
 import pyarrow.parquet as pq
 import shapely
 import zarr
@@ -115,7 +116,7 @@ def test_transcripts_genes_and_negative_controls_with_their_quality(tmp_path):
     assert blanks == {"NegControlCodeword_0001"}
     about = ti.build_transcript_index_from(
         batches, tmp_path / "index", transform_xy=(10, 10, 0, 0), extent_xy=(100, 100),
-        has_z=True, has_score=True, blank=lambda n: n in blanks)
+        has_z=True, has_score=True, blank=lambda n: n in blanks, quality=tx.QUALITY)
     ix = ti.TranscriptIndex(tmp_path / "index")
     # the unassigned codeword is left out; UMOD has two codewords
     assert dict(zip(ix.names, ix.totals.tolist())) == {"ACTB": 1, "NegControlCodeword_0001": 1,
@@ -127,3 +128,9 @@ def test_transcripts_genes_and_negative_controls_with_their_quality(tmp_path):
     # quality 20 and more: the control (10) and none of the genes' go
     strict = ix.tile(0, 0, 0, None, score=20 / tx.QUALITY_SCALE)
     assert sorted(strict.x.tolist()) == [10.0, 20.0, 50.0]
+    # the certainties offered: the quality's steps, each with what it keeps of the genes'
+    choices = ti.certainty_choices(about)
+    assert [c.get("label") for c in choices] == [None, "Q ≥ 20", "Q ≥ 30"]
+    assert [c["kept"] for c in choices] == [1.0, 1.0, pytest.approx(2 / 3, abs=1e-4)]
+    q30 = ix.tile(0, 0, 0, None, score=choices[2]["score"])
+    assert sorted(q30.x.tolist()) == [10.0, 50.0]

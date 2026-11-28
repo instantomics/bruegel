@@ -104,6 +104,8 @@ export interface TranscriptCertainty {
   score: number | null;
   kept: number;
   misidentified: number | null;
+  /** a quality's step it is (Q ≥ 20), when the scores are a quality */
+  label?: string | null;
 }
 
 /** A table of a segmentation's cells by type: each cell's type at ``url`` (binary). */

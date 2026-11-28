@@ -135,6 +135,7 @@ def build_transcript_index_from(
     has_score: bool = False,
     blank: Callable[[str], bool] = is_blank,
     band_rows: int = BAND_ROWS,
+    quality: dict[str, Any] | None = None,
     seed: int = 0,
 ) -> dict[str, Any]:
     """Build the index of the transcripts a reader gives in ``batches`` (``TranscriptBatch``) at
@@ -142,7 +143,9 @@ def build_transcript_index_from(
     controls), for the certainty. Built in two passes, so that what it holds in memory is a band
     of tiles (``band_rows`` rows of them), not the section: the first writes each transcript to
     the file of its band (beside the index, removed after) and counts genes and certainty; the
-    second sorts one band at a time into the index's columns. What it holds."""
+    second sorts one band at a time into the index's columns. ``quality``: the scores are a
+    quality on a scale ({"name": "Q", "scale": 60, "steps": [20, 30]}: a Phred score over
+    60): the certainties offered are its steps, each with what it keeps. What it holds."""
     started = time.time()
     destination = Path(destination)
     staging = destination.with_name(destination.name + ".part")
@@ -282,6 +285,9 @@ def build_transcript_index_from(
     is_blank_name[renumber] = np.asarray(blanks, dtype=bool)
     certainty = (_certainty(hist_real, hist_blank, int(is_blank_name.sum()),
                             int((~is_blank_name).sum())) if has_score else None)
+    if certainty is not None and quality:
+        certainty["quality"] = _quality(hist_real, hist_blank, int(is_blank_name.sum()),
+                                        int((~is_blank_name).sum()), quality)
     levels = 1 + max(0, math.ceil(math.log2(max(cols, rows))))
     plane_list = sorted(planes) if has_z else [0.0]
     about = {"format": FORMAT, "tile": TILE, "cols": cols, "rows": rows, "levels": levels,
@@ -296,6 +302,25 @@ def build_transcript_index_from(
         shutil.rmtree(destination)
     staging.rename(destination)
     return about
+
+
+def _quality(real: np.ndarray, blank: np.ndarray, n_blank: int, n_real: int,
+             quality: dict[str, Any]) -> dict[str, Any]:
+    """The certainties of a quality's steps (a Phred score's 20 and 30): each its score as the
+    tiles take it, its name, the share of the genes' transcripts it keeps and, with blanks, the
+    share of those likely misidentified."""
+    name, scale = str(quality.get("name") or "Q"), float(quality["scale"])
+    total = int(real.sum())
+    choices = []
+    for step in quality.get("steps") or ():
+        score = round(float(step) / scale, 6)
+        least = math.ceil(score * SCORE_STEPS - 1e-6)
+        kept = int(real[least:].sum())
+        wrong = (round(int(blank[least:].sum()) / n_blank * n_real / kept, 5)
+                 if n_blank and kept else None)
+        choices.append({"score": score, "label": f"{name} ≥ {step:g}",
+                        "kept": round(kept / total, 5) if total else 0.0, "misidentified": wrong})
+    return {"name": name, "scale": scale, "choices": choices}
 
 
 def _certainty(real: np.ndarray, blank: np.ndarray, n_blank: int, n_real: int) -> dict[str, Any]:
@@ -334,6 +359,8 @@ def certainty_choices(about: dict[str, Any]) -> list[dict[str, Any]]:
     curve = c["curve"]
     score, kept, wrong = curve[0]
     out = [{"score": None, "kept": 1.0, "misidentified": wrong}]
+    if c.get("quality"):  # a quality's own steps (Phred: Q >= 20, Q >= 30)
+        return out + [dict(q) for q in c["quality"]["choices"]]
     if wrong is not None:
         for target in MISIDENTIFIED:
             if target >= wrong:

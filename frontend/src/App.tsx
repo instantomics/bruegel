@@ -55,6 +55,10 @@ loadProfileViewPreferences,
 loadExpressionViewStates,
 loadRasterChannelStates,
 saveRasterChannelStates,
+loadTranscriptViewStates,
+saveTranscriptViewStates,
+loadCellViewStates,
+saveCellViewStates,
 saveExpressionViewStates,
 loadOverlayViewStates,
 mergeRestoredOverlayCategories,
@@ -78,6 +82,9 @@ AnnotationRegion,CellTranscriptDensityResponse,
 CellViewColorBy,ExpressionViewState,
 ExpressionViewStates,
 RasterChannelStates,
+TranscriptViewStates,
+CellViewStates,
+CellTypesData,
 GeometryKind,LayerSettings,OverlayCategory,OverlayViewState,
 OverlayViewStates,
 PolygonOperation,
@@ -99,6 +106,10 @@ import {
 } from "./layerStack";
 import { AddLayerMenu,LayerList } from "./layerList";
 import { RasterChannels } from "./RasterChannels";
+import { TranscriptsControl } from "./TranscriptsControl";
+import { CellsControl } from "./CellsControl";
+import { readCellTypes } from "./CellsLayer";
+import type { PunctaStatus } from "./PunctaLayer";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
@@ -144,6 +155,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
   const [rasterChannelStates, setRasterChannelStates] = useState<RasterChannelStates>({});
+  const [transcriptViewStates, setTranscriptViewStates] = useState<TranscriptViewStates>({});
+  const [punctaStatus, setPunctaStatus] = useState<Record<string, PunctaStatus>>({});
+  const [cellViewStates, setCellViewStates] = useState<CellViewStates>({});
+  // the tables of types read, by "<layer>/<types>" (null: being read or not readable)
+  const [cellTypes, setCellTypes] = useState<Record<string, CellTypesData | null>>({});
   const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
   const [backdrop, setBackdrop] = useState<Backdrop | null>(null);
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
@@ -348,6 +364,9 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setCombineWithMode(null);
         setExpressionViewStates(loadExpressionViewStates(detail));
         setRasterChannelStates(loadRasterChannelStates(detail));
+        setTranscriptViewStates(loadTranscriptViewStates(detail));
+        setCellViewStates(loadCellViewStates(detail));
+        setCellTypes({});
         setLayerStack(loadLayerStack(detail));
         setBackdrop(loadBackdrop(detail.project_id));
         setAnnotationOverlayStates(restoredOverlayStates);
@@ -568,6 +587,35 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!project || !overlayPreferencesReady) return;
     saveRasterChannelStates(project.project_id, rasterChannelStates);
   }, [project, overlayPreferencesReady, rasterChannelStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveTranscriptViewStates(project.project_id, transcriptViewStates);
+  }, [project, overlayPreferencesReady, transcriptViewStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveCellViewStates(project.project_id, cellViewStates);
+  }, [project, overlayPreferencesReady, cellViewStates]);
+
+  // a table of types is read when it first colours its cells
+  useEffect(() => {
+    if (!project) return;
+    for (const spec of project.cells ?? []) {
+      const by = cellViewStates[spec.layer_id]?.color_by;
+      const types = spec.types.find((t) => t.types_id === by);
+      const key = `${spec.layer_id}/${by}`;
+      if (!types || key in cellTypes) continue;
+      setCellTypes((all) => ({ ...all, [key]: null }));
+      void fetch(new URL(types.url, window.location.href), { headers: { Accept: "application/octet-stream" } })
+        .then((response) => {
+          if (!response.ok) throw new Error(`types ${response.status}`);
+          return response.arrayBuffer();
+        })
+        .then((buffer) => setCellTypes((all) => ({ ...all, [key]: readCellTypes(buffer) })))
+        .catch(() => undefined);
+    }
+  }, [project, cellViewStates, cellTypes]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -2121,6 +2169,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     if (kind === "overlay") return project!.overlays.find((item) => item.overlay_id === id)?.label ?? id;
     if (kind === "group") return project!.groups.find((item) => item.group_id === id)?.label ?? id;
+    if (kind === "transcripts") return (project!.transcripts ?? []).find((item) => item.layer_id === id)?.label ?? id;
+    if (kind === "cells") return (project!.cells ?? []).find((item) => item.layer_id === id)?.label ?? id;
     const instance = expressionInstances.find((item) => item.layerId === id);
     return instance ? expressionLayerLabel(instance) : id;
   }
@@ -2261,6 +2311,38 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               />
             )}
             </div>;
+    }
+    if (kind === "cells") {
+      const spec = (project!.cells ?? []).find((item) => item.layer_id === id);
+      const state = cellViewStates[id];
+      if (!spec || !state) return null;
+      return (
+        <CellsControl
+          key={spec.layer_id}
+          spec={spec}
+          setting={layerSettings[`cells:${spec.layer_id}`]}
+          viewState={state}
+          types={state.color_by ? cellTypes[`${spec.layer_id}/${state.color_by}`] ?? null : null}
+          onLayerChange={(change) => updateLayer(`cells:${spec.layer_id}`, change)}
+          onViewStateChange={(next) => setCellViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
+        />
+      );
+    }
+    if (kind === "transcripts") {
+      const spec = (project!.transcripts ?? []).find((item) => item.layer_id === id);
+      const state = transcriptViewStates[id];
+      if (!spec || !state) return null;
+      return (
+        <TranscriptsControl
+          key={spec.layer_id}
+          spec={spec}
+          setting={layerSettings[`transcripts:${spec.layer_id}`]}
+          viewState={state}
+          status={punctaStatus[spec.layer_id]}
+          onLayerChange={(change) => updateLayer(`transcripts:${spec.layer_id}`, change)}
+          onViewStateChange={(next) => setTranscriptViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
+        />
+      );
     }
     if (kind === "expression") {
       const instance = expressionInstances.find((item) => item.layerId === id);
@@ -3092,6 +3174,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
               rasterChannelStates={rasterChannelStates}
+              transcriptViewStates={transcriptViewStates}
+              onTranscriptStatus={(layerId, status) => setPunctaStatus((all) => ({ ...all, [layerId]: status }))}
+              cellViewStates={cellViewStates}
+              cellTypes={cellTypes}
               expressionLayers={expressionInstances}
               layerZ={mapLayerZ}
               overlayViewStates={mapOverlayViewStates}

@@ -40,6 +40,8 @@ export function defaultOrder(project: ProjectDetail): string[] {
   const defaults = [
     ...project.overlays.map((overlay) => `overlay:${overlay.overlay_id}`),
     ...groups.map((group) => `group:${group.group_id}`),
+    ...(project.transcripts ?? []).map((layer) => `transcripts:${layer.layer_id}`),
+    ...(project.cells ?? []).map((layer) => `cells:${layer.layer_id}`),
     ...project.expressions.map((expression) => `expression:${expression.expression_id}`),
     ...rasters.stacks.map((stack) => `rasterstack:${stack.id}`),
     ...rasters.ordinary.map((raster) => `raster:${raster.raster_id}`)

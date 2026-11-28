@@ -98,6 +98,14 @@ export function initialLayerSettings(
       `expression:${layer.expression_id}`,
       { visible: layer.available && layer.visible, opacity: layer.opacity }
     ]),
+    ...(project.transcripts ?? []).map((layer) => [
+      `transcripts:${layer.layer_id}`,
+      { visible: layer.available && layer.visible, opacity: layer.opacity }
+    ]),
+    ...(project.cells ?? []).map((layer) => [
+      `cells:${layer.layer_id}`,
+      { visible: layer.available && layer.visible, opacity: layer.opacity }
+    ]),
     ...project.groups.map((layer) => [
       `group:${layer.group_id}`,
       { visible: layer.visible, opacity: layer.opacity }

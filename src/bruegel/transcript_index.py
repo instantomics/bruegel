@@ -1,0 +1,504 @@
+"""Transcripts as puncta: an index of every transcript of a section, read a map tile at a time.
+
+Every transcript is kept as itself: its position in the project's coordinates (x, y, as the
+image's pixels), its plane (z) and its gene. Sorted by map tile (``TILE`` project pixels at full
+resolution), then gene, then at random, so that
+
+- a tile's transcripts of one gene are one run of rows, found in a table of runs
+  (``runs_cell``, ``runs_gene``, ``runs_start``, ``runs_len``): a tile of a few genes reads only
+  those rows, whatever the number of genes (one 2-byte number each, up to 65,535);
+- a run's first rows are a random sample of it: zoomed out, a gene shows one share of its
+  transcripts at each level, the same in every tile of that level (set by its densest tile:
+  at most ``GENE_CAP`` there), so that how dense its puncta look follows how dense it is, with
+  no edges between tiles; each run gives that share of its rows, rounded up or down at random
+  (a sparse corner is not drawn denser than it is). A tile says how many it shows of how many
+  (sampled per gene: a rare gene keeps all its puncta);
+- all transcripts at once (one colour), zoomed out, are every n-th row, the same n in every
+  tile of a level (at most ``ALL_CAP`` in its densest tile);
+- a transcript's certainty (its decoder's score, 0 to 1), when the table has one, is kept
+  too (``score``): a tile can show only those above a score, and the index says, for each
+  score, how many of the genes' transcripts it keeps and, from the blank barcodes (genes
+  named ``Blank...``), how many of those are likely misidentified (``certainty``).
+
+Columns are plain ``.npy`` files, read in place (memory-mapped): the index is not loaded whole,
+by the server or the browser. Built once from a table of transcripts (parquet), read in row
+groups.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+FORMAT = 1
+#: how a tile is sampled, in its URL: a browser keeps no tile of an earlier way
+SAMPLING = 2
+#: a tile at full resolution, in project pixels (as the rasters' tiles)
+TILE = 512
+#: zoomed out: about this many transcripts of one gene in its densest tile of a level (the
+#: others show the same share of theirs)
+GENE_CAP = 16_384
+#: zoomed out: about this many transcripts in the densest tile of a level when all are asked for
+ALL_CAP = 60_000
+#: the bits of a sort key: cell, gene, random
+_CELL_BITS, _GENE_BITS, _RAND_BITS = 24, 20, 19
+#: an index's column files and their types
+COLUMNS = {"x": np.float32, "y": np.float32, "z": np.float32, "gene": np.uint16}
+#: the certainty, when the table has one: its score (0 to 1) in 65,535 steps
+SCORE_STEPS = 65_535
+#: certainty: the shares likely misidentified to offer (of those the section reaches)
+MISIDENTIFIED = (0.05, 0.04, 0.03, 0.02, 0.01, 0.005, 0.0025)
+
+
+def build_transcript_index(
+    source: str | Path,
+    destination: str | Path,
+    *,
+    x: str,
+    y: str,
+    gene: str,
+    z: str | None = None,
+    transform_xy: Sequence[float] = (1.0, 1.0, 0.0, 0.0),
+    extent_xy: Sequence[float] | None = None,
+    score: str | None = None,
+    seed: int = 0,
+) -> dict[str, Any]:
+    """Build the index of a table of transcripts (a parquet file) at ``destination`` (a folder,
+    written beside it and renamed when complete). ``x``, ``y``, ``z``, ``gene``, ``score``
+    (the decoder's certainty, 0 to 1): its columns;
+    ``transform_xy`` (scale x, scale y, offset x, offset y) takes its x and y to project pixels;
+    ``extent_xy`` (width, height) the project's, else the transcripts' own. What it holds."""
+    import pyarrow.parquet as pq
+
+    started = time.time()
+    destination = Path(destination)
+    staging = destination.with_name(destination.name + ".part")
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    sx, sy, ox, oy = (float(v) for v in transform_xy)
+
+    pf = pq.ParquetFile(str(source))
+    names: dict[str, int] = {}
+    xs, ys, zs, gs, ss = [], [], [], [], []
+    columns = [x, y, gene, *([z] if z else []), *([score] if score else [])]
+    for batch in pf.iter_batches(batch_size=4_000_000, columns=columns):
+        bx = batch.column(x).to_numpy(zero_copy_only=False)
+        by = batch.column(y).to_numpy(zero_copy_only=False)
+        xs.append((bx * sx + ox).astype(np.float32))
+        ys.append((by * sy + oy).astype(np.float32))
+        zs.append(batch.column(z).to_numpy(zero_copy_only=False).astype(np.float32) if z
+                  else np.zeros(len(bx), dtype=np.float32))
+        if score:
+            ss.append(batch.column(score).to_numpy(zero_copy_only=False).astype(np.float32))
+        codes = batch.column(gene).dictionary_encode()
+        local = codes.dictionary.to_pylist()
+        remap = np.asarray([names.setdefault(str(g), len(names)) for g in local], dtype=np.int64)
+        gs.append(remap[codes.indices.to_numpy(zero_copy_only=False)])
+    if not xs:
+        raise ValueError(f"{source}: no transcripts")
+    if len(names) >= 2 ** 16:
+        raise ValueError(f"{len(names)} genes: at most 65,535")
+    px = np.concatenate(xs)
+    del xs
+    py = np.concatenate(ys)
+    del ys
+    pz = np.concatenate(zs)
+    del zs
+    pg = np.concatenate(gs)
+    del gs
+    # genes by name: their numbers in the index
+    order_names = sorted(names, key=str.casefold)
+    renumber = np.empty(len(names), dtype=np.int64)
+    for new, name in enumerate(order_names):
+        renumber[names[name]] = new
+    pg = renumber[pg]
+    scores = np.concatenate(ss) if score else None
+    del ss
+    certainty = _certainty(scores, pg, order_names) if scores is not None else None
+
+    width, height = (float(v) for v in extent_xy) if extent_xy else (
+        float(max(px.max(), 1.0)), float(max(py.max(), 1.0)))
+    cols = max(1, math.ceil(width / TILE))
+    rows = max(1, math.ceil(height / TILE))
+    if cols * rows >= 2 ** _CELL_BITS:
+        raise ValueError("the section is too large for this index's tiles")
+    cx = np.clip((px // TILE).astype(np.int64), 0, cols - 1)
+    cy = np.clip((py // TILE).astype(np.int64), 0, rows - 1)
+    cell = cy * cols + cx
+    del cx, cy
+    rng = np.random.default_rng(seed)
+    key = ((cell << (_GENE_BITS + _RAND_BITS)) | (pg << _RAND_BITS)
+           | rng.integers(0, 2 ** _RAND_BITS, len(cell), dtype=np.int64))
+    del cell
+    order = np.argsort(key, kind="stable")
+    key = key[order]
+    for name, values in (("x", px), ("y", py), ("z", pz), ("gene", pg)):
+        np.save(staging / f"{name}.npy", values[order].astype(COLUMNS[name]))
+    if scores is not None:
+        np.save(staging / "score.npy", np.rint(np.clip(scores[order], 0, 1) * SCORE_STEPS)
+                .astype(np.uint16))
+    del px, py, pz, order, scores
+    # the runs: one per tile and gene
+    run_key = key >> _RAND_BITS
+    del key
+    starts = np.flatnonzero(np.r_[True, run_key[1:] != run_key[:-1]])
+    lengths = np.diff(np.r_[starts, len(run_key)])
+    run_ids = run_key[starts]
+    del run_key
+    np.save(staging / "runs_cell.npy", (run_ids >> _GENE_BITS).astype(np.int32))
+    np.save(staging / "runs_gene.npy", (run_ids & (2 ** _GENE_BITS - 1)).astype(np.uint16))
+    np.save(staging / "runs_start.npy", starts.astype(np.int64))
+    np.save(staging / "runs_len.npy", lengths.astype(np.int32))
+    totals = np.bincount(pg, minlength=len(order_names)).astype(np.int64)
+    del pg
+    levels = 1 + max(0, math.ceil(math.log2(max(cols, rows))))
+    n = int(lengths.sum())
+    z_values = np.load(staging / "z.npy", mmap_mode="r")
+    zmin, zmax = float(z_values.min()), float(z_values.max())
+    planes = sorted({float(v) for v in np.unique(np.asarray(z_values[: 5_000_000]))}) \
+        if z else [0.0]
+    about = {"format": FORMAT, "tile": TILE, "cols": cols, "rows": rows, "levels": levels,
+             "extent": [width, height], "transcripts": n, "genes": len(order_names),
+             "z": [zmin, zmax], "planes": planes if len(planes) <= 64 else None,
+             "gene_cap": GENE_CAP, "all_cap": ALL_CAP, "certainty": certainty,
+             "seconds": round(time.time() - started)}
+    (staging / "genes.json").write_text(json.dumps(
+        {"names": order_names, "totals": totals.tolist()}), encoding="utf-8")
+    (staging / "index.json").write_text(json.dumps(about, indent=1), encoding="utf-8")
+    if destination.exists():
+        shutil.rmtree(destination)
+    staging.rename(destination)
+    return about
+
+
+def _certainty(scores: np.ndarray, genes: np.ndarray, names: list[str]) -> dict[str, Any]:
+    """For scores from the lowest to the highest: the share of the genes' transcripts at or
+    above it, and, when there are blank barcodes, the share of those likely misidentified:
+    a blank's transcripts a barcode, times the genes' barcodes, of the genes' transcripts."""
+    blank = np.asarray([n.casefold().startswith("blank") for n in names])
+    is_blank = blank[genes]
+    real = np.sort(scores[~is_blank])
+    blanks = np.sort(scores[is_blank])
+    n_blank, n_real = int(blank.sum()), int((~blank).sum())
+    steps = np.unique(np.round(np.quantile(real, np.linspace(0, 0.995, 200)), 4)) \
+        if len(real) else np.empty(0)
+    curve = []
+    for t in steps:
+        kept = len(real) - int(np.searchsorted(real, t, side="left"))
+        wrong = None
+        if n_blank and kept:
+            b = len(blanks) - int(np.searchsorted(blanks, t, side="left"))
+            wrong = round(b / n_blank * n_real / kept, 5)
+        curve.append([float(t), round(kept / len(real), 5), wrong])
+    return {"blanks": n_blank, "genes": n_real, "curve": curve}
+
+
+def certainty_choices(about: dict[str, Any]) -> list[dict[str, Any]]:
+    """The certainties to offer: all transcripts (the lowest score), then the lowest score at
+    which at most 5%, 4%, ... are likely misidentified (with blank barcodes), else the scores
+    that keep 90%, 75% and 50%. Each: its score, the share kept, the share likely
+    misidentified (None without blanks)."""
+    c = about.get("certainty")
+    if not c or not c.get("curve"):
+        return []
+    curve = c["curve"]
+    score, kept, wrong = curve[0]
+    out = [{"score": None, "kept": 1.0, "misidentified": wrong}]
+    if wrong is not None:
+        for target in MISIDENTIFIED:
+            if target >= wrong:
+                continue
+            hit = next((p for p in curve if p[2] is not None and p[2] <= target), None)
+            if hit and all(o["score"] != hit[0] for o in out):
+                out.append({"score": hit[0], "kept": hit[1], "misidentified": hit[2]})
+    else:
+        for share in (0.9, 0.75, 0.5):
+            hit = next((p for p in curve if p[1] <= share), None)
+            if hit and all(o["score"] != hit[0] for o in out):
+                out.append({"score": hit[0], "kept": hit[1], "misidentified": None})
+    return out
+
+
+@dataclass
+class TilePoints:
+    """A tile's transcripts: positions (project pixels), planes and genes, and of each gene
+    asked for how many it shows of how many the tile holds."""
+
+    x: np.ndarray
+    y: np.ndarray
+    z: np.ndarray
+    gene: np.ndarray
+    counts: dict[int, tuple[int, int]] = field(default_factory=dict)
+    shown_of: tuple[int, int] = (0, 0)  # all transcripts: shown, in the tile
+
+    def to_bytes(self, header: dict[str, Any]) -> bytes:
+        """The tile as the browser reads it: a JSON header (its length first, 4 bytes, little
+        endian; padded to 4 bytes), then x, y, z (float32) and gene (uint16) of each point."""
+        head = json.dumps({**header, "n": int(len(self.x)),
+                           "counts": {str(g): list(c) for g, c in self.counts.items()},
+                           "shown_of": list(self.shown_of)}).encode()
+        head += b" " * (-(len(head) + 4) % 4)
+        return b"".join([len(head).to_bytes(4, "little"), head,
+                         self.x.astype("<f4").tobytes(), self.y.astype("<f4").tobytes(),
+                         self.z.astype("<f4").tobytes(), self.gene.astype("<u2").tobytes()])
+
+
+class TranscriptIndex:
+    """An index as read: its columns memory-mapped, its runs and genes in memory."""
+
+    def __init__(self, folder: str | Path):
+        self.folder = Path(folder)
+        self.about = json.loads((self.folder / "index.json").read_text(encoding="utf-8"))
+        if self.about.get("format") != FORMAT:
+            raise ValueError(f"{self.folder}: not a transcript index of format {FORMAT}")
+        genes = json.loads((self.folder / "genes.json").read_text(encoding="utf-8"))
+        self.names: list[str] = genes["names"]
+        self.totals = np.asarray(genes["totals"], dtype=np.int64)
+        self._by_name = {n.casefold(): i for i, n in enumerate(self.names)}
+        self.cols, self.rows = int(self.about["cols"]), int(self.about["rows"])
+        self.levels = int(self.about["levels"])
+        self.columns = {name: np.load(self.folder / f"{name}.npy", mmap_mode="r")
+                        for name in COLUMNS}
+        scored = self.folder / "score.npy"
+        self.score = np.load(scored, mmap_mode="r") if scored.exists() else None
+        self.runs_cell = np.load(self.folder / "runs_cell.npy")
+        self.runs_gene = np.load(self.folder / "runs_gene.npy")
+        self.runs_start = np.load(self.folder / "runs_start.npy")
+        self.runs_len = np.load(self.folder / "runs_len.npy")
+        # zoomed out: a gene's share at each level, and the stride of all transcripts
+        self._shares: dict[tuple[int, int], float] = {}
+        self._steps: dict[int, int] = {}
+        # a gene's runs at once (sorted by cell), and the transcripts in any block of cells
+        self.by_gene = np.argsort(self.runs_gene, kind="stable")
+        self.gene_starts = np.searchsorted(self.runs_gene[self.by_gene],
+                                           np.arange(len(self.names) + 1))
+        held = np.bincount(self.runs_cell, weights=self.runs_len,
+                           minlength=self.cols * self.rows).reshape(self.rows, self.cols)
+        self.held = np.zeros((self.rows + 1, self.cols + 1), dtype=np.int64)
+        self.held[1:, 1:] = held.cumsum(0).cumsum(1)
+        # a cell's rows: its runs are one block (sorted by cell)
+        cells, first = np.unique(self.runs_cell, return_index=True)
+        last = np.r_[first[1:], len(self.runs_cell)] - 1
+        self.cell_ids = cells
+        self.cell_x, self.cell_y = cells % self.cols, cells // self.cols
+        self.cell_rows = np.column_stack([self.runs_start[first],
+                                          self.runs_start[last] + self.runs_len[last]])
+        self.held_cells = held
+
+    def find(self, name: str) -> int | None:
+        return self._by_name.get(name.strip().casefold())
+
+    def search(self, query: str, limit: int = 30) -> list[int]:
+        """Genes whose name starts with ``query`` (then those that hold it), most transcripts
+        first within each."""
+        q = query.strip().casefold()
+        if not q:
+            return [int(i) for i in np.argsort(-self.totals)[:limit]]
+        starts = [i for i, n in enumerate(self.names) if n.casefold().startswith(q)]
+        holds = [i for i, n in enumerate(self.names)
+                 if q in n.casefold() and not n.casefold().startswith(q)]
+        by_total = lambda ids: sorted(ids, key=lambda i: -self.totals[i])  # noqa: E731
+        return (by_total(starts) + by_total(holds))[:limit]
+
+    def _block(self, level: int, tx: int, ty: int) -> tuple[int, int, int, int] | None:
+        """The full-resolution cells a tile of ``level`` covers: columns x0..x1, rows y0..y1
+        (ends excluded); None beyond the section."""
+        span = 2 ** level
+        x0, x1 = tx * span, min((tx + 1) * span, self.cols)
+        y0, y1 = ty * span, min((ty + 1) * span, self.rows)
+        if x0 >= self.cols or y0 >= self.rows or tx < 0 or ty < 0:
+            return None
+        return x0, x1, y0, y1
+
+    def held_in(self, level: int, tx: int, ty: int) -> int:
+        """How many transcripts a tile holds (all genes)."""
+        b = self._block(level, tx, ty)
+        if b is None:
+            return 0
+        x0, x1, y0, y1 = b
+        h = self.held
+        return int(h[y1, x1] - h[y0, x1] - h[y1, x0] + h[y0, x0])
+
+    def share(self, g: int, level: int) -> float:
+        """The share of gene ``g`` a tile of ``level`` shows: the same in every tile of the
+        level, ``GENE_CAP`` in its densest one (all of them at full resolution)."""
+        if level == 0:
+            return 1.0
+        got = self._shares.get((g, level))
+        if got is None:
+            runs = self.by_gene[self.gene_starts[g]:self.gene_starts[g + 1]]
+            cells = self.runs_cell[runs].astype(np.int64)
+            lc = math.ceil(self.cols / 2 ** level)
+            tiles = (cells // self.cols >> level) * lc + (cells % self.cols >> level)
+            densest = float(np.bincount(tiles, weights=self.runs_len[runs]).max()) \
+                if len(runs) else 0.0
+            got = 1.0 if densest <= GENE_CAP else GENE_CAP / densest
+            self._shares[(g, level)] = got
+        return got
+
+    def step(self, level: int) -> int:
+        """All transcripts at ``level``: every n-th row, the same n in every tile of it."""
+        got = self._steps.get(level)
+        if got is None:
+            span = 2 ** level
+            h = self.held_cells
+            padded = np.zeros((math.ceil(self.rows / span) * span,
+                               math.ceil(self.cols / span) * span))
+            padded[:self.rows, :self.cols] = h
+            densest = padded.reshape(padded.shape[0] // span, span, padded.shape[1] // span,
+                                     span).sum(axis=(1, 3)).max()
+            got = 1 if level == 0 else max(1, math.ceil(densest / ALL_CAP))
+            self._steps[level] = got
+        return got
+
+    def _gene_runs(self, g: int, block: tuple[int, int, int, int]) -> np.ndarray:
+        """A gene's runs in a block of cells (their numbers in the run table)."""
+        runs = self.by_gene[self.gene_starts[g]:self.gene_starts[g + 1]]
+        cells = self.runs_cell[runs]
+        cx, cy = cells % self.cols, cells // self.cols
+        x0, x1, y0, y1 = block
+        return runs[(cx >= x0) & (cx < x1) & (cy >= y0) & (cy < y1)]
+
+    def tile(self, level: int, tx: int, ty: int, genes: Sequence[int] | None,
+             zrange: tuple[float, float] | None = None,
+             score: float | None = None) -> TilePoints:
+        """A tile's transcripts of ``genes`` (None: all of them). At full resolution (level 0)
+        every one; zoomed out, of each gene its share at that level (``share``), of all every
+        n-th (``step``): the same in every tile, so that tiles meet without an edge. Of those,
+        the ones in ``zrange`` (planes) and at or above ``score`` (certainty)."""
+        keep = (zrange, score)
+        if genes is None:
+            return self._all_tile(level, tx, ty, keep)
+        block = self._block(level, tx, ty)
+        counts: dict[int, tuple[int, int]] = {}
+        starts: list[np.ndarray] = []
+        takes: list[np.ndarray] = []
+        for g in sorted(set(int(g) for g in genes)):
+            if block is None or not 0 <= g < len(self.names):
+                continue
+            mine = self._gene_runs(g, block)
+            total = int(self.runs_len[mine].sum())
+            if not total:
+                continue
+            share = self.share(g, level)
+            if share >= 1.0:
+                take = self.runs_len[mine].astype(np.int64)
+            else:  # rounded up or down at random: as many as the share, on average
+                take = np.floor(self.runs_len[mine] * share + _unit(mine)).astype(np.int64)
+            starts.append(self.runs_start[mine])
+            takes.append(take)
+            counts[g] = (int(take.sum()), total)
+        return self._points(_ranges(starts, takes), counts, keep)
+
+    def _points(self, index: np.ndarray, counts: dict[int, tuple[int, int]],
+                keep: tuple[tuple[float, float] | None, float | None],
+                held: int | None = None) -> TilePoints:
+        """The rows' points, of those in the planes and certainty asked for; how many of each
+        gene it shows (of how many the tile holds), of all (of ``held``)."""
+        zrange, score = keep
+        c = self.columns
+        x, y, z, g = (np.asarray(c[k][index]) for k in ("x", "y", "z", "gene"))
+        mask = None
+        if zrange is not None and len(z):
+            mask = (z >= zrange[0]) & (z <= zrange[1])
+        if score is not None and self.score is not None and len(z):
+            least = math.ceil(min(max(score, 0.0), 1.0) * SCORE_STEPS - 1e-6)
+            above = np.asarray(self.score[index]) >= least
+            mask = above if mask is None else mask & above
+        if mask is not None:
+            x, y, z, g = x[mask], y[mask], z[mask], g[mask]
+            if counts:
+                shown = np.bincount(g, minlength=max(counts) + 1)
+                counts = {k: (int(shown[k]), total) for k, (_, total) in counts.items()}
+        return TilePoints(x, y, z, g, counts, (len(x), held) if held is not None else (0, 0))
+
+    def _all_tile(self, level: int, tx: int, ty: int,
+                  keep: tuple[tuple[float, float] | None, float | None]) -> TilePoints:
+        block = self._block(level, tx, ty)
+        empty = np.empty(0, dtype=np.int64)
+        if block is None:
+            return self._points(empty, {}, keep)
+        held = self.held_in(level, tx, ty)
+        x0, x1, y0, y1 = block
+        inside = ((self.cell_x >= x0) & (self.cell_x < x1)
+                  & (self.cell_y >= y0) & (self.cell_y < y1))
+        rows = self.cell_rows[inside]
+        if not len(rows):
+            return self._points(empty, {}, keep, held)
+        step = self.step(level)
+        # every step-th row of each cell, from a place of its own in the first step (a cell
+        # with fewer rows than the step shows one of them as often as it should, on average)
+        first = rows[:, 0] + np.floor(_unit(self.cell_ids[inside], 1) * step).astype(np.int64)
+        n = np.maximum(0, -(-(rows[:, 1] - first) // step))
+        start = np.cumsum(n) - n
+        index = (np.repeat(first, n)
+                 + (np.arange(int(n.sum()), dtype=np.int64) - np.repeat(start, n)) * step)
+        return self._points(index, {}, keep, held)
+
+
+def _unit(ids: np.ndarray, salt: int = 0) -> np.ndarray:
+    """A number in [0, 1) for each id, the same each time (Fibonacci hashing)."""
+    h = (ids.astype(np.uint64) + np.uint64(salt)) * np.uint64(0x9E3779B97F4A7C15)
+    return (h >> np.uint64(40)).astype(np.float64) / float(2 ** 24)
+
+
+def _ranges(starts: list[np.ndarray], takes: list[np.ndarray]) -> np.ndarray:
+    """The rows of many runs at once: ``take`` rows from each ``start``."""
+    if not starts:
+        return np.empty(0, dtype=np.int64)
+    s = np.concatenate(starts).astype(np.int64)
+    n = np.concatenate(takes).astype(np.int64)
+    keep = n > 0
+    s, n = s[keep], n[keep]
+    if not len(n):
+        return np.empty(0, dtype=np.int64)
+    first = np.cumsum(n) - n
+    return np.arange(int(n.sum()), dtype=np.int64) + np.repeat(s - first, n)
+
+
+_OPEN: OrderedDict[tuple[str, int], TranscriptIndex] = OrderedDict()
+_LOCK = threading.Lock()
+
+
+def open_index(folder: str | Path) -> TranscriptIndex:
+    """An index, opened once while it stays the same (its ``index.json``)."""
+    folder = Path(folder)
+    key = (str(folder.resolve()), (folder / "index.json").stat().st_mtime_ns)
+    with _LOCK:
+        got = _OPEN.get(key)
+        if got is not None:
+            _OPEN.move_to_end(key)
+            return got
+    index = TranscriptIndex(folder)
+    with _LOCK:
+        _OPEN[key] = index
+        while len(_OPEN) > 8:
+            _OPEN.popitem(last=False)
+    return index
+
+
+def measure(index: TranscriptIndex, genes: Sequence[int], repeats: int = 20,
+            pick: Callable[[int], tuple[int, int]] | None = None) -> dict[str, float]:
+    """Milliseconds a tile takes at each level (the middle tile), for ``genes`` and all."""
+    out: dict[str, float] = {}
+    for level in range(index.levels):
+        lc = math.ceil(index.cols / 2 ** level)
+        lr = math.ceil(index.rows / 2 ** level)
+        tx, ty = pick(level) if pick else (lc // 2, lr // 2)
+        for label, g in (("genes", genes), ("all", None)):
+            t = time.perf_counter()
+            for _ in range(repeats):
+                points = index.tile(level, tx, ty, g)
+            out[f"L{level} {label} ({len(points.x)} points)"] = round(
+                (time.perf_counter() - t) / repeats * 1000, 2)
+    return out

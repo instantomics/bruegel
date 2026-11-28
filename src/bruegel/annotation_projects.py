@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -158,6 +159,78 @@ class ExpressionConfig(StrictModel):
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
     #: the genes the layer starts with, the first on top (one to twelve; none: people pick)
     genes: list[ExpressionGeneConfig] = Field(default_factory=list, max_length=12)
+
+
+class TranscriptGeneConfig(StrictModel):
+    """A gene a puncta layer starts with: its name, colour and the dots' size (screen
+    pixels)."""
+
+    name: str = Field(min_length=1)
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    size: float = Field(default=3.0, ge=1.0, le=16.0)
+
+
+class TranscriptLayerConfig(StrictModel):
+    """Transcripts as puncta (transcript_index.py): each transcript of the genes picked a dot
+    in its gene's colour, drawn in the browser; zoomed out, sampled per gene."""
+
+    layer_id: str = Field(pattern=_ID_PATTERN)
+    label: str = Field(min_length=1)
+    #: a folder made by build_transcript_index
+    index_path: str = Field(min_length=1)
+    visible: bool = True
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    #: the genes the layer starts with, the first on top (none: people pick)
+    genes: list[TranscriptGeneConfig] = Field(default_factory=list, max_length=24)
+
+
+class CellTypesConfig(StrictModel):
+    """A table of a segmentation's cells by type (cell_index.read_cell_types): a column of the
+    cells' ids (``id_column``, else found) and one of their types (``column``)."""
+
+    types_id: str = Field(pattern=_ID_PATTERN)
+    label: str | None = None
+    #: a CSV, TSV or parquet file
+    path: str = Field(min_length=1)
+    column: str = Field(min_length=1)
+    id_column: str | None = None
+    #: a type's colour (others: the palette's, in turn)
+    colors: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_colors(self) -> CellTypesConfig:
+        for name, color in self.colors.items():
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise ValueError(f"cell type {name!r}: a colour is #rrggbb")
+        return self
+
+
+class CellLayerConfig(StrictModel):
+    """A segmentation's cells (cell_index.py): their outlines zoomed in, a dot each zoomed
+    out, in the layer's colour or by a table of their types."""
+
+    layer_id: str = Field(pattern=_ID_PATTERN)
+    label: str = Field(min_length=1)
+    #: a folder made by build_cell_index
+    index_path: str = Field(min_length=1)
+    visible: bool = True
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    #: the outlines' colour (when no types colour them)
+    color: str = Field(default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
+    #: how opaque a cell's inside is when its type colours it (0: outlines only)
+    fill_opacity: float = Field(default=0.35, ge=0.0, le=1.0)
+    types: list[CellTypesConfig] = Field(default_factory=list)
+    #: the types the layer opens coloured by (a ``types_id``; none: its colour)
+    color_by: str | None = None
+
+    @model_validator(mode="after")
+    def validate_types(self) -> CellLayerConfig:
+        ids = [t.types_id for t in self.types]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"cells {self.layer_id!r}: types named twice")
+        if self.color_by is not None and self.color_by not in ids:
+            raise ValueError(f"cells {self.layer_id!r}: color_by names no types of it")
+        return self
 
 
 class FieldConfig(StrictModel):
@@ -434,6 +507,8 @@ class ProjectConfig(StrictModel):
     rasters: list[RasterConfig] = Field(min_length=1)
     overlays: list[OverlayConfig] = Field(default_factory=list)
     expressions: list[ExpressionConfig] = Field(default_factory=list)
+    transcripts: list[TranscriptLayerConfig] = Field(default_factory=list)
+    cells: list[CellLayerConfig] = Field(default_factory=list)
     groups: list[VectorGroupConfig] = Field(default_factory=list)
     annotation_profile: AnnotationProfileConfig | None = None
     depth_axis: DepthAxis | None = None
@@ -455,6 +530,8 @@ class ProjectConfig(StrictModel):
             ("raster", [item.raster_id for item in self.rasters]),
             ("overlay", [item.overlay_id for item in self.overlays]),
             ("expression", [item.expression_id for item in self.expressions]),
+            ("transcripts", [item.layer_id for item in self.transcripts]),
+            ("cells", [item.layer_id for item in self.cells]),
             ("group", [item.group_id for item in self.groups]),
         ):
             if len(set(values)) != len(values):
@@ -465,6 +542,8 @@ class ProjectConfig(StrictModel):
             *(f"raster:{item.raster_id}" for item in self.rasters),
             *(f"overlay:{item.overlay_id}" for item in self.overlays),
             *(f"expression:{item.expression_id}" for item in self.expressions),
+            *(f"transcripts:{item.layer_id}" for item in self.transcripts),
+            *(f"cells:{item.layer_id}" for item in self.cells),
             *(f"group:{item.group_id}" for item in self.groups),
         }
         if unknown := [key for key in self.layer_order if key not in keys]:
@@ -505,6 +584,20 @@ class ResolvedExpression:
 
 
 @dataclass(frozen=True)
+class ResolvedTranscripts:
+    config: TranscriptLayerConfig
+    index_path: Path
+
+
+@dataclass(frozen=True)
+class ResolvedCells:
+    config: CellLayerConfig
+    index_path: Path
+    #: the tables of types, by their id
+    types: dict[str, Path]
+
+
+@dataclass(frozen=True)
 class ResolvedVectorGroup:
     config: VectorGroupConfig
     draft_path: Path | None
@@ -527,6 +620,8 @@ class AnnotationProject:
     overlays: tuple[ResolvedOverlay, ...]
     expressions: tuple[ResolvedExpression, ...]
     groups: tuple[ResolvedVectorGroup, ...]
+    transcripts: tuple[ResolvedTranscripts, ...] = ()
+    cells: tuple[ResolvedCells, ...] = ()
 
     @property
     def project_id(self) -> str:
@@ -561,6 +656,18 @@ class AnnotationProject:
             )
         except StopIteration as error:
             raise KeyError(overlay_id) from error
+
+    def cell_layer(self, layer_id: str) -> ResolvedCells:
+        try:
+            return next(c for c in self.cells if c.config.layer_id == layer_id)
+        except StopIteration as error:
+            raise KeyError(layer_id) from error
+
+    def transcript_layer(self, layer_id: str) -> ResolvedTranscripts:
+        try:
+            return next(t for t in self.transcripts if t.config.layer_id == layer_id)
+        except StopIteration as error:
+            raise KeyError(layer_id) from error
 
     def expression(self, expression_id: str) -> ResolvedExpression:
         try:
@@ -826,6 +933,23 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
         overlays=overlays,
         expressions=expressions,
         groups=groups,
+        transcripts=tuple(
+            ResolvedTranscripts(
+                layer,
+                _resolve_confined(root, layer.index_path, f"transcripts {layer.layer_id!r}"),
+            )
+            for layer in config.transcripts
+        ),
+        cells=tuple(
+            ResolvedCells(
+                layer,
+                _resolve_confined(root, layer.index_path, f"cells {layer.layer_id!r}"),
+                {t.types_id: _resolve_confined(root, t.path,
+                                               f"cells {layer.layer_id!r} types {t.types_id!r}")
+                 for t in layer.types},
+            )
+            for layer in config.cells
+        ),
     )
 
 

@@ -4133,3 +4133,203 @@ code,
 .expression-genes .layer-list-ordered {
   padding: 0;
 }
+
+/* transcripts as puncta: the layer's genes, all transcripts, planes; the tip of a dot */
+.transcripts-body {
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 6px 14px;
+}
+
+.puncta-gene .expression-gene {
+  grid-template-columns: 16px 26px minmax(0, 1fr) auto 22px;
+}
+
+.puncta-gene .expression-gene input[type="checkbox"],
+.puncta-all input[type="checkbox"] {
+  margin: 0;
+}
+
+.puncta-all {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.puncta-all input[type="color"] {
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+  background: none;
+}
+
+.puncta-all small {
+  margin-left: auto;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.puncta-depth {
+  min-width: 0;
+}
+
+.puncta-depth .depth-control {
+  width: auto;
+  margin: 0;
+  color: inherit;
+  font-size: 11px;
+}
+
+.puncta-depth .depth-heading {
+  gap: 2px;
+}
+
+.puncta-depth .depth-heading strong {
+  font-size: 11px;
+  font-weight: normal;
+}
+
+.puncta-depth .depth-heading button {
+  min-height: 22px;
+  padding: 1px 5px;
+}
+
+.puncta-depth .depth-track {
+  height: 30px;
+  margin: 0 8px;
+}
+
+.puncta-certainty {
+  display: grid;
+  gap: 1px;
+  font-size: 11px;
+}
+
+.puncta-certainty label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.puncta-certainty input[type="range"] {
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.puncta-certainty small {
+  padding-left: 62px;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.puncta-note {
+  margin: 0;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 11px;
+}
+
+.puncta-tip {
+  position: absolute;
+  z-index: 30;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(20, 24, 30, 0.88);
+  color: #fff;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cells-body {
+  display: grid;
+  gap: 6px;
+  padding: 2px 0 4px 26px;
+  font-size: 11px;
+}
+
+.cells-by {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.cells-by span {
+  margin-right: 4px;
+}
+
+.cells-by button {
+  padding: 2px 8px;
+  border: 1px solid rgba(127, 127, 127, 0.4);
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.cells-by button[aria-pressed="true"] {
+  border-color: #7aa7ff;
+  background: rgba(122, 167, 255, 0.22);
+}
+
+.cells-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cells-row input[type="range"] {
+  flex: 1;
+  min-width: 0;
+}
+
+.cells-row input[type="color"],
+.cells-legend input[type="color"] {
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+  background: none;
+}
+
+.cells-legend {
+  display: grid;
+  gap: 2px;
+  max-height: 220px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.cells-legend li {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cells-legend small {
+  margin-left: auto;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.cells-type {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cells-swatch {
+  display: inline-block;
+  width: 22px;
+  height: 18px;
+  border-radius: 4px;
+}
+
+.cells-tip {
+  white-space: pre-line;
+}

@@ -64,6 +64,115 @@ export interface RasterChannelsState {
 
 export type RasterChannelStates = Record<string, RasterChannelsState>;
 
+export interface TranscriptLayerGene {
+  index: number;
+  name: string;
+  /** its transcripts in the whole section */
+  total: number;
+}
+
+/** Transcripts as puncta (transcript_index.py): a tile's transcripts of the genes shown, each a
+ * dot; zoomed out sampled per gene. */
+export interface TranscriptLayerSpec {
+  layer_id: string;
+  label: string;
+  available: boolean;
+  visible: boolean;
+  opacity: number;
+  /** {level}/{x}/{y}, then ?genes=<i,j> or all=1, zmin, zmax */
+  tile_url: string;
+  search_url: string;
+  resolve_url: string;
+  names_url: string;
+  tile_size: number;
+  levels: number;
+  transcripts: number;
+  genes_count: number;
+  planes: number[] | null;
+  z_range: number[];
+  gene_cap: number;
+  all_cap: number;
+  /** the certainties to choose from, the first all transcripts; empty without scores */
+  certainty?: TranscriptCertainty[];
+  genes: Array<{ gene: TranscriptLayerGene; color: string; size: number }>;
+  diagnostics: string[];
+}
+
+/** A certainty to choose: transcripts at or above a score (null: all), the share of the genes'
+ * transcripts that keeps, and of those the share likely misidentified (null without blanks). */
+export interface TranscriptCertainty {
+  score: number | null;
+  kept: number;
+  misidentified: number | null;
+}
+
+/** A table of a segmentation's cells by type: each cell's type at ``url`` (binary). */
+export interface CellTypesSpec {
+  types_id: string;
+  label: string;
+  url: string;
+  colors: Record<string, string>;
+}
+
+/** A segmentation's cells: outlines on the finest ``outline_levels`` levels, a dot a cell on
+ * the coarser ones (cell_index.py). */
+export interface CellLayerSpec {
+  layer_id: string;
+  label: string;
+  available: boolean;
+  visible: boolean;
+  opacity: number;
+  color: string;
+  fill_opacity: number;
+  tile_url: string;
+  at_url: string;
+  tile_size: number;
+  levels: number;
+  outline_levels: number;
+  cells: number;
+  repaired: number;
+  dropped: number;
+  plane: number | null;
+  types: CellTypesSpec[];
+  color_by: string | null;
+  diagnostics: string[];
+}
+
+/** A table of types as read: the types, how many cells of each, each cell's type by its
+ * number (``none``: no type). */
+export interface CellTypesData {
+  categories: string[];
+  counts: number[];
+  unmatched: number;
+  codes: Uint16Array;
+  none: number;
+}
+
+/** A cell layer as shown now: its colour, what colours it, how filled, the types hidden and
+ * the colours changed, per table of types. */
+export interface CellViewState {
+  color: string;
+  color_by: string | null;
+  fill: number;
+  hidden: Record<string, string[]>;
+  colors: Record<string, Record<string, string>>;
+}
+
+export type CellViewStates = Record<string, CellViewState>;
+
+/** A puncta layer as shown now. */
+export interface TranscriptViewState {
+  genes: Array<{ gene: TranscriptLayerGene; color: string; size: number; hidden?: boolean }>;
+  all: { enabled: boolean; color: string; size: number };
+  planes: [number, number] | null;
+  /** only transcripts at or above this score (certainty); null: all */
+  score_min?: number | null;
+  /** the start genes these began as: when the project names others, the layer starts again */
+  from?: string;
+}
+
+export type TranscriptViewStates = Record<string, TranscriptViewState>;
+
 export interface RasterLayerSpec {
   /** a fluorescence image's channels (none: a colour picture) */
   channel_display?: RasterChannelSpec[];
@@ -360,6 +469,9 @@ export interface ProjectDetail {
     accept_nucleus_proposals_url: string | null;
   } | null;
   rasters: RasterLayerSpec[];
+  /** transcripts as puncta, drawn in the browser */
+  transcripts?: TranscriptLayerSpec[];
+  cells?: CellLayerSpec[];
   overlays: OverlayLayerSpec[];
   expressions: ExpressionLayerSpec[];
   /** The layers' order its config gives, top first (raster:, overlay:, expression:, group: keys). */

@@ -407,6 +407,108 @@ class ExpressionSearchResponse(ApiModel):
     features: list[ExpressionFeature]
 
 
+class TranscriptGene(ApiModel):
+    index: int
+    name: str
+    #: its transcripts in the whole section
+    total: int
+
+
+class TranscriptStartGene(ApiModel):
+    gene: TranscriptGene
+    color: str
+    size: float
+
+
+class CellTypesDescriptor(ApiModel):
+    """A table of the cells' types: each cell's type at ``url`` (binary: a JSON header with the
+    types and their counts, then a uint16 a cell, by the cell's number; 65535: none)."""
+
+    types_id: str
+    label: str
+    url: str
+    #: a type's colour as the project names it (others: the viewer's palette, in turn)
+    colors: dict[str, str] = Field(default_factory=dict)
+
+
+class CellLayerDescriptor(ApiModel):
+    """A segmentation's cells (cell_index.py): the browser asks for a tile's cells, outlines on
+    the finest ``outline_levels`` levels and a dot at each cell's centre on the coarser ones,
+    and colours them by a table of their types or in the layer's colour."""
+
+    layer_id: str
+    label: str
+    available: bool
+    visible: bool
+    opacity: float
+    color: str = "#ffffff"
+    fill_opacity: float = 0.35
+    #: {level}/{x}/{y}: little-endian binary: a JSON header's length (4 bytes), the header
+    #: (mode, n, points, rings), the cells' numbers (uint32), for outlines the rings' starts
+    #: (uint32), x and y (float32), for outlines a byte a ring (1: its outside)
+    tile_url: str = ""
+    #: the cell under a point: ?x=&y= (project units)
+    at_url: str = ""
+    tile_size: int = 512
+    levels: int = 0
+    #: levels 0 .. outline_levels - 1 send outlines, the coarser ones dots
+    outline_levels: int = 0
+    cells: int = 0
+    #: outlines repaired (they were invalid) and cells left out (no outline)
+    repaired: int = 0
+    dropped: int = 0
+    #: of a segmentation with an outline a plane: the plane shown
+    plane: int | None = None
+    types: list[CellTypesDescriptor] = Field(default_factory=list)
+    color_by: str | None = None
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class TranscriptCertainty(ApiModel):
+    """A certainty to choose: transcripts at or above ``score`` (None: all of them), the share
+    of the genes' transcripts that keeps, and the share of those likely misidentified (from the
+    blank barcodes; None without them)."""
+
+    score: float | None = None
+    kept: float = 1.0
+    misidentified: float | None = None
+
+
+class TranscriptLayerDescriptor(ApiModel):
+    """Transcripts as puncta (transcript_index.py): the browser asks for a tile's transcripts
+    of the genes shown and draws each a dot."""
+
+    layer_id: str
+    label: str
+    available: bool
+    visible: bool
+    opacity: float
+    #: {level}/{x}/{y}: then ?genes=<i,j,...> (or all=1), and zmin, zmax, smin; little-endian
+    #: binary: a JSON header's length (4 bytes), the header, x, y, z (float32), gene (uint16)
+    tile_url: str = ""
+    #: genes by name: ?q=<start of a name>
+    search_url: str = ""
+    #: genes named in a list: ?names=<a,b,c>
+    resolve_url: str = ""
+    #: every gene's name, by its number (to say which gene a dot is)
+    names_url: str = ""
+    #: a tile at level 0 in project units; a tile of level n is 2**n of them a side
+    tile_size: int = 512
+    levels: int = 0
+    transcripts: int = 0
+    genes_count: int = 0
+    #: the planes the transcripts are in (when few), else None; z's range
+    planes: list[float] | None = None
+    z_range: list[float] = Field(default_factory=list)
+    #: zoomed out: at most this many of a gene a tile; of all transcripts
+    gene_cap: int = 0
+    all_cap: int = 0
+    #: the certainties to choose from (smin), the first all transcripts; empty without scores
+    certainty: list[TranscriptCertainty] = Field(default_factory=list)
+    genes: list[TranscriptStartGene] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class ExpressionResolveResponse(ApiModel):
     #: the genes named, in the list's order (each once)
     features: list[ExpressionFeature]
@@ -439,6 +541,10 @@ class ProjectDescriptor(ApiModel):
     rasters: list[RasterDescriptor]
     overlays: list[OverlayDescriptor]
     expressions: list[ExpressionDescriptor]
+    #: transcripts as puncta
+    transcripts: list[TranscriptLayerDescriptor] = Field(default_factory=list)
+    #: segmentations: their cells
+    cells: list[CellLayerDescriptor] = Field(default_factory=list)
     #: the layers' order the config gives, top first (keys as the viewer's layer list has them)
     layer_order: list[str] = Field(default_factory=list)
     groups: list[GroupDescriptor]
@@ -2594,6 +2700,192 @@ def create_annotation_app(
             ring_radius,
         )
 
+    def _transcripts(project_id: str, layer_id: str) -> Any:
+        from .transcript_index import open_index
+
+        project = _project(catalog, project_id)
+        try:
+            layer = project.transcript_layer(layer_id)
+        except KeyError as error:
+            raise BackendError("annotation_transcripts_not_found",
+                               "Unknown transcript layer.", status_code=404) from error
+        _assert_runtime_path(project, layer.index_path)
+        try:
+            return open_index(layer.index_path)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_transcripts_unavailable",
+                               f"The transcripts cannot be read: {error}",
+                               status_code=404) from error
+
+    def _cells(project_id: str, layer_id: str) -> Any:
+        from .cell_index import open_cell_index
+
+        project = _project(catalog, project_id)
+        try:
+            layer = project.cell_layer(layer_id)
+        except KeyError as error:
+            raise BackendError("annotation_cells_not_found", "Unknown cell layer.",
+                               status_code=404) from error
+        _assert_runtime_path(project, layer.index_path)
+        try:
+            return project, layer, open_cell_index(layer.index_path)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_cells_unavailable",
+                               f"The cells cannot be read: {error}", status_code=404) from error
+
+    def _cell_types(project: Any, layer: Any, index: Any, types_id: str) -> Any:
+        from .cell_index import cell_types_of
+
+        config = next((t for t in layer.config.types if t.types_id == types_id), None)
+        if config is None:
+            raise BackendError("annotation_cell_types_not_found", "Unknown cell types.",
+                               status_code=404)
+        path = layer.types[types_id]
+        _assert_runtime_path(project, path)
+        try:
+            return path, cell_types_of(path, index, column=config.column,
+                                       id_column=config.id_column)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_cell_types_invalid",
+                               f"The cell types cannot be read: {error}",
+                               status_code=422) from error
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/{level}/{x}/{y}.bin")
+    def cell_tile(project_id: str, layer_id: str, level: int, x: int, y: int,
+                  request: Request) -> Response:
+        """A tile's cells (those whose centre is in it): outlines zoomed in, dots zoomed out."""
+        from .cell_index import OUTLINE_CAP
+
+        _, _, index = _cells(project_id, layer_id)
+        if not 0 <= level < index.levels:
+            raise BackendError("annotation_cells_level", "No such level.", status_code=404)
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("cells"), index.about.get("seconds"),
+             level, x, y, OUTLINE_CAP]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        body = index.tile(level, x, y).to_bytes({"level": level, "tile": [x, y]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/types/{types_id}.bin")
+    def cell_types(project_id: str, layer_id: str, types_id: str,
+                   request: Request) -> Response:
+        """Each cell's type, from a table of them."""
+        project, layer, index = _cells(project_id, layer_id)
+        path, types = _cell_types(project, layer, index, types_id)
+        st = path.stat()
+        etag = hashlib.sha256(json.dumps(
+            [str(path), st.st_mtime_ns, st.st_size, str(index.folder),
+             index.about.get("seconds")]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return Response(types.to_bytes({"types_id": types_id}),
+                        media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/at")
+    def cell_at(project_id: str, layer_id: str, x: float, y: float) -> dict[str, Any]:
+        """The cell under a point (project units): its id and its type in each table."""
+        from .cell_index import NO_TYPE
+
+        project, layer, index = _cells(project_id, layer_id)
+        n = index.at(x, y)
+        if n is None:
+            return {"cell": None}
+        types: dict[str, str | None] = {}
+        for t in layer.config.types:
+            try:
+                _, got = _cell_types(project, layer, index, t.types_id)
+            except BackendError:
+                continue
+            code = int(got.codes[n])
+            types[t.types_id] = None if code == NO_TYPE else got.categories[code]
+        return {"n": n, "cell": str(index.ids[n]), "types": types}
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/{level}/{x}/{y}.bin")
+    def transcript_tile(
+        project_id: str, layer_id: str, level: int, x: int, y: int, request: Request,
+        genes: str = Query(default="", max_length=4000,
+                           description="the genes' numbers, comma-separated"),
+        all: bool = Query(default=False, description="all transcripts (sampled when zoomed "
+                          "out), whatever their gene"),
+        zmin: float | None = None, zmax: float | None = None,
+        smin: float | None = Query(default=None, ge=0, le=1, description="only transcripts "
+                                   "at or above this score (certainty)"),
+    ) -> Response:
+        """A tile's transcripts: every one at level 0, zoomed out a share of each gene, the
+        same in every tile of the level (about gene_cap of a gene in its densest tile; of all
+        every n-th, about all_cap in the densest), each with its gene and plane."""
+        from .transcript_index import SAMPLING
+
+        index = _transcripts(project_id, layer_id)
+        if not 0 <= level < index.levels:
+            raise BackendError("annotation_transcripts_level", "No such level.",
+                               status_code=404)
+        try:
+            wanted = None if all else [int(v) for v in genes.split(",") if v.strip()]
+        except ValueError as error:
+            raise BackendError("annotation_transcripts_genes",
+                               "genes: numbers separated by commas", status_code=422) from error
+        if wanted is not None and len(wanted) > 64:
+            raise BackendError("annotation_transcripts_genes", "At most 64 genes at once.",
+                               status_code=422)
+        zrange = (zmin if zmin is not None else -math.inf,
+                  zmax if zmax is not None else math.inf) \
+            if zmin is not None or zmax is not None else None
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("transcripts"), index.about.get("seconds"),
+             level, x, y, wanted, zrange is not None and list(zrange), smin,
+             SAMPLING]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        points = index.tile(level, x, y, wanted, zrange, smin)
+        body = points.to_bytes({"level": level, "tile": [x, y]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/genes",
+             response_model=ExpressionSearchResponse)
+    def transcript_genes(project_id: str, layer_id: str,
+                         q: str = Query(default="", max_length=256),
+                         limit: int = Query(default=20, ge=1, le=100)
+                         ) -> ExpressionSearchResponse:
+        """Genes of the layer by name (those whose name starts so first), each with its
+        transcripts in the section, in the gene layers' form."""
+        index = _transcripts(project_id, layer_id)
+        return ExpressionSearchResponse(expression_id=layer_id, query=q, features=[
+            ExpressionFeature(feature_index=i, feature_id=index.names[i],
+                              feature_symbol=index.names[i],
+                              nonzero_count=int(index.totals[i]), default_vmax=1.0)
+            for i in index.search(q, limit)])
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/names")
+    def transcript_names(project_id: str, layer_id: str) -> list[str]:
+        """Every gene's name, by its number in the tiles."""
+        return list(_transcripts(project_id, layer_id).names)
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/resolve",
+             response_model=ExpressionResolveResponse)
+    def transcript_resolve(project_id: str, layer_id: str,
+                           names: str = Query(min_length=1, max_length=20_000)
+                           ) -> ExpressionResolveResponse:
+        """The genes named in a list (separated by commas, spaces or new lines)."""
+        index = _transcripts(project_id, layer_id)
+        found, missing, seen = [], [], set()
+        for name in re.split(r"[\s,;]+", names.strip()):
+            if not name:
+                continue
+            i = index.find(name)
+            if i is None:
+                missing.append(name)
+            elif i not in seen:
+                seen.add(i)
+                found.append(ExpressionFeature(
+                    feature_index=i, feature_id=index.names[i], feature_symbol=index.names[i],
+                    nonzero_count=int(index.totals[i]), default_vmax=1.0))
+        return ExpressionResolveResponse(features=found, missing=missing)
+
     @app.get(
         "/api/v1/annotations/{project_id}/expressions/{expression_id}/features",
         response_model=ExpressionSearchResponse,
@@ -3186,9 +3478,91 @@ def _describe_project(
         rasters=rasters,
         overlays=overlays,
         expressions=expressions,
+        transcripts=[_transcripts_descriptor(project, layer, api_root, query_suffix)
+                     for layer in project.transcripts],
+        cells=[_cells_descriptor(project, layer, api_root, query_suffix)
+               for layer in project.cells],
         layer_order=list(project.config.layer_order),
         groups=groups,
     )
+
+
+def _cells_descriptor(project: AnnotationProject, layer: Any, api_root: str,
+                      query_suffix: str) -> CellLayerDescriptor:
+    from .cell_index import open_cell_index
+
+    _assert_runtime_path(project, layer.index_path)
+    config = layer.config
+    base = f"{api_root}/cells/{config.layer_id}"
+    try:
+        index = open_cell_index(layer.index_path)
+    except (OSError, ValueError) as error:
+        return CellLayerDescriptor(layer_id=config.layer_id, label=config.label,
+                                   available=False, visible=config.visible,
+                                   opacity=config.opacity, diagnostics=[str(error)])
+    about = index.about
+    version = f"v={about.get('cells')}-{int(about.get('seconds') or 0)}"
+    suffix = f"{query_suffix}{'&' if query_suffix else '?'}{version}"
+    outline_levels = next((level for level in range(index.levels)
+                           if not index.outlines_at(level)), index.levels)
+    diagnostics = [f"types {t.types_id!r}: no file {layer.types[t.types_id].name}"
+                   for t in config.types if not layer.types[t.types_id].is_file()]
+    return CellLayerDescriptor(
+        layer_id=config.layer_id, label=config.label, available=True,
+        visible=config.visible, opacity=config.opacity, color=config.color,
+        fill_opacity=config.fill_opacity,
+        tile_url=f"{base}/{{level}}/{{x}}/{{y}}.bin{suffix}",
+        at_url=f"{base}/at{query_suffix}",
+        tile_size=int(about["tile"]), levels=index.levels, outline_levels=outline_levels,
+        cells=index.count, repaired=int(about.get("repaired") or 0),
+        dropped=int(about.get("dropped") or 0), plane=about.get("plane"),
+        types=[CellTypesDescriptor(types_id=t.types_id, label=t.label or t.column,
+                                   url=f"{base}/types/{t.types_id}.bin{suffix}",
+                                   colors=t.colors) for t in config.types],
+        color_by=config.color_by, diagnostics=diagnostics)
+
+
+def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: str,
+                            query_suffix: str) -> TranscriptLayerDescriptor:
+    from .transcript_index import ALL_CAP, GENE_CAP, SAMPLING, certainty_choices, open_index
+
+    _assert_runtime_path(project, layer.index_path)
+    config = layer.config
+    base = f"{api_root}/transcripts/{config.layer_id}"
+    try:
+        index = open_index(layer.index_path)
+    except (OSError, ValueError) as error:
+        return TranscriptLayerDescriptor(layer_id=config.layer_id, label=config.label,
+                                         available=False, visible=config.visible,
+                                         opacity=config.opacity, diagnostics=[str(error)])
+    about = index.about
+    version = f"v={about.get('transcripts')}-{int(about.get('seconds') or 0)}-s{SAMPLING}"
+    suffix = f"{query_suffix}{'&' if query_suffix else '?'}{version}"
+    start = []
+    missing = []
+    for gene in config.genes:
+        found = index.find(gene.name)
+        if found is None:
+            missing.append(gene.name)
+            continue
+        start.append(TranscriptStartGene(
+            gene=TranscriptGene(index=found, name=index.names[found],
+                                total=int(index.totals[found])),
+            color=gene.color, size=gene.size))
+    return TranscriptLayerDescriptor(
+        layer_id=config.layer_id, label=config.label, available=True,
+        visible=config.visible, opacity=config.opacity,
+        tile_url=f"{base}/{{level}}/{{x}}/{{y}}.bin{suffix}",
+        search_url=f"{base}/genes{query_suffix}",
+        resolve_url=f"{base}/resolve{query_suffix}",
+        names_url=f"{base}/names{query_suffix}",
+        tile_size=int(about["tile"]), levels=int(about["levels"]),
+        transcripts=int(about["transcripts"]), genes_count=int(about["genes"]),
+        planes=about.get("planes"), z_range=list(about.get("z") or []),
+        gene_cap=GENE_CAP, all_cap=ALL_CAP,
+        certainty=[TranscriptCertainty(**c) for c in certainty_choices(about)],
+        genes=start,
+        diagnostics=[f"no gene {name!r} in this layer" for name in missing])
 
 
 def _resolve_depth(

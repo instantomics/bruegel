@@ -52,6 +52,8 @@ import type { DrawingPreferences } from "./viewPreferences";
 import { loadMapPlace, saveMapPlace, startRasterChannels } from "./viewPreferences";
 import { rasterChannelQuery } from "./RasterChannels";
 import { PunctaLayer, type PunctaStatus } from "./PunctaLayer";
+import { CellsLayer } from "./CellsLayer";
+import { NO_TYPE_COLOR, typeColors } from "./CellsControl";
 import { profileClass,type ProfileClassView } from "./profileClasses";
 import type {
 AnnotationDiagnostic,
@@ -76,6 +78,8 @@ RasterChannelsState,
 RasterChannelStates,
 RasterLayerSpec,
 TranscriptViewStates,
+CellViewStates,
+CellTypesData,
 SelectedAnnotation,
 VectorGroupSpec
 } from "./types";
@@ -100,6 +104,9 @@ interface MapEditorProps {
   transcriptViewStates?: TranscriptViewStates;
   /** What a puncta layer shows now: of each gene how many of how many, its level. */
   onTranscriptStatus?: (layerId: string, status: PunctaStatus) => void;
+  /** Each cell layer as shown now, and the table of types colouring it (once read). */
+  cellViewStates?: CellViewStates;
+  cellTypes?: Record<string, CellTypesData | null>;
   /** The expression layers, the project's and those added: their view states are by layer id. */
   expressionLayers: ExpressionLayerInstance[];
   /** Each layer's place in the drawing order (the map's layer keys). */
@@ -603,6 +610,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     rasterChannelStates = {},
     transcriptViewStates = {},
     onTranscriptStatus,
+    cellViewStates = {},
+    cellTypes = {},
     expressionLayers,
     layerZ,
     overlayViewStates,
@@ -651,7 +660,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const mapRef = useRef<OlMap | null>(null);
   const mapProjectionRef = useRef<Projection | null>(null);
   const canonicalProjectionRef = useRef<Projection | null>(null);
-  const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer | PunctaLayer>());
+  const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer | PunctaLayer | CellsLayer>());
   const onTranscriptStatusRef = useRef(onTranscriptStatus);
   onTranscriptStatusRef.current = onTranscriptStatus;
   const rasterChannelsRef = useRef<RasterChannelStates>(rasterChannelStates);
@@ -2858,6 +2867,91 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       layersRef.current.delete(key);
     }
   }, [overlayViewStates, project, pulsingOverlayGroupsKey]);
+
+  // segmentations: one WebGL layer each, outlines zoomed in and dots zoomed out
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const made: CellsLayer[] = [];
+    for (const spec of project.cells ?? []) {
+      if (!spec.available) continue;
+      const key = `cells:${spec.layer_id}`;
+      if (layersRef.current.has(key)) continue;
+      const setting = layerSettingsRef.current[key];
+      const layer = new CellsLayer({ spec, zIndex: layerZRef.current[key] ?? 11, visible: setting?.visible ?? spec.visible, opacity: setting?.opacity ?? spec.opacity });
+      layersRef.current.set(key, layer);
+      map.addLayer(layer);
+      made.push(layer);
+    }
+    // the cell pointed at, once the pointer rests: its id and its type in each table
+    const tip = document.createElement("div");
+    tip.className = "puncta-tip cells-tip";
+    tip.hidden = true;
+    map.getViewport().appendChild(tip);
+    let timer = 0;
+    let asked = 0;
+    const key = map.on("pointermove", (event) => {
+      window.clearTimeout(timer);
+      tip.hidden = true;
+      const specs = (project.cells ?? []).filter((spec) => {
+        const layer = layersRef.current.get(`cells:${spec.layer_id}`);
+        return spec.available && layer instanceof CellsLayer && layer.getVisible();
+      });
+      if (!specs.length || event.dragging) return;
+      const [x, y] = [event.coordinate[0], -event.coordinate[1]];
+      const pixel = event.pixel;
+      timer = window.setTimeout(async () => {
+        const mine = ++asked;
+        const lines: string[] = [];
+        for (const spec of specs) {
+          const url = new URL(spec.at_url, window.location.href);
+          url.searchParams.set("x", x.toFixed(1));
+          url.searchParams.set("y", y.toFixed(1));
+          try {
+            const got = (await (await fetch(url)).json()) as { cell: string | null; types?: Record<string, string | null> };
+            if (!got.cell) continue;
+            const types = Object.entries(got.types ?? {}).map(([id, v]) => `${spec.types.find((t) => t.types_id === id)?.label ?? id}: ${v ?? "none"}`);
+            lines.push([`${spec.label} · cell ${got.cell}`, ...types].join(" · "));
+          } catch {
+            // no cell under the pointer that could be read
+          }
+        }
+        if (mine !== asked || !lines.length) return;
+        tip.textContent = lines.join("\n");
+        // below a dot's tip, when one is shown
+        tip.style.left = `${pixel[0] + 12}px`;
+        tip.style.top = `${pixel[1] + 36}px`;
+        tip.hidden = false;
+      }, 180);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      unByKey(key);
+      tip.remove();
+      for (const layer of made) {
+        map.removeLayer(layer);
+        layer.dispose();
+        for (const [k, l] of layersRef.current) if (l === layer) layersRef.current.delete(k);
+      }
+    };
+  }, [project]);
+
+  useEffect(() => {
+    for (const spec of project.cells ?? []) {
+      const layer = layersRef.current.get(`cells:${spec.layer_id}`);
+      const state = cellViewStates[spec.layer_id];
+      if (!(layer instanceof CellsLayer) || !state) continue;
+      const by = state.color_by;
+      const data = by ? cellTypes[`${spec.layer_id}/${by}`] ?? null : null;
+      const hidden = new Set(by ? state.hidden[by] ?? [] : []);
+      layer.setStyle({
+        color: state.color,
+        fill: state.fill,
+        dotSize: 3,
+        types: by && data ? { data, colors: typeColors(spec, by, data, state), hidden: data.categories.map((c) => hidden.has(c)), noneColor: NO_TYPE_COLOR, noneHidden: hidden.has("") } : null
+      });
+    }
+  }, [cellViewStates, cellTypes, project]);
 
   // transcripts as puncta: one WebGL layer each, drawn in the browser from the transcripts
   useEffect(() => {

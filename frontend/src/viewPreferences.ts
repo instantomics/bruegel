@@ -1,3 +1,4 @@
+import { startCellViewState } from "./CellsControl";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import type {
   ExpressionGene,
@@ -18,6 +19,8 @@ import type {
   TranscriptLayerSpec,
   TranscriptViewState,
   TranscriptViewStates,
+  CellViewState,
+  CellViewStates,
   TranscriptColorGroup,
   TranscriptGene
 } from "./types";
@@ -604,6 +607,44 @@ export function loadTranscriptViewStates(project: ProjectDetail): TranscriptView
     // Browser storage can be unavailable; the project's start genes are used then.
   }
   return states;
+}
+
+function cellsKey(projectId: string): string {
+  return `bruegel.ui.cells.v1:${projectId}`;
+}
+
+/** Each cell layer as this browser last showed it (what colours it, its colours and hidden
+ * types), else as the project opens it. */
+export function loadCellViewStates(project: ProjectDetail): CellViewStates {
+  const states: CellViewStates = Object.fromEntries((project.cells ?? []).map((spec) => [spec.layer_id, startCellViewState(spec)]));
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(cellsKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const [layerId, value] of Object.entries(parsed as Record<string, Partial<CellViewState>>)) {
+      const spec = (project.cells ?? []).find((item) => item.layer_id === layerId);
+      const start = states[layerId];
+      if (!spec || !start || !value) continue;
+      const by = typeof value.color_by === "string" && spec.types.some((t) => t.types_id === value.color_by) ? value.color_by : value.color_by === null ? null : start.color_by;
+      states[layerId] = {
+        color: typeof value.color === "string" && COLOR_PATTERN.test(value.color) ? value.color : start.color,
+        color_by: by,
+        fill: typeof value.fill === "number" && value.fill >= 0 && value.fill <= 1 ? value.fill : start.fill,
+        hidden: value.hidden && typeof value.hidden === "object" ? value.hidden : {},
+        colors: value.colors && typeof value.colors === "object" ? value.colors : {}
+      };
+    }
+  } catch {
+    // Browser storage can be unavailable; the project's start is used then.
+  }
+  return states;
+}
+
+export function saveCellViewStates(projectId: string, states: CellViewStates): void {
+  try {
+    window.localStorage.setItem(cellsKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
 }
 
 export function saveTranscriptViewStates(projectId: string, states: TranscriptViewStates): void {

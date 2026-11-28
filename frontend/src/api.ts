@@ -16,8 +16,10 @@ import type {
 } from "./types";
 import type { Panel, StoredPanel } from "./panelSemantics";
 
-export const basePath =
-  document.querySelector<HTMLMetaElement>('meta[name="bruegel-base-path"]')?.content ?? "";
+// Read from the page; a module loaded without one (a test) has none.
+export const basePath = typeof document === "undefined"
+  ? ""
+  : document.querySelector<HTMLMetaElement>('meta[name="bruegel-base-path"]')?.content ?? "";
 
 const CELL_DENSITY_BATCH_CELL_LIMIT = 10_000;
 const CELL_DENSITY_BATCH_BYTE_LIMIT = 9 * 1024 * 1024;

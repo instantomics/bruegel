@@ -335,32 +335,7 @@ export function ProfileInspector({
 
       {document.spec.editable && <section className="profile-drawing">
         <h3>Drawing clean-up</h3>
-        <label className="profile-drawing-control">
-          <span>Trim extensions thinner than</span>
-          <input
-            type="range"
-            aria-label="Trim extensions thinner than, in screen pixels"
-            min="0"
-            max="12"
-            step="1"
-            value={drawing.trimWidth}
-            onChange={(event) => onDrawing({ ...drawing, trimWidth: Number(event.target.value) })}
-          />
-          <output>{drawing.trimWidth ? `${drawing.trimWidth} px` : "Off"}</output>
-        </label>
-        <label className="profile-drawing-control">
-          <span>Simplify outline within</span>
-          <input
-            type="range"
-            aria-label="Simplify outline within, in screen pixels"
-            min="0"
-            max="8"
-            step="0.5"
-            value={drawing.smoothing}
-            onChange={(event) => onDrawing({ ...drawing, smoothing: Number(event.target.value) })}
-          />
-          <output>{drawing.smoothing ? `${drawing.smoothing} px` : "Off"}</output>
-        </label>
+        <DrawingCleanup drawing={drawing} onDrawing={onDrawing} />
         <label className="profile-drawing-control">
           <span>Auto-include nuclei lying inside a cell by at least</span>
           <input
@@ -728,5 +703,42 @@ export function FieldControl({
         />
       )}
     </label>
+  );
+}
+
+/** How a traced outline is cleaned up: spikes trimmed, near-straight corners dropped. */
+export function DrawingCleanup({ drawing, onDrawing }: {
+  drawing: DrawingPreferences;
+  onDrawing: (preferences: DrawingPreferences) => void;
+}) {
+  return (
+    <>
+      <label className="profile-drawing-control">
+        <span>Trim extensions thinner than</span>
+        <input
+          type="range"
+          aria-label="Trim extensions thinner than, in screen pixels"
+          min="0"
+          max="12"
+          step="1"
+          value={drawing.trimWidth}
+          onChange={(event) => onDrawing({ ...drawing, trimWidth: Number(event.target.value) })}
+        />
+        <output>{drawing.trimWidth ? `${drawing.trimWidth} px` : "Off"}</output>
+      </label>
+      <label className="profile-drawing-control">
+        <span>Simplify outline within</span>
+        <input
+          type="range"
+          aria-label="Simplify outline within, in screen pixels"
+          min="0"
+          max="8"
+          step="0.5"
+          value={drawing.smoothing}
+          onChange={(event) => onDrawing({ ...drawing, smoothing: Number(event.target.value) })}
+        />
+        <output>{drawing.smoothing ? `${drawing.smoothing} px` : "Off"}</output>
+      </label>
+    </>
   );
 }

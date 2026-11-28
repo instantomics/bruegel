@@ -613,7 +613,8 @@ export function ExpressionControl({
   onLayerChange,
   onViewStateChange,
   onRemove,
-  otherColors = []
+  otherColors = [],
+  foldWhenHidden = false
 }: {
   expression: ExpressionLayerSpec;
   /** the layer's name, when it is not the expression's own (an added layer) */
@@ -626,6 +627,8 @@ export function ExpressionControl({
   onRemove?: () => void;
   /** colours the other expression layers use: a new gene takes another */
   otherColors?: string[];
+  /** the genes and the gene box only while the layer is shown (Studio) */
+  foldWhenHidden?: boolean;
 }) {
   const [setFormOpen, setSetFormOpen] = useState(false);
   const [setNote, setSetNote] = useState<string | null>(null);
@@ -690,7 +693,7 @@ export function ExpressionControl({
         onChange={onLayerChange}
         onRemove={onRemove}
       />
-      {expression.available && (
+      {expression.available && (!foldWhenHidden || setting?.visible) && (
         <div className="expression-body">
           {expression.diagnostics.map((diagnostic) => (
             <p className="expression-diagnostic" key={diagnostic}>{diagnostic}</p>

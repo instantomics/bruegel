@@ -110,7 +110,7 @@ import { TranscriptsControl } from "./TranscriptsControl";
 import { CellsControl } from "./CellsControl";
 import { readCellTypes } from "./CellsLayer";
 import type { PunctaStatus } from "./PunctaLayer";
-import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
+import { ProfileInspector,BulkInspector,FeatureInspector,DrawingCleanup } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
 DEFAULT_PROFILE_CLASS_VIEW,EMPTY_CLASS,NUCLEUS_CLASS,UNTYPED_CLASS,cellTypeClass,profileClass,type ProfileClassView
@@ -972,6 +972,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
   const selectedCellViewOverlay = project?.overlays.find((overlay) => overlay.cell_density_url) ?? null;
+  // The segmentation view colours shapes by their cell type or by gene density: worth offering
+  // only where a polygon group has cell types or an overlay gives densities.
+  const cellViewUseful = Boolean(selectedCellViewOverlay) || Boolean(project?.groups.some(
+    (group) => group.geometry_types.includes("polygon") && cellTypeChoices(group).length > 0
+  ));
   const cellViewOverlay = selectedCellViewOverlay && densityAllDepths
     ? { ...selectedCellViewOverlay, cell_density_url: depthUrl(selectedCellViewOverlay.cell_density_url ?? undefined, null) }
     : selectedCellViewOverlay;
@@ -1361,19 +1366,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }));
         return;
       }
-      if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         cancelActiveTool();
         setLassoMode(true);
         return;
       }
       if (
-        isProfile &&
         key === "s" &&
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
-        ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind))
+        selectedSplittableBoundary
       ) {
         event.preventDefault();
         cancelActiveTool();
@@ -1917,8 +1921,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
-  const selectedSplittableBoundary = selectedEditablePolygon &&
-    ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind));
+  // In the profile's group cells and nuclei split; in any other group every polygon does.
+  const selectedSplittableBoundary = Boolean(selectedEditablePolygon && (
+    !isProfile || selection?.groupId !== profileDocument?.spec.group_id ||
+    ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind))
+  ));
   const canCreateCellFromNucleus = Boolean(
     selectedEditableNucleus &&
     selection?.groupId === profileDocument?.spec.group_id &&
@@ -2043,7 +2050,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           }
       : {};
   const activeToolHint = splitNucleusMode
-    ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path, then apply the split with ✓."
+    ? `Draw cut paths across the focused ${isProfile ? "cell or nucleus" : "shape"}; click for bends and double-click to finish each path, then apply the split with ✓.`
     : expandToGapMode
       ? "Click an enclosed gap touching the focused cell to expand the cell into it."
     : combineWithMode
@@ -2059,7 +2066,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         : vertexMode
           ? "Click a shape to show its vertices; drag a vertex to move it with its neighbours inside the circle, drag an edge to add one, Alt-click a vertex to remove it."
           : lassoMode
-            ? "Draw around complete cells to select them together."
+            ? `Draw around complete ${isProfile ? "cells" : "shapes"} to select them together.`
             : bulkSelectMode
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
@@ -2067,7 +2074,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish, holding Shift to eat into the shapes underneath. Hold Space to pan.`
                   : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish, holding Shift to eat into the shapes underneath.`
                 : !isProfile && drawMode === "polygon" && drawingPreferences.freehand
-                  ? "Press and trace the outline; release to finish. Hold Space to pan."
+                  ? "Press and trace the outline; release to finish, holding Shift to cut into the shapes underneath. Hold Space to pan."
                   : null;
   const touchScreen = window.matchMedia("(pointer: coarse)").matches;
   const toolHint = touchScreen && activeToolHint
@@ -2356,6 +2363,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           viewState={expressionViewStates[instance.layerId]}
           onLayerChange={(change) => updateLayer(`expression:${instance.layerId}`, change)}
           onViewStateChange={(change) => updateExpression(instance.layerId, change)}
+          foldWhenHidden={!isProfile}
           otherColors={expressionInstances
             .filter((item) => item.layerId !== instance.layerId)
             .flatMap((item) => (expressionViewStates[item.layerId]?.genes ?? []).map((gene) => gene.color))}
@@ -2508,7 +2516,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 ><i className={`bi bi-${icon}`} aria-hidden="true" />{label}</button>
               ))}
           </div>
-          {workingMode !== "comparison" && segmentationGroupId && <label>View
+          {workingMode !== "comparison" && segmentationGroupId && (cellViewUseful || displayView === "segmentation") && <label>View
             <select aria-label="Display view" value={displayView} onChange={(event) => changeDisplayView(event.target.value as DisplayView)}>
               <option value="standard">Standard</option>
               <option value="segmentation" disabled={!segmentationGroupId}>Segmentation</option>
@@ -3021,15 +3029,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   label: "Select",
                   shortcut: "V",
                   help: "Select and edit features",
-                  active: !drawMode && !polygonOperation && !vertexMode && !bulkSelectMode,
-                  onClick: () => {
-                    setDrawMode(null);
-                    setAnnotationMode(null);
-                    setPolygonOperation(null);
-                    setVertexMode(null);
-                    setBulkSelectMode(false);
-                    setOperationError(null);
-                  }
+                  active: !drawMode && !polygonOperation && !vertexMode && !bulkSelectMode && !lassoMode && !splitNucleusMode,
+                  onClick: cancelActiveTool
                 },
                 {
                   key: "bulk",
@@ -3038,11 +3039,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   help: "Toggle several annotations by tapping them; Shift-click works without this mode",
                   active: bulkSelectMode,
                   onClick: () => {
-                    setBulkSelectMode(!bulkSelectMode);
-                    setDrawMode(null);
-                    setAnnotationMode(null);
-                    setPolygonOperation(null);
-                    setVertexMode(null);
+                    const activate = !bulkSelectMode;
+                    cancelActiveTool();
+                    setBulkSelectMode(activate);
+                  }
+                },
+                {
+                  key: "lasso",
+                  icon: "lasso",
+                  label: "Lasso",
+                  shortcut: "R",
+                  help: `Draw around shapes of ${activeDocument?.spec.label ?? "the group"} to select those lying fully inside`,
+                  active: lassoMode,
+                  onClick: () => {
+                    const activate = !lassoMode;
+                    cancelActiveTool();
+                    setLassoMode(activate);
                   }
                 }
               ]} />
@@ -3055,24 +3067,29 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 disabled: !activeDocument!.spec.editable || activeDocument!.status === "conflict",
                 active: drawMode === kind,
                 onClick: () => {
-                  setDrawMode(drawMode === kind ? null : kind);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setVertexMode(null);
-                  setOperationError(null);
+                  const activate = drawMode !== kind;
+                  cancelActiveTool();
+                  setDrawMode(activate ? kind : null);
                   updateLayer(`group:${activeDocument!.spec.group_id}`, { visible: true });
                 }
               }))} />
               {activeDocument?.spec.geometry_types.includes("polygon") && activeDocument.spec.editable && (
-                <ToolButton
-                  icon="freehand"
-                  label="Freehand"
-                  shortcut="H"
-                  help="Trace new outlines, and areas to add, cut or intersect, by dragging instead of clicking each point"
-                  active={drawingPreferences.freehand}
-                  aria-pressed={drawingPreferences.freehand}
-                  onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
-                />
+                <span className="tool-choice">
+                  <ToolButton
+                    icon="freehand"
+                    label="Freehand"
+                    shortcut="H"
+                    help="Trace new outlines, and areas to add, cut or intersect, by dragging instead of clicking each point"
+                    active={drawingPreferences.freehand}
+                    aria-pressed={drawingPreferences.freehand}
+                    onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
+                  />
+                  <MenuButton
+                    className="tool-choice-more"
+                    label="How traced outlines are cleaned up"
+                    panel={<DrawingCleanup drawing={drawingPreferences} onDrawing={setDrawingPreferences} />}
+                  ><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 5.5 4 3l2.5 2.5" /></svg></MenuButton>
+                </span>
               )}
               <ToolChoice label="Vertices" tools={[
                 {
@@ -3088,6 +3105,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setAnnotationMode(null);
                     setPolygonOperation(null);
                     setOperationError(null);
+                    setLassoMode(false);
+                    setSplitNucleusMode(false);
                   }
                 },
                 {
@@ -3103,12 +3122,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                     setAnnotationMode(null);
                     setPolygonOperation(null);
                     setOperationError(null);
+                    setLassoMode(false);
+                    setSplitNucleusMode(false);
                   }
                 }
               ]} />
             </div>
             <div className="tool-group">
-              <ToolChoice label="Combine" tools={(["union", "difference", "intersection"] as PolygonOperation[]).map((operation) => ({
+              <ToolChoice label="Combine" tools={[...(["union", "difference", "intersection"] as PolygonOperation[]).map((operation) => ({
                 key: operation,
                 icon: operation === "intersection" ? "intersect" as const : operation === "difference" ? "subtract" as const : "union" as const,
                 label: operation === "intersection" ? "Intersect" : operation === "difference" ? "Subtract" : "Union",
@@ -3120,12 +3141,24 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 disabled: !selectedEditablePolygon || selectedDocument?.status === "conflict",
                 active: polygonOperation === operation,
                 onClick: () => {
-                  setPolygonOperation(polygonOperation === operation ? null : operation);
-                  setDrawMode(null);
-                  setVertexMode(null);
-                  setOperationError(null);
+                  const activate = polygonOperation !== operation;
+                  cancelActiveTool();
+                  setPolygonOperation(activate ? operation : null);
                 }
-              }))} />
+              })), {
+                key: "split",
+                icon: "split",
+                label: "Split",
+                shortcut: "S",
+                help: "Select one polygon, then draw lines across it to cut it into pieces; ✓ or Enter applies them",
+                active: splitNucleusMode,
+                disabled: !selectedSplittableBoundary || selectedDocument?.status === "conflict",
+                onClick: () => {
+                  const activate = !splitNucleusMode;
+                  cancelActiveTool();
+                  setSplitNucleusMode(activate);
+                }
+              }]} />
             </div>
             <div className="tool-group secondary-tools">
               <ToolButton
@@ -3422,10 +3455,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   </dl>
                 </section>
               ) : <div className="inspector-empty"><strong>Explore the data</strong><p>Search for genes in the layers panel, or select a feature to inspect its properties.</p></div>}
-              <div className="inspector-footer">
+              {isProfile && <div className="inspector-footer">
                 <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate selection</Button>
                 <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.clearSelection()}>Clear selection</Button>
-              </div>
+              </div>}
             </>
           ) : isProfile && zoneDocument && selection?.groupId === zoneDocument.spec.group_id && selections.length === 1 ? (
             <FeatureInspector

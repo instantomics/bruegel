@@ -1007,6 +1007,47 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   }
 
   /**
+   * A group without a profile keeps its polygons apart, as its saved file has them: a new or
+   * grown polygon is cut back where it overlaps the group's others, or with ``eat`` cuts them back
+   * instead (those it covers entirely go). False when nothing of the new polygon would be left.
+   */
+  function settleInGroup(source: VectorSource, feature: VectorFeature, eat: boolean): boolean {
+    const geometry = feature.getGeometry();
+    const coordinates = geometry ? polygonCoordinates(geometry) : null;
+    if (!geometry || !coordinates) return true;
+    const others = (source.getFeaturesInExtent(geometry.getExtent()) as VectorFeature[]).flatMap((other) => {
+      const otherGeometry = other.getGeometry();
+      const otherCoordinates = other !== feature && otherGeometry ? polygonCoordinates(otherGeometry) : null;
+      if (!otherGeometry || !otherCoordinates || !intersects(otherGeometry.getExtent(), geometry.getExtent())) return [];
+      try {
+        return clipPolygons("intersection", otherCoordinates, coordinates).length > 0 ? [{ other, otherCoordinates }] : [];
+      } catch {
+        return [];
+      }
+    });
+    if (others.length === 0) return true;
+    try {
+      if (eat) {
+        for (const { other, otherCoordinates } of others) {
+          const rest = clipPolygons("difference", otherCoordinates, coordinates);
+          if (rest.length === 0) source.removeFeature(other);
+          else {
+            const largest = largestPolygon(rest);
+            if (largest) other.setGeometry(new OlPolygon(largest));
+          }
+        }
+        return true;
+      }
+      const largest = largestPolygon(combinePolygonCoordinates(coordinates, others.map((item) => item.otherCoordinates), "difference"));
+      if (!largest) return false;
+      feature.setGeometry(new OlPolygon(largest));
+    } catch {
+      // A shape the clipping library cannot cut keeps its outline; saving keeps the group apart.
+    }
+    return true;
+  }
+
+  /**
    * The clean-up every new or grown boundary gets: nuclei included, then overlaps trimmed, or with
    * `eat` the overlapped shapes cut back instead. Eating also takes in nuclei of other cells.
    */
@@ -3141,6 +3182,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
       if (profileOutline) finishBoundary(source, event.feature, [], shift.held());
+      else if (olType === "Polygon" && !settleInGroup(source, event.feature, shift.held())) {
+        onOperationErrorRef.current(`The new outline lies inside other shapes of ${spec.label}; hold Shift while finishing it to cut it out of them instead.`);
+        queueMicrotask(() => source.removeFeature(event.feature));
+        return;
+      }
       queueMicrotask(() => {
         setSelectedFeatures([event.feature], event.feature);
         emitGroup(groupId);
@@ -3164,8 +3210,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   useEffect(() => {
     const map = mapRef.current;
-    const source = profileGroupId ? sourcesRef.current.get(profileGroupId) : null;
-    if (!map || !source || !profileGroupId || !lassoMode) return;
+    // The profile's cells; without a profile, the shapes of the group being edited.
+    const lassoGroupId = profileGroupId ?? activeGroupId;
+    const source = lassoGroupId ? sourcesRef.current.get(lassoGroupId) : null;
+    if (!map || !source || !lassoGroupId || !lassoMode) return;
     const draw = new Draw({ type: "Polygon", freehand: true });
     draw.on("drawend", (event) => {
       const lasso = event.feature.getGeometry();
@@ -3173,8 +3221,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const lassoCoordinates = polygonCoordinates(lasso);
       if (!lassoCoordinates) return;
       const cells = source.getFeatures().filter((feature) => {
-        if (feature.get("annotation_kind") !== "Cell") return false;
+        if (profileGroupId && feature.get("annotation_kind") !== "Cell") return false;
         const geometry = feature.getGeometry();
+        if (geometry instanceof OlPoint) return lasso.intersectsCoordinate(geometry.getCoordinates());
+        if (geometry instanceof OlLineString) return geometry.getCoordinates().every((point) => lasso.intersectsCoordinate(point));
         const coordinates = geometry ? polygonCoordinates(geometry) : null;
         if (!coordinates) return false;
         try {
@@ -3189,7 +3239,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     return () => {
       map.removeInteraction(draw);
     };
-  }, [lassoMode, profileGroupId]);
+  }, [lassoMode, profileGroupId, activeGroupId]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -3244,6 +3294,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         );
         // A shape grown by an added area is cleaned up as a new outline is.
         if (polygonOperation === "union" && groupId === profileGroupId) finishBoundary(source, selected, [], shift.held());
+        else if (polygonOperation === "union") settleInGroup(source, selected, shift.held());
         emitGroup(groupId, true);
       } catch (error) {
         onOperationErrorRef.current(
@@ -3269,7 +3320,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   useEffect(() => {
     const map = mapRef.current;
-    const selected = focusedFeatureRef.current;
+    const selected = focusedFeatureRef.current ?? (selectedFeatures().length === 1 ? selectedFeatures()[0] : null);
     const groupId = String(selected?.get("_bruegel_group") ?? "");
     const source = sourcesRef.current.get(groupId);
     const subject = selected?.getGeometry();
@@ -3277,7 +3328,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       !map ||
       !splitNucleusMode ||
       !selected ||
-      !["Cell", "Nucleus"].includes(String(selected.get("annotation_kind"))) ||
+      // in the profile's group only cells and nuclei split; in any other group every polygon does
+      (groupId === profileGroupId && !["Cell", "Nucleus"].includes(String(selected.get("annotation_kind")))) ||
       !source ||
       !groupIsEditable(groupId) ||
       !subject ||

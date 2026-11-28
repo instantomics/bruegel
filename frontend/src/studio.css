@@ -714,6 +714,11 @@
     bottom: 74px;
   }
 
+  /* where the pointer is, only while it is on the map */
+  .studio .map-frame:not(:hover) .coordinate-readout {
+    visibility: hidden;
+  }
+
   /* saving: bottom right */
   .studio-save {
     position: fixed;
@@ -1094,4 +1099,9 @@
 .panel-collapse:hover {
   color: var(--pt-text);
   background: rgba(255, 255, 255, 0.08);
+}
+
+.popup-panel {
+  width: 250px;
+  padding: 2px 12px 10px;
 }

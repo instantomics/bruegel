@@ -351,8 +351,10 @@ export interface MenuItem {
  *  (the dock), below when it is high. The menu is fixed to the window, so a toolbar that
  *  scrolls does not clip it, and drawn in the workbench (a panel that is moved with a
  *  transform would carry a fixed menu along). */
-export function MenuButton({ items, label, className = "", children, disabled }: {
-  items: MenuItem[];
+export function MenuButton({ items = [], panel, label, className = "", children, disabled }: {
+  items?: MenuItem[];
+  /** Settings shown instead of a list of items; they stay open while changed. */
+  panel?: ReactNode;
   label: string;
   className?: string;
   children: ReactNode;
@@ -370,7 +372,7 @@ export function MenuButton({ items, label, className = "", children, disabled }:
     setPlace(at.top > window.innerHeight / 2
       ? { left, bottom: window.innerHeight - at.top + 8 }
       : { left, top: at.bottom + 8 });
-    menu.current.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    menu.current.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled)")?.focus();
   }, [open]);
   useEffect(() => {
     if (!open) return;
@@ -400,13 +402,14 @@ export function MenuButton({ items, label, className = "", children, disabled }:
         className={`menu-trigger ${className}`}
         aria-label={label}
         title={label}
-        aria-haspopup="menu"
+        aria-haspopup={panel ? "dialog" : "menu"}
         aria-expanded={open}
         disabled={disabled}
         onClick={() => { setPlace({}); setOpen(!open); }}
       >{children}</button>
       {open && createPortal(
-        <div ref={menu} className="popup-menu" role="menu" aria-label={label} style={{ visibility: place.left === undefined ? "hidden" : undefined, ...place }}>
+        <div ref={menu} className={`popup-menu${panel ? " popup-panel" : ""}`} role={panel ? "dialog" : "menu"} aria-label={label} style={{ visibility: place.left === undefined ? "hidden" : undefined, ...place }}>
+          {panel}
           {items.map((item) => (
             <button
               key={item.key}

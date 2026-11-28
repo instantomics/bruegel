@@ -17,7 +17,7 @@ function count(n: number): string {
 
 function percent(share: number): string {
   const p = share * 100;
-  return `${p < 1 ? p.toFixed(1) : p < 10 ? p.toFixed(1).replace(/\.0$/, "") : Math.round(p)}%`;
+  return `${p < 1 ? Number(p.toPrecision(2)) : p < 10 ? p.toFixed(1).replace(/\.0$/, "") : Math.round(p)}%`;
 }
 
 /** A certainty as chosen: how many are likely misidentified and how many it keeps. */

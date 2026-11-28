@@ -55,6 +55,8 @@ loadProfileViewPreferences,
 loadExpressionViewStates,
 loadRasterChannelStates,
 saveRasterChannelStates,
+loadTranscriptViewStates,
+saveTranscriptViewStates,
 saveExpressionViewStates,
 loadOverlayViewStates,
 mergeRestoredOverlayCategories,
@@ -78,6 +80,7 @@ AnnotationRegion,CellTranscriptDensityResponse,
 CellViewColorBy,ExpressionViewState,
 ExpressionViewStates,
 RasterChannelStates,
+TranscriptViewStates,
 GeometryKind,LayerSettings,OverlayCategory,OverlayViewState,
 OverlayViewStates,
 PolygonOperation,
@@ -98,6 +101,8 @@ import {
 } from "./layerStack";
 import { AddLayerMenu,LayerList } from "./layerList";
 import { RasterChannels } from "./RasterChannels";
+import { TranscriptsControl } from "./TranscriptsControl";
+import type { PunctaStatus } from "./PunctaLayer";
 import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
@@ -143,6 +148,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
   const [rasterChannelStates, setRasterChannelStates] = useState<RasterChannelStates>({});
+  const [transcriptViewStates, setTranscriptViewStates] = useState<TranscriptViewStates>({});
+  const [punctaStatus, setPunctaStatus] = useState<Record<string, PunctaStatus>>({});
   const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
   const [backdrop, setBackdrop] = useState<Backdrop | null>(null);
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
@@ -341,6 +348,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setCombineWithMode(null);
         setExpressionViewStates(loadExpressionViewStates(detail));
         setRasterChannelStates(loadRasterChannelStates(detail));
+        setTranscriptViewStates(loadTranscriptViewStates(detail));
         setLayerStack(loadLayerStack(detail));
         setBackdrop(loadBackdrop(detail.project_id));
         setAnnotationOverlayStates(restoredOverlayStates);
@@ -561,6 +569,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     if (!project || !overlayPreferencesReady) return;
     saveRasterChannelStates(project.project_id, rasterChannelStates);
   }, [project, overlayPreferencesReady, rasterChannelStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveTranscriptViewStates(project.project_id, transcriptViewStates);
+  }, [project, overlayPreferencesReady, transcriptViewStates]);
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
@@ -2107,6 +2120,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     if (kind === "overlay") return project!.overlays.find((item) => item.overlay_id === id)?.label ?? id;
     if (kind === "group") return project!.groups.find((item) => item.group_id === id)?.label ?? id;
+    if (kind === "transcripts") return (project!.transcripts ?? []).find((item) => item.layer_id === id)?.label ?? id;
     const instance = expressionInstances.find((item) => item.layerId === id);
     return instance ? expressionLayerLabel(instance) : id;
   }
@@ -2247,6 +2261,22 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               />
             )}
             </div>;
+    }
+    if (kind === "transcripts") {
+      const spec = (project!.transcripts ?? []).find((item) => item.layer_id === id);
+      const state = transcriptViewStates[id];
+      if (!spec || !state) return null;
+      return (
+        <TranscriptsControl
+          key={spec.layer_id}
+          spec={spec}
+          setting={layerSettings[`transcripts:${spec.layer_id}`]}
+          viewState={state}
+          status={punctaStatus[spec.layer_id]}
+          onLayerChange={(change) => updateLayer(`transcripts:${spec.layer_id}`, change)}
+          onViewStateChange={(next) => setTranscriptViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
+        />
+      );
     }
     if (kind === "expression") {
       const instance = expressionInstances.find((item) => item.layerId === id);
@@ -3081,6 +3111,8 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
               rasterChannelStates={rasterChannelStates}
+              transcriptViewStates={transcriptViewStates}
+              onTranscriptStatus={(layerId, status) => setPunctaStatus((all) => ({ ...all, [layerId]: status }))}
               expressionLayers={expressionInstances}
               layerZ={mapLayerZ}
               overlayViewStates={mapOverlayViewStates}

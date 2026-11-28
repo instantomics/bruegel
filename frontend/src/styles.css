@@ -4133,3 +4133,63 @@ code,
 .expression-genes .layer-list-ordered {
   padding: 0;
 }
+
+/* transcripts as puncta: the layer's genes, all transcripts, planes; the tip of a dot */
+.transcripts-body {
+  display: grid;
+  gap: 4px;
+  margin: 4px 0 6px 14px;
+}
+
+.puncta-gene .expression-gene {
+  grid-template-columns: 16px 26px minmax(0, 1fr) auto 22px;
+}
+
+.puncta-gene .expression-gene input[type="checkbox"],
+.puncta-all input[type="checkbox"] {
+  margin: 0;
+}
+
+.puncta-all,
+.puncta-planes {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+}
+
+.puncta-all input[type="color"] {
+  width: 24px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.2);
+  border-radius: 4px;
+  background: none;
+}
+
+.puncta-all small {
+  margin-left: auto;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.puncta-planes select {
+  font-size: 11px;
+}
+
+.puncta-note {
+  margin: 0;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 11px;
+}
+
+.puncta-tip {
+  position: absolute;
+  z-index: 30;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(20, 24, 30, 0.88);
+  color: #fff;
+  font-size: 11px;
+  white-space: nowrap;
+  pointer-events: none;
+}

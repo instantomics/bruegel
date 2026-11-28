@@ -58,6 +58,7 @@ def layer_order(project: AnnotationProject) -> list[str]:
     default = [
         *(f"overlay:{o.config.overlay_id}" for o in project.overlays),
         *(f"group:{g.config.group_id}" for g in groups),
+        *(f"transcripts:{t.config.layer_id}" for t in getattr(project, "transcripts", ())),
         *(f"expression:{e.config.expression_id}" for e in project.expressions),
         *(f"raster:{r.config.raster_id}" for r in project.rasters),
     ]
@@ -68,7 +69,8 @@ def layer_order(project: AnnotationProject) -> list[str]:
 def _config(project: AnnotationProject, key: str) -> Any:
     kind, _, ident = key.partition(":")
     found = {"raster": project.raster, "overlay": project.overlay,
-             "expression": project.expression, "group": project.group}.get(kind)
+             "expression": project.expression, "group": project.group,
+             "transcripts": project.transcript_layer}.get(kind)
     if found is None:
         raise KeyError(key)
     return found(ident)
@@ -320,10 +322,12 @@ def render(
     size: int = 1400,
     show: list[str] | None = None,
     shapes: dict[str, list[dict[str, Any]]] | None = None,
+    puncta: dict[str, list[dict[str, Any]]] | None = None,
 ) -> Picture:
     """A region (x0, y0, x1, y1 in image pixels; default: the whole project) with its shown
     layers, ``size`` pixels on its longer side. ``shapes``: a group's features to draw
-    instead of its file's (a host's saved version)."""
+    instead of its file's (a host's saved version). ``puncta``: a puncta layer's genes
+    ({name, color, size}) instead of its config's."""
     from PIL import Image
 
     if region is None:
@@ -351,6 +355,14 @@ def render(
             if not genes:
                 continue
             layer = _genes(project, ident, region, out, genes)
+        elif kind == "transcripts":
+            genes, missing = _puncta_genes(project, ident, (puncta or {}).get(ident))
+            picture.genes[key] = [{"gene": g["name"], "color": g["color"]} for g in genes]
+            if missing:
+                picture.skipped[key] = f"no such gene: {', '.join(missing)}"
+            if not genes:
+                continue
+            layer = _puncta(project, ident, region, out, genes)
         elif kind == "overlay":
             if config.category_column is not None or config.semantic_type is not None:
                 picture.skipped[key] = "categorical and transcript overlays are not drawn here"
@@ -366,6 +378,63 @@ def render(
     return picture
 
 
+def _puncta_genes(project: AnnotationProject, layer_id: str,
+                  given: list[dict[str, Any]] | None) -> tuple[list[dict[str, Any]], list[str]]:
+    """The genes a puncta layer draws: ``given`` ({name, color, size}), else its config's;
+    and the names it has no gene of."""
+    from .transcript_index import open_index
+
+    layer = project.transcript_layer(layer_id)
+    index = open_index(layer.index_path)
+    wanted = given if given is not None else [
+        {"name": g.name, "color": g.color, "size": g.size} for g in layer.config.genes]
+    found, missing = [], []
+    for g in wanted:
+        i = index.find(str(g["name"]))
+        if i is None:
+            missing.append(str(g["name"]))
+        else:
+            found.append({"index": i, "name": index.names[i], "color": g["color"],
+                          "size": float(g.get("size") or 3.0)})
+    return found, missing
+
+
+def _puncta(project: AnnotationProject, layer_id: str, region, size,
+            genes: list[dict[str, Any]]) -> Any:
+    """Transcripts as the viewer draws them: each a round dot of its gene's colour and size
+    (pixels of the picture), the first gene on top; from the level whose tiles are about as
+    fine as the picture (zoomed out, sampled per gene as the viewer's)."""
+    import math
+
+    from PIL import Image, ImageDraw
+
+    from .transcript_index import open_index
+
+    index = open_index(project.transcript_layer(layer_id).index_path)
+    x0, y0, x1, y1 = region
+    width, height = size
+    resolution = (x1 - x0) / width
+    level = max(0, min(index.levels - 1, int(math.floor(math.log2(max(resolution, 1.0))))))
+    tile = index.about["tile"] * 2 ** level
+    tiles = [(tx, ty)
+             for ty in range(max(0, int(y0 // tile)), int(y1 // tile) + 1)
+             for tx in range(max(0, int(x0 // tile)), int(x1 // tile) + 1)]
+    image = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(image)
+    scale = width / (x1 - x0)
+    for g in reversed(genes):  # the first on top
+        r = max(0.5, g["size"] / 2)
+        color = tuple(int(g["color"][i:i + 2], 16) for i in (1, 3, 5)) + (255,)
+        for tx, ty in tiles:
+            points = index.tile(level, tx, ty, [g["index"]])
+            px = (points.x - x0) * scale
+            py = (points.y - y0) * scale
+            keep = (px >= -r) & (px <= width + r) & (py >= -r) & (py <= height + r)
+            for cx, cy in zip(px[keep].tolist(), py[keep].tolist(), strict=True):
+                draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=color)
+    return image
+
+
 def plot(
     project: AnnotationProject,
     ax: Any = None,
@@ -375,13 +444,14 @@ def plot(
     show: list[str] | None = None,
     shapes: dict[str, list[dict[str, Any]]] | None = None,
     legend: bool = True,
+    puncta: dict[str, list[dict[str, Any]]] | None = None,
 ) -> Any:
     """``render`` in matplotlib: the picture on ``ax`` (a new figure when None) with its
     axes in image pixels, and a legend of the genes drawn. Returns the axes."""
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
 
-    picture = render(project, region, size=size, show=show, shapes=shapes)
+    picture = render(project, region, size=size, show=show, shapes=shapes, puncta=puncta)
     if ax is None:
         _, ax = plt.subplots(figsize=(7, 7 * picture.image.height / picture.image.width))
     x0, y0, x1, y1 = picture.region

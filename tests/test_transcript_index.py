@@ -1,0 +1,168 @@
+"""Transcripts as puncta (transcript_index.py): every transcript kept and found by tile and gene,
+zoomed out sampled per gene with how many of how many, all of them at once sampled per tile;
+the server's tiles and the picture of a view."""
+
+from __future__ import annotations
+
+import io
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+from fastapi.testclient import TestClient
+from PIL import Image
+
+from bruegel import transcript_index as ti
+from bruegel import view
+from bruegel._zarr import create_array, open_group_v2
+from bruegel.annotation_projects import project_from_config
+from bruegel.annotation_server import create_annotation_app
+
+SIDE = 2048  # project pixels: 4 x 4 tiles at level 0, 3 levels
+
+
+def _table(path: Path) -> pd.DataFrame:
+    """Alpha everywhere (2,000), Beta in the left half (300), Rare at one spot (3); x, y in µm,
+    0.5 µm a pixel; planes 0 to 3."""
+    rng = np.random.default_rng(0)
+    parts = []
+    for gene, n, x_hi in (("Alpha", 2000, SIDE), ("Beta", 300, SIDE / 2)):
+        parts.append(pd.DataFrame({"x": rng.uniform(0, x_hi, n) / 2, "y": rng.uniform(0, SIDE, n) / 2,
+                                   "z": rng.integers(0, 4, n).astype(float), "gene": gene}))
+    parts.append(pd.DataFrame({"x": [100.0, 100.5, 101.0], "y": [100.0] * 3, "z": [1.0] * 3,
+                               "gene": "Rare"}))
+    table = pd.concat(parts, ignore_index=True)
+    table.to_parquet(path, row_group_size=500)
+    return table
+
+
+@pytest.fixture
+def index(tmp_path):
+    table = _table(tmp_path / "t.parquet")
+    about = ti.build_transcript_index(tmp_path / "t.parquet", tmp_path / "index", x="x", y="y",
+                                      z="z", gene="gene", transform_xy=(2, 2, 0, 0),
+                                      extent_xy=(SIDE, SIDE))
+    return table, about, ti.open_index(tmp_path / "index")
+
+
+def test_every_transcript_is_found_by_tile_and_gene(index):
+    table, about, ix = index
+    assert about["transcripts"] == len(table) and about["genes"] == 3
+    assert ix.names == ["Alpha", "Beta", "Rare"] and about["levels"] == 3
+    assert about["planes"] == [0.0, 1.0, 2.0, 3.0]
+    beta = ix.find("beta")
+    got = [ix.tile(0, tx, ty, [beta]) for ty in range(4) for tx in range(4)]
+    assert sum(len(p.x) for p in got) == 300
+    xs = np.concatenate([p.x for p in got])
+    assert xs.max() < SIDE / 2 and (np.concatenate([p.gene for p in got]) == beta).all()
+    # all of a level-0 tile: every gene there
+    all_tiles = [ix.tile(0, tx, ty, None) for ty in range(4) for tx in range(4)]
+    assert sum(len(p.x) for p in all_tiles) == len(table)
+    rare = ix.tile(0, 0, 0, [ix.find("Rare")])
+    assert np.allclose(sorted(rare.x), [200, 201, 202]) and rare.counts[ix.find("Rare")] == (3, 3)
+    # planes
+    only = ix.tile(0, 0, 0, [beta], zrange=(1, 1))
+    assert len(only.x) and (only.z == 1).all()
+    assert ix.search("b") == [beta] and ix.search("")[:1] == [ix.find("Alpha")]
+
+
+def test_zoomed_out_a_gene_is_sampled_and_says_how_much(index, monkeypatch):
+    _, _, ix = index
+    monkeypatch.setattr(ti, "GENE_CAP", 100)
+    alpha, rare = ix.find("Alpha"), ix.find("Rare")
+    top = ix.tile(2, 0, 0, [alpha, rare])  # one tile: the whole section
+    shown, total = top.counts[alpha]
+    assert total == 2000 and 100 <= shown <= 120  # a share of each run, rounded up
+    assert top.counts[rare] == (3, 3)  # a rare gene keeps all its puncta
+    assert (top.gene == rare).sum() == 3
+    # the sample is spread over the section, not one corner
+    a = top.x[top.gene == alpha]
+    assert a.min() < SIDE / 4 and a.max() > 3 * SIDE / 4
+
+
+def test_all_transcripts_zoomed_out_are_a_sample_per_tile(tmp_path, monkeypatch):
+    monkeypatch.setattr(ti, "ALL_CAP", 50)
+    monkeypatch.setattr(ti, "ALL_FROM", 1)
+    _table(tmp_path / "t.parquet")
+    ti.build_transcript_index(tmp_path / "t.parquet", tmp_path / "index", x="x", y="y",
+                              gene="gene", transform_xy=(2, 2, 0, 0), extent_xy=(SIDE, SIDE))
+    ix = ti.TranscriptIndex(tmp_path / "index")
+    top = ix.tile(2, 0, 0, None)
+    assert len(top.x) == 50 and top.shown_of == (50, 2303)
+
+
+def _project(tmp_path: Path, genes: list[dict] | None = None):
+    _table(tmp_path / "t.parquet")
+    root = tmp_path / "section"
+    ti.build_transcript_index(tmp_path / "t.parquet", root / "transcripts", x="x", y="y",
+                              z="z", gene="gene", transform_xy=(2, 2, 0, 0),
+                              extent_xy=(SIDE, SIDE))
+    raster = open_group_v2(str(root / "image.zarr"))
+    create_array(raster, "0", data=np.zeros((3, 64, 64), dtype=np.uint8), chunks=(3, 64, 64))
+    raster.attrs["multiscales"] = [{"version": "0.4", "axes": [
+        {"name": "c", "type": "channel"}, {"name": "y", "type": "space"},
+        {"name": "x", "type": "space"}], "datasets": [{"path": "0"}]}]
+    return project_from_config({
+        "project_id": "p", "title": "P", "dataset_id": "p", "output_path": ".",
+        "coordinate_extent": [0.0, 0.0, float(SIDE), float(SIDE)],
+        "rasters": [{"raster_id": "image", "path": "image.zarr"}],
+        "transcripts": [{"layer_id": "puncta", "label": "Transcripts",
+                         "index_path": "transcripts",
+                         "genes": genes if genes is not None else
+                         [{"name": "Beta", "color": "#ff0000", "size": 4},
+                          {"name": "Nope", "color": "#00ff00"}]}],
+    }, root)
+
+
+def _client(project) -> TestClient:
+    class Catalog:
+        def get(self, project_id):
+            return project
+
+        def refresh(self):
+            pass
+
+        def __iter__(self):
+            return iter([project])
+
+    return TestClient(create_annotation_app(catalog=Catalog()))
+
+
+def test_the_server_describes_and_sends_tiles(tmp_path):
+    client = _client(_project(tmp_path))
+    layer = client.get("/api/v1/annotations/p").json()["transcripts"][0]
+    assert layer["available"] and layer["transcripts"] == 2303 and layer["genes_count"] == 3
+    assert [g["gene"]["name"] for g in layer["genes"]] == ["Beta"]
+    assert layer["diagnostics"] == ["no gene 'Nope' in this layer"]
+    url = layer["tile_url"].replace("{level}", "0").replace("{x}", "0").replace("{y}", "0")
+    r = client.get(f"{url}&genes=1")
+    assert r.status_code == 200
+    body = r.content
+    n = int.from_bytes(body[:4], "little")
+    import json
+
+    head = json.loads(body[4:4 + n])
+    at = 4 + n
+    x = np.frombuffer(body, "<f4", head["n"], at)
+    gene = np.frombuffer(body, "<u2", head["n"], at + 12 * head["n"])
+    assert head["n"] > 0 and (gene == 1).all() and x.max() < 512
+    assert head["counts"]["1"][0] == head["n"]
+    assert client.get(f"{url}&genes=x").status_code == 422
+    assert client.get(layer["tile_url"].replace("{level}", "9").replace("{x}", "0")
+                      .replace("{y}", "0")).status_code == 404
+    found = client.get(layer["search_url"], params={"q": "al"}).json()["features"]
+    assert [f["feature_symbol"] for f in found] == ["Alpha"]
+    assert client.get(layer["names_url"]).json() == ["Alpha", "Beta", "Rare"]
+
+
+def test_a_view_draws_the_puncta(tmp_path):
+    project = _project(tmp_path, genes=[{"name": "Rare", "color": "#ff0000", "size": 6}])
+    picture = view.render(project, (150, 150, 250, 250), size=200,
+                          show=["transcripts:puncta"])
+    pixels = np.asarray(picture.image).astype(int)
+    assert picture.genes["transcripts:puncta"] == [{"gene": "Rare", "color": "#ff0000"}]
+    red = (pixels[..., 0] > 200) & (pixels[..., 1] < 60)
+    ys, xs = np.nonzero(red)
+    assert len(xs) and 90 < xs.mean() < 120 and 90 < ys.mean() < 110  # around (201, 200)
+    Image.fromarray(pixels.astype(np.uint8)).save(io.BytesIO(), "PNG")

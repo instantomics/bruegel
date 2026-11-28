@@ -64,6 +64,49 @@ export interface RasterChannelsState {
 
 export type RasterChannelStates = Record<string, RasterChannelsState>;
 
+export interface TranscriptLayerGene {
+  index: number;
+  name: string;
+  /** its transcripts in the whole section */
+  total: number;
+}
+
+/** Transcripts as puncta (transcript_index.py): a tile's transcripts of the genes shown, each a
+ * dot; zoomed out sampled per gene. */
+export interface TranscriptLayerSpec {
+  layer_id: string;
+  label: string;
+  available: boolean;
+  visible: boolean;
+  opacity: number;
+  /** {level}/{x}/{y}, then ?genes=<i,j> or all=1, zmin, zmax */
+  tile_url: string;
+  search_url: string;
+  resolve_url: string;
+  names_url: string;
+  tile_size: number;
+  levels: number;
+  transcripts: number;
+  genes_count: number;
+  planes: number[] | null;
+  z_range: number[];
+  gene_cap: number;
+  all_cap: number;
+  genes: Array<{ gene: TranscriptLayerGene; color: string; size: number }>;
+  diagnostics: string[];
+}
+
+/** A puncta layer as shown now. */
+export interface TranscriptViewState {
+  genes: Array<{ gene: TranscriptLayerGene; color: string; size: number; hidden?: boolean }>;
+  all: { enabled: boolean; color: string; size: number };
+  planes: [number, number] | null;
+  /** the start genes these began as: when the project names others, the layer starts again */
+  from?: string;
+}
+
+export type TranscriptViewStates = Record<string, TranscriptViewState>;
+
 export interface RasterLayerSpec {
   /** a fluorescence image's channels (none: a colour picture) */
   channel_display?: RasterChannelSpec[];
@@ -360,6 +403,8 @@ export interface ProjectDetail {
     accept_nucleus_proposals_url: string | null;
   } | null;
   rasters: RasterLayerSpec[];
+  /** transcripts as puncta, drawn in the browser */
+  transcripts?: TranscriptLayerSpec[];
   overlays: OverlayLayerSpec[];
   expressions: ExpressionLayerSpec[];
   /** The layers' order its config gives, top first (raster:, overlay:, expression:, group: keys). */

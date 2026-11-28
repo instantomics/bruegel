@@ -407,6 +407,52 @@ class ExpressionSearchResponse(ApiModel):
     features: list[ExpressionFeature]
 
 
+class TranscriptGene(ApiModel):
+    index: int
+    name: str
+    #: its transcripts in the whole section
+    total: int
+
+
+class TranscriptStartGene(ApiModel):
+    gene: TranscriptGene
+    color: str
+    size: float
+
+
+class TranscriptLayerDescriptor(ApiModel):
+    """Transcripts as puncta (transcript_index.py): the browser asks for a tile's transcripts
+    of the genes shown and draws each a dot."""
+
+    layer_id: str
+    label: str
+    available: bool
+    visible: bool
+    opacity: float
+    #: {level}/{x}/{y}: then ?genes=<i,j,...> (or all=1), and zmin, zmax; little-endian
+    #: binary: a JSON header's length (4 bytes), the header, x, y, z (float32), gene (uint16)
+    tile_url: str = ""
+    #: genes by name: ?q=<start of a name>
+    search_url: str = ""
+    #: genes named in a list: ?names=<a,b,c>
+    resolve_url: str = ""
+    #: every gene's name, by its number (to say which gene a dot is)
+    names_url: str = ""
+    #: a tile at level 0 in project units; a tile of level n is 2**n of them a side
+    tile_size: int = 512
+    levels: int = 0
+    transcripts: int = 0
+    genes_count: int = 0
+    #: the planes the transcripts are in (when few), else None; z's range
+    planes: list[float] | None = None
+    z_range: list[float] = Field(default_factory=list)
+    #: zoomed out: at most this many of a gene a tile; of all transcripts
+    gene_cap: int = 0
+    all_cap: int = 0
+    genes: list[TranscriptStartGene] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
 class ExpressionResolveResponse(ApiModel):
     #: the genes named, in the list's order (each once)
     features: list[ExpressionFeature]
@@ -439,6 +485,8 @@ class ProjectDescriptor(ApiModel):
     rasters: list[RasterDescriptor]
     overlays: list[OverlayDescriptor]
     expressions: list[ExpressionDescriptor]
+    #: transcripts as puncta
+    transcripts: list[TranscriptLayerDescriptor] = Field(default_factory=list)
     #: the layers' order the config gives, top first (keys as the viewer's layer list has them)
     layer_order: list[str] = Field(default_factory=list)
     groups: list[GroupDescriptor]
@@ -2594,6 +2642,100 @@ def create_annotation_app(
             ring_radius,
         )
 
+    def _transcripts(project_id: str, layer_id: str) -> Any:
+        from .transcript_index import open_index
+
+        project = _project(catalog, project_id)
+        try:
+            layer = project.transcript_layer(layer_id)
+        except KeyError as error:
+            raise BackendError("annotation_transcripts_not_found",
+                               "Unknown transcript layer.", status_code=404) from error
+        _assert_runtime_path(project, layer.index_path)
+        try:
+            return open_index(layer.index_path)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_transcripts_unavailable",
+                               f"The transcripts cannot be read: {error}",
+                               status_code=404) from error
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/{level}/{x}/{y}.bin")
+    def transcript_tile(
+        project_id: str, layer_id: str, level: int, x: int, y: int, request: Request,
+        genes: str = Query(default="", max_length=4000,
+                           description="the genes' numbers, comma-separated"),
+        all: bool = Query(default=False, description="all transcripts (sampled when zoomed "
+                          "out), whatever their gene"),
+        zmin: float | None = None, zmax: float | None = None,
+    ) -> Response:
+        """A tile's transcripts: every one at level 0, zoomed out sampled per gene (at most
+        gene_cap of a gene a tile; of all at most all_cap), each with its gene and plane."""
+        index = _transcripts(project_id, layer_id)
+        if not 0 <= level < index.levels:
+            raise BackendError("annotation_transcripts_level", "No such level.",
+                               status_code=404)
+        try:
+            wanted = None if all else [int(v) for v in genes.split(",") if v.strip()]
+        except ValueError as error:
+            raise BackendError("annotation_transcripts_genes",
+                               "genes: numbers separated by commas", status_code=422) from error
+        if wanted is not None and len(wanted) > 64:
+            raise BackendError("annotation_transcripts_genes", "At most 64 genes at once.",
+                               status_code=422)
+        zrange = (zmin if zmin is not None else -math.inf,
+                  zmax if zmax is not None else math.inf) \
+            if zmin is not None or zmax is not None else None
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("transcripts"), index.about.get("seconds"),
+             level, x, y, wanted, zrange is not None and list(zrange)]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        points = index.tile(level, x, y, wanted, zrange)
+        body = points.to_bytes({"level": level, "tile": [x, y]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/genes",
+             response_model=ExpressionSearchResponse)
+    def transcript_genes(project_id: str, layer_id: str,
+                         q: str = Query(default="", max_length=256),
+                         limit: int = Query(default=20, ge=1, le=100)
+                         ) -> ExpressionSearchResponse:
+        """Genes of the layer by name (those whose name starts so first), each with its
+        transcripts in the section, in the gene layers' form."""
+        index = _transcripts(project_id, layer_id)
+        return ExpressionSearchResponse(expression_id=layer_id, query=q, features=[
+            ExpressionFeature(feature_index=i, feature_id=index.names[i],
+                              feature_symbol=index.names[i],
+                              nonzero_count=int(index.totals[i]), default_vmax=1.0)
+            for i in index.search(q, limit)])
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/names")
+    def transcript_names(project_id: str, layer_id: str) -> list[str]:
+        """Every gene's name, by its number in the tiles."""
+        return list(_transcripts(project_id, layer_id).names)
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/resolve",
+             response_model=ExpressionResolveResponse)
+    def transcript_resolve(project_id: str, layer_id: str,
+                           names: str = Query(min_length=1, max_length=20_000)
+                           ) -> ExpressionResolveResponse:
+        """The genes named in a list (separated by commas, spaces or new lines)."""
+        index = _transcripts(project_id, layer_id)
+        found, missing, seen = [], [], set()
+        for name in re.split(r"[\s,;]+", names.strip()):
+            if not name:
+                continue
+            i = index.find(name)
+            if i is None:
+                missing.append(name)
+            elif i not in seen:
+                seen.add(i)
+                found.append(ExpressionFeature(
+                    feature_index=i, feature_id=index.names[i], feature_symbol=index.names[i],
+                    nonzero_count=int(index.totals[i]), default_vmax=1.0))
+        return ExpressionResolveResponse(features=found, missing=missing)
+
     @app.get(
         "/api/v1/annotations/{project_id}/expressions/{expression_id}/features",
         response_model=ExpressionSearchResponse,
@@ -3186,9 +3328,53 @@ def _describe_project(
         rasters=rasters,
         overlays=overlays,
         expressions=expressions,
+        transcripts=[_transcripts_descriptor(project, layer, api_root, query_suffix)
+                     for layer in project.transcripts],
         layer_order=list(project.config.layer_order),
         groups=groups,
     )
+
+
+def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: str,
+                            query_suffix: str) -> TranscriptLayerDescriptor:
+    from .transcript_index import open_index
+
+    _assert_runtime_path(project, layer.index_path)
+    config = layer.config
+    base = f"{api_root}/transcripts/{config.layer_id}"
+    try:
+        index = open_index(layer.index_path)
+    except (OSError, ValueError) as error:
+        return TranscriptLayerDescriptor(layer_id=config.layer_id, label=config.label,
+                                         available=False, visible=config.visible,
+                                         opacity=config.opacity, diagnostics=[str(error)])
+    about = index.about
+    version = f"v={about.get('transcripts')}-{int(about.get('seconds') or 0)}"
+    suffix = f"{query_suffix}{'&' if query_suffix else '?'}{version}"
+    start = []
+    missing = []
+    for gene in config.genes:
+        found = index.find(gene.name)
+        if found is None:
+            missing.append(gene.name)
+            continue
+        start.append(TranscriptStartGene(
+            gene=TranscriptGene(index=found, name=index.names[found],
+                                total=int(index.totals[found])),
+            color=gene.color, size=gene.size))
+    return TranscriptLayerDescriptor(
+        layer_id=config.layer_id, label=config.label, available=True,
+        visible=config.visible, opacity=config.opacity,
+        tile_url=f"{base}/{{level}}/{{x}}/{{y}}.bin{suffix}",
+        search_url=f"{base}/genes{query_suffix}",
+        resolve_url=f"{base}/resolve{query_suffix}",
+        names_url=f"{base}/names{query_suffix}",
+        tile_size=int(about["tile"]), levels=int(about["levels"]),
+        transcripts=int(about["transcripts"]), genes_count=int(about["genes"]),
+        planes=about.get("planes"), z_range=list(about.get("z") or []),
+        gene_cap=int(about["gene_cap"]), all_cap=int(about["all_cap"]),
+        genes=start,
+        diagnostics=[f"no gene {name!r} in this layer" for name in missing])
 
 
 def _resolve_depth(

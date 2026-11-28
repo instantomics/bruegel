@@ -160,6 +160,29 @@ class ExpressionConfig(StrictModel):
     genes: list[ExpressionGeneConfig] = Field(default_factory=list, max_length=12)
 
 
+class TranscriptGeneConfig(StrictModel):
+    """A gene a puncta layer starts with: its name, colour and the dots' size (screen
+    pixels)."""
+
+    name: str = Field(min_length=1)
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    size: float = Field(default=3.0, ge=1.0, le=16.0)
+
+
+class TranscriptLayerConfig(StrictModel):
+    """Transcripts as puncta (transcript_index.py): each transcript of the genes picked a dot
+    in its gene's colour, drawn in the browser; zoomed out, sampled per gene."""
+
+    layer_id: str = Field(pattern=_ID_PATTERN)
+    label: str = Field(min_length=1)
+    #: a folder made by build_transcript_index
+    index_path: str = Field(min_length=1)
+    visible: bool = True
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    #: the genes the layer starts with, the first on top (none: people pick)
+    genes: list[TranscriptGeneConfig] = Field(default_factory=list, max_length=24)
+
+
 class FieldConfig(StrictModel):
     name: str = Field(pattern=_ID_PATTERN)
     value_type: Literal["str", "int", "float", "bool"]
@@ -434,6 +457,7 @@ class ProjectConfig(StrictModel):
     rasters: list[RasterConfig] = Field(min_length=1)
     overlays: list[OverlayConfig] = Field(default_factory=list)
     expressions: list[ExpressionConfig] = Field(default_factory=list)
+    transcripts: list[TranscriptLayerConfig] = Field(default_factory=list)
     groups: list[VectorGroupConfig] = Field(default_factory=list)
     annotation_profile: AnnotationProfileConfig | None = None
     depth_axis: DepthAxis | None = None
@@ -455,6 +479,7 @@ class ProjectConfig(StrictModel):
             ("raster", [item.raster_id for item in self.rasters]),
             ("overlay", [item.overlay_id for item in self.overlays]),
             ("expression", [item.expression_id for item in self.expressions]),
+            ("transcripts", [item.layer_id for item in self.transcripts]),
             ("group", [item.group_id for item in self.groups]),
         ):
             if len(set(values)) != len(values):
@@ -465,6 +490,7 @@ class ProjectConfig(StrictModel):
             *(f"raster:{item.raster_id}" for item in self.rasters),
             *(f"overlay:{item.overlay_id}" for item in self.overlays),
             *(f"expression:{item.expression_id}" for item in self.expressions),
+            *(f"transcripts:{item.layer_id}" for item in self.transcripts),
             *(f"group:{item.group_id}" for item in self.groups),
         }
         if unknown := [key for key in self.layer_order if key not in keys]:
@@ -505,6 +531,12 @@ class ResolvedExpression:
 
 
 @dataclass(frozen=True)
+class ResolvedTranscripts:
+    config: TranscriptLayerConfig
+    index_path: Path
+
+
+@dataclass(frozen=True)
 class ResolvedVectorGroup:
     config: VectorGroupConfig
     draft_path: Path | None
@@ -527,6 +559,7 @@ class AnnotationProject:
     overlays: tuple[ResolvedOverlay, ...]
     expressions: tuple[ResolvedExpression, ...]
     groups: tuple[ResolvedVectorGroup, ...]
+    transcripts: tuple[ResolvedTranscripts, ...] = ()
 
     @property
     def project_id(self) -> str:
@@ -561,6 +594,12 @@ class AnnotationProject:
             )
         except StopIteration as error:
             raise KeyError(overlay_id) from error
+
+    def transcript_layer(self, layer_id: str) -> ResolvedTranscripts:
+        try:
+            return next(t for t in self.transcripts if t.config.layer_id == layer_id)
+        except StopIteration as error:
+            raise KeyError(layer_id) from error
 
     def expression(self, expression_id: str) -> ResolvedExpression:
         try:
@@ -826,6 +865,13 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
         overlays=overlays,
         expressions=expressions,
         groups=groups,
+        transcripts=tuple(
+            ResolvedTranscripts(
+                layer,
+                _resolve_confined(root, layer.index_path, f"transcripts {layer.layer_id!r}"),
+            )
+            for layer in config.transcripts
+        ),
     )
 
 

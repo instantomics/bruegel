@@ -83,6 +83,7 @@ export function AnnotationTable({
   onRetry,
   selections,
   open,
+  compactWhenClosed = false,
   bulkSelectMode,
   onToggleOpen,
   onActivate,
@@ -103,6 +104,8 @@ export function AnnotationTable({
   open: boolean;
   bulkSelectMode: boolean;
   onToggleOpen: () => void;
+  /** Closed, one small button instead of the groups' tabs (Studio). */
+  compactWhenClosed?: boolean;
   onActivate: (groupId: string) => void;
   onToggleBulk: () => void;
   onSelect: (ids: string[], mode: "replace" | "add" | "toggle") => void;
@@ -162,6 +165,19 @@ export function AnnotationTable({
       </button>
     </header>
   );
+  if (!open && compactWhenClosed) {
+    return (
+      <section className="annotation-table-panel is-compact" aria-label="Annotation tables">
+        <button
+          type="button"
+          className="annotation-table-open"
+          aria-expanded={false}
+          title="Show the annotations of each group as a table"
+          onClick={onToggleOpen}
+        ><i className="bi bi-table" aria-hidden="true" />Table</button>
+      </section>
+    );
+  }
   if (!open || !document) {
     const loadState = groupLoads[activeSpec.group_id];
     return (

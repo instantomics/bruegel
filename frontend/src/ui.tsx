@@ -20,11 +20,26 @@ export function Button({
   return <button type={type} className={classes} {...props} aria-pressed={pressed} />;
 }
 
-export function PanelHeader({ title, meta }: { title: string; meta?: ReactNode }) {
+/** A panel's title; with ``collapse``, a button folds the panel to this header. */
+export function PanelHeader({ title, meta, collapse }: {
+  title: string;
+  meta?: ReactNode;
+  collapse?: { collapsed: boolean; onToggle: () => void };
+}) {
   return (
     <header className="pt-panel-header">
       <h2 className="pt-panel-title">{title}</h2>
-      {meta}
+      {!collapse?.collapsed && meta}
+      {collapse && (
+        <button
+          type="button"
+          className="panel-collapse"
+          aria-expanded={!collapse.collapsed}
+          aria-label={collapse.collapsed ? `Show ${title}` : `Fold ${title}`}
+          title={collapse.collapsed ? `Show ${title}` : `Fold ${title}`}
+          onClick={collapse.onToggle}
+        ><i className={`bi bi-chevron-${collapse.collapsed ? "down" : "up"}`} aria-hidden="true" /></button>
+      )}
     </header>
   );
 }

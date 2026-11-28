@@ -560,9 +560,8 @@
     transform: translateY(-50%);
   }
 
-  .studio.annotation-workbench .map-navigation,
   .studio.comparison-workbench .map-navigation,
-  .studio.exploration-workbench:has(.inspector-panel:not(.is-idle)) .map-navigation {
+  .studio:has(.inspector-panel:not(.is-idle):not(.is-collapsed)) .map-navigation {
     right: calc(32px + var(--studio-side));
   }
 
@@ -715,6 +714,11 @@
     bottom: 74px;
   }
 
+  /* where the pointer is, only while it is on the map */
+  .studio .map-frame:not(:hover) .coordinate-readout {
+    visibility: hidden;
+  }
+
   /* saving: bottom right */
   .studio-save {
     position: fixed;
@@ -748,9 +752,115 @@
     color: #ffb4ac;
   }
 
-  /* the inspector keeps what saving says before it; the button is bottom right */
-  .studio .export-block {
+  /* what the inspector says about saving and the group's other actions are bottom right,
+     beside the save button */
+  .studio .review-actions {
     display: none;
+  }
+
+  .studio-save-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .studio-save-more {
+    width: 40px;
+    height: 40px;
+    color: var(--pt-text);
+    background: var(--studio-glass);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--studio-edge);
+    border-radius: 12px;
+    box-shadow: var(--studio-shadow);
+    cursor: pointer;
+  }
+
+  .studio-save-more:hover,
+  .studio-save-more[aria-expanded="true"] {
+    background: #2a2e36;
+  }
+
+  /* a folded panel is its title */
+  .studio .panel-collapse {
+    display: inline-grid;
+  }
+
+  .studio .layers-panel > .pt-panel-header .pt-panel-title,
+  .studio .inspector-panel > .pt-panel-header .pt-panel-title {
+    margin-right: auto;
+  }
+
+  .studio .layers-panel.is-collapsed,
+  .studio .inspector-panel.is-collapsed {
+    width: auto;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .studio .layers-panel.is-collapsed > :not(.pt-panel-header),
+  .studio .inspector-panel.is-collapsed > :not(.pt-panel-header) {
+    display: none;
+  }
+
+  .studio .is-collapsed > .pt-panel-header {
+    gap: 10px;
+    padding: 6px 6px 6px 14px;
+  }
+
+  .studio .inspector-panel.is-collapsed > .pt-panel-header .pt-panel-title {
+    color: var(--pt-text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  /* the dock: a tool's name over it at once, its help a moment later (the title) */
+  .studio .map-toolbar .pt-button:hover .tool-label,
+  .studio .map-toolbar .pt-button:focus-visible .tool-label {
+    left: 50%;
+    bottom: calc(100% + 10px);
+    z-index: 30;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    padding: 4px 8px;
+    color: var(--pt-text);
+    background: #0b0c0f;
+    border: 1px solid var(--studio-edge);
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    pointer-events: none;
+    transform: translateX(-50%);
+  }
+
+  .studio .map-toolbar .tool-label .tool-shortcut {
+    text-decoration: none;
+  }
+
+  /* closed, the table is one small button */
+  .studio .annotation-table-panel.is-compact {
+    width: auto;
+  }
+
+  .annotation-table-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 13px;
+    color: var(--pt-text);
+    background: none;
+    border: 0;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .annotation-table-open:hover {
+    background: rgba(255, 255, 255, 0.06);
   }
 
   /* the annotation table: a tab bar bottom left; open, a sheet between the panels */
@@ -863,4 +973,135 @@
   .studio .workbench-grid > .inspector-panel.is-idle {
     display: none;
   }
+}
+
+/* ---- a dock button that stands for several tools, and its menu ---- */
+
+.tool-choice {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tool-choice-more {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 40px;
+  margin-left: -3px;
+  padding: 0;
+  color: var(--pt-text-muted);
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tool-choice-more svg {
+  width: 8px;
+  height: 8px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tool-choice-more:hover:not(:disabled),
+.tool-choice-more[aria-expanded="true"] {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.tool-choice-more:disabled {
+  color: #555b63;
+  cursor: default;
+}
+
+.popup-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  min-width: 170px;
+  padding: 4px;
+  color: var(--pt-text);
+  background: #16181d;
+  border: 1px solid var(--studio-edge);
+  border-radius: 10px;
+  box-shadow: var(--studio-shadow);
+}
+
+.popup-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.popup-menu-item .tool-icon {
+  flex: 0 0 auto;
+  width: 17px;
+  height: 17px;
+}
+
+.popup-menu-item > span {
+  flex: 1 1 auto;
+}
+
+.popup-menu-item kbd {
+  color: var(--pt-text-muted);
+  background: none;
+  border: 0;
+  font-size: 11px;
+}
+
+.popup-menu-item:hover:not(:disabled),
+.popup-menu-item:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  outline: none;
+}
+
+.popup-menu-item.active {
+  color: var(--pt-accent);
+}
+
+.popup-menu-item.danger {
+  color: var(--pt-danger);
+}
+
+.popup-menu-item:disabled {
+  color: #5d636b;
+  cursor: default;
+}
+
+.panel-collapse {
+  display: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--pt-text-muted);
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.panel-collapse:hover {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.popup-panel {
+  width: 250px;
+  padding: 2px 12px 10px;
 }

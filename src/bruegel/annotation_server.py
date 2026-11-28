@@ -2668,8 +2668,9 @@ def create_annotation_app(
                           "out), whatever their gene"),
         zmin: float | None = None, zmax: float | None = None,
     ) -> Response:
-        """A tile's transcripts: every one at level 0, zoomed out sampled per gene (at most
-        gene_cap of a gene a tile; of all at most all_cap), each with its gene and plane."""
+        """A tile's transcripts: every one at level 0, zoomed out a share of each gene, the
+        same in every tile of the level (about gene_cap of a gene in its densest tile; of all
+        every n-th, about all_cap in the densest), each with its gene and plane."""
         index = _transcripts(project_id, layer_id)
         if not 0 <= level < index.levels:
             raise BackendError("annotation_transcripts_level", "No such level.",
@@ -3337,7 +3338,7 @@ def _describe_project(
 
 def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: str,
                             query_suffix: str) -> TranscriptLayerDescriptor:
-    from .transcript_index import open_index
+    from .transcript_index import ALL_CAP, GENE_CAP, open_index
 
     _assert_runtime_path(project, layer.index_path)
     config = layer.config
@@ -3372,7 +3373,7 @@ def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: st
         tile_size=int(about["tile"]), levels=int(about["levels"]),
         transcripts=int(about["transcripts"]), genes_count=int(about["genes"]),
         planes=about.get("planes"), z_range=list(about.get("z") or []),
-        gene_cap=int(about["gene_cap"]), all_cap=int(about["all_cap"]),
+        gene_cap=GENE_CAP, all_cap=ALL_CAP,
         genes=start,
         diagnostics=[f"no gene {name!r} in this layer" for name in missing])
 

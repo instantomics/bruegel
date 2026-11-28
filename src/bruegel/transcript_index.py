@@ -7,11 +7,14 @@ resolution), then gene, then at random, so that
 - a tile's transcripts of one gene are one run of rows, found in a table of runs
   (``runs_cell``, ``runs_gene``, ``runs_start``, ``runs_len``): a tile of a few genes reads only
   those rows, whatever the number of genes (one 2-byte number each, up to 65,535);
-- a run's first rows are a random sample of it: zoomed out, a tile of a coarser level takes the
-  same share of each run it covers, at most ``GENE_CAP`` transcripts of a gene per tile, and
-  says how many it shows of how many (sampled per gene: a rare gene keeps all its puncta);
-- all transcripts at once (one colour) come, zoomed out, from samples of their own per level
-  (``all/``), at most ``ALL_CAP`` per tile.
+- a run's first rows are a random sample of it: zoomed out, a gene shows one share of its
+  transcripts at each level, the same in every tile of that level (set by its densest tile:
+  at most ``GENE_CAP`` there), so that how dense its puncta look follows how dense it is, with
+  no edges between tiles; each run gives that share of its rows, rounded up or down at random
+  (a sparse corner is not drawn denser than it is). A tile says how many it shows of how many
+  (sampled per gene: a rare gene keeps all its puncta);
+- all transcripts at once (one colour), zoomed out, are every n-th row, the same n in every
+  tile of a level (at most ``ALL_CAP`` in its densest tile).
 
 Columns are plain ``.npy`` files, read in place (memory-mapped): the index is not loaded whole,
 by the server or the browser. Built once from a table of transcripts (parquet), read in row
@@ -36,13 +39,11 @@ import numpy as np
 FORMAT = 1
 #: a tile at full resolution, in project pixels (as the rasters' tiles)
 TILE = 512
-#: zoomed out: at most this many transcripts of one gene in one tile
-GENE_CAP = 4096
-#: zoomed out: at most this many transcripts in one tile when all are asked for
+#: zoomed out: about this many transcripts of one gene in its densest tile of a level (the
+#: others show the same share of theirs)
+GENE_CAP = 16_384
+#: zoomed out: about this many transcripts in the densest tile of a level when all are asked for
 ALL_CAP = 60_000
-#: all transcripts, zoomed out: from the full columns (every n-th of the tile's rows: as many
-#: of each gene) below this level, from samples of their own from it on
-ALL_FROM = 3
 #: the bits of a sort key: cell, gene, random
 _CELL_BITS, _GENE_BITS, _RAND_BITS = 24, 20, 19
 #: an index's column files and their types
@@ -142,7 +143,6 @@ def build_transcript_index(
     del pg
     levels = 1 + max(0, math.ceil(math.log2(max(cols, rows))))
     n = int(lengths.sum())
-    _build_all(staging, cols, rows, levels, seed)
     z_values = np.load(staging / "z.npy", mmap_mode="r")
     zmin, zmax = float(z_values.min()), float(z_values.max())
     planes = sorted({float(v) for v in np.unique(np.asarray(z_values[: 5_000_000]))}) \
@@ -158,37 +158,6 @@ def build_transcript_index(
         shutil.rmtree(destination)
     staging.rename(destination)
     return about
-
-
-def _build_all(folder: Path, cols: int, rows: int, levels: int, seed: int) -> None:
-    """Samples of all transcripts for each coarser level: at most ``ALL_CAP`` a tile, at
-    random, sorted by tile (``all/L<n>_*.npy``)."""
-    out = folder / "all"
-    out.mkdir()
-    x = np.load(folder / "x.npy", mmap_mode="r")
-    y = np.load(folder / "y.npy", mmap_mode="r")
-    rng = np.random.default_rng(seed + 1)
-    # each level from the one below: what it kept, at most ALL_CAP a tile
-    keep = np.arange(len(x), dtype=np.int64)
-    for level in range(1, levels):
-        if level < ALL_FROM:  # read with a stride from the full columns
-            continue
-        size = TILE * 2 ** level
-        lc = math.ceil(cols / 2 ** level)
-        tile = (np.minimum((np.asarray(y[keep]) // size).astype(np.int64),
-                           math.ceil(rows / 2 ** level) - 1) * lc
-                + np.minimum((np.asarray(x[keep]) // size).astype(np.int64), lc - 1))
-        order = np.lexsort((rng.random(len(keep)), tile))
-        keep, tile = keep[order], tile[order]
-        first = np.flatnonzero(np.r_[True, tile[1:] != tile[:-1]])
-        rank = np.arange(len(tile)) - np.repeat(first, np.diff(np.r_[first, len(tile)]))
-        chosen = rank < ALL_CAP
-        keep, tile = keep[chosen], tile[chosen]
-        cells, starts = np.unique(tile, return_index=True)
-        np.save(out / f"L{level}_rows.npy", keep.astype(np.uint32 if len(x) < 2 ** 32
-                                                         else np.int64))
-        np.save(out / f"L{level}_cells.npy", cells.astype(np.int64))
-        np.save(out / f"L{level}_starts.npy", np.r_[starts, len(tile)].astype(np.int64))
 
 
 @dataclass
@@ -235,7 +204,9 @@ class TranscriptIndex:
         self.runs_gene = np.load(self.folder / "runs_gene.npy")
         self.runs_start = np.load(self.folder / "runs_start.npy")
         self.runs_len = np.load(self.folder / "runs_len.npy")
-        self._all: dict[int, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        # zoomed out: a gene's share at each level, and the stride of all transcripts
+        self._shares: dict[tuple[int, int], float] = {}
+        self._steps: dict[int, int] = {}
         # a gene's runs at once (sorted by cell), and the transcripts in any block of cells
         self.by_gene = np.argsort(self.runs_gene, kind="stable")
         self.gene_starts = np.searchsorted(self.runs_gene[self.by_gene],
@@ -248,8 +219,10 @@ class TranscriptIndex:
         cells, first = np.unique(self.runs_cell, return_index=True)
         last = np.r_[first[1:], len(self.runs_cell)] - 1
         self.cell_ids = cells
+        self.cell_x, self.cell_y = cells % self.cols, cells // self.cols
         self.cell_rows = np.column_stack([self.runs_start[first],
                                           self.runs_start[last] + self.runs_len[last]])
+        self.held_cells = held
 
     def find(self, name: str) -> int | None:
         return self._by_name.get(name.strip().casefold())
@@ -285,6 +258,38 @@ class TranscriptIndex:
         h = self.held
         return int(h[y1, x1] - h[y0, x1] - h[y1, x0] + h[y0, x0])
 
+    def share(self, g: int, level: int) -> float:
+        """The share of gene ``g`` a tile of ``level`` shows: the same in every tile of the
+        level, ``GENE_CAP`` in its densest one (all of them at full resolution)."""
+        if level == 0:
+            return 1.0
+        got = self._shares.get((g, level))
+        if got is None:
+            runs = self.by_gene[self.gene_starts[g]:self.gene_starts[g + 1]]
+            cells = self.runs_cell[runs].astype(np.int64)
+            lc = math.ceil(self.cols / 2 ** level)
+            tiles = (cells // self.cols >> level) * lc + (cells % self.cols >> level)
+            densest = float(np.bincount(tiles, weights=self.runs_len[runs]).max()) \
+                if len(runs) else 0.0
+            got = 1.0 if densest <= GENE_CAP else GENE_CAP / densest
+            self._shares[(g, level)] = got
+        return got
+
+    def step(self, level: int) -> int:
+        """All transcripts at ``level``: every n-th row, the same n in every tile of it."""
+        got = self._steps.get(level)
+        if got is None:
+            span = 2 ** level
+            h = self.held_cells
+            padded = np.zeros((math.ceil(self.rows / span) * span,
+                               math.ceil(self.cols / span) * span))
+            padded[:self.rows, :self.cols] = h
+            densest = padded.reshape(padded.shape[0] // span, span, padded.shape[1] // span,
+                                     span).sum(axis=(1, 3)).max()
+            got = 1 if level == 0 else max(1, math.ceil(densest / ALL_CAP))
+            self._steps[level] = got
+        return got
+
     def _gene_runs(self, g: int, block: tuple[int, int, int, int]) -> np.ndarray:
         """A gene's runs in a block of cells (their numbers in the run table)."""
         runs = self.by_gene[self.gene_starts[g]:self.gene_starts[g + 1]]
@@ -296,8 +301,8 @@ class TranscriptIndex:
     def tile(self, level: int, tx: int, ty: int, genes: Sequence[int] | None,
              zrange: tuple[float, float] | None = None) -> TilePoints:
         """A tile's transcripts of ``genes`` (None: all of them). At full resolution (level 0)
-        every one; zoomed out, of each gene the same share of each run, at most ``GENE_CAP``
-        (of all, a sample of at most ``ALL_CAP``)."""
+        every one; zoomed out, of each gene its share at that level (``share``), of all every
+        n-th (``step``): the same in every tile, so that tiles meet without an edge."""
         if genes is None:
             return self._all_tile(level, tx, ty, zrange)
         block = self._block(level, tx, ty)
@@ -311,8 +316,11 @@ class TranscriptIndex:
             total = int(self.runs_len[mine].sum())
             if not total:
                 continue
-            share = 1.0 if level == 0 or total <= GENE_CAP else GENE_CAP / total
-            take = np.ceil(self.runs_len[mine] * share).astype(np.int64)
+            share = self.share(g, level)
+            if share >= 1.0:
+                take = self.runs_len[mine].astype(np.int64)
+            else:  # rounded up or down at random: as many as the share, on average
+                take = np.floor(self.runs_len[mine] * share + _unit(mine)).astype(np.int64)
             starts.append(self.runs_start[mine])
             takes.append(take)
             counts[g] = (int(take.sum()), total)
@@ -335,27 +343,27 @@ class TranscriptIndex:
         if block is None:
             return self._points(empty, {}, zrange)
         held = self.held_in(level, tx, ty)
-        if level < ALL_FROM:  # every n-th of the block's rows: as many of each gene
-            x0, x1, y0, y1 = block
-            ids = np.concatenate([np.arange(r * self.cols + x0, r * self.cols + x1)
-                                  for r in range(y0, y1)])
-            rows = self.cell_rows[np.isin(self.cell_ids, ids)]
-            step = max(1, math.ceil(held / ALL_CAP))
-            index = np.concatenate([np.arange(a, b, step) for a, b in rows]) if len(rows) \
-                else empty
-            return self._points(index, {}, zrange, (len(index), held))
-        if level not in self._all:
-            base = self.folder / "all"
-            self._all[level] = tuple(np.load(base / f"L{level}_{k}.npy", mmap_mode="r")
-                                     for k in ("rows", "cells", "starts"))
-        rows, cells, starts = self._all[level]
-        lc = math.ceil(self.cols / 2 ** level)
-        cell = ty * lc + tx
-        i = int(np.searchsorted(cells, cell))
-        if i >= len(cells) or cells[i] != cell:
-            return self._points(np.empty(0, dtype=np.int64), {}, zrange)
-        index = np.sort(np.asarray(rows[starts[i]:starts[i + 1]]).astype(np.int64))
+        x0, x1, y0, y1 = block
+        inside = ((self.cell_x >= x0) & (self.cell_x < x1)
+                  & (self.cell_y >= y0) & (self.cell_y < y1))
+        rows = self.cell_rows[inside]
+        if not len(rows):
+            return self._points(empty, {}, zrange, (0, held))
+        step = self.step(level)
+        # every step-th row of each cell, from a place of its own in the first step (a cell
+        # with fewer rows than the step shows one of them as often as it should, on average)
+        first = rows[:, 0] + np.floor(_unit(self.cell_ids[inside], 1) * step).astype(np.int64)
+        n = np.maximum(0, -(-(rows[:, 1] - first) // step))
+        start = np.cumsum(n) - n
+        index = (np.repeat(first, n)
+                 + (np.arange(int(n.sum()), dtype=np.int64) - np.repeat(start, n)) * step)
         return self._points(index, {}, zrange, (len(index), held))
+
+
+def _unit(ids: np.ndarray, salt: int = 0) -> np.ndarray:
+    """A number in [0, 1) for each id, the same each time (Fibonacci hashing)."""
+    h = (ids.astype(np.uint64) + np.uint64(salt)) * np.uint64(0x9E3779B97F4A7C15)
+    return (h >> np.uint64(40)).astype(np.float64) / float(2 ** 24)
 
 
 def _ranges(starts: list[np.ndarray], takes: list[np.ndarray]) -> np.ndarray:

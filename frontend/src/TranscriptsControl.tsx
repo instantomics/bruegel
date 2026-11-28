@@ -128,7 +128,7 @@ export function TranscriptsControl({
             </label>
           )}
           {sampled && (genes.length > 0 || viewState.all.enabled) && (
-            <p className="puncta-note">Zoomed out: a sample of each gene, at most {count(spec.gene_cap)} a tile. Zoom in for every transcript.</p>
+            <p className="puncta-note">Zoomed out: a sample, the same share of a gene everywhere. Zoom in for every transcript.</p>
           )}
           {status?.loading && <p className="puncta-note">Loading transcripts…</p>}
           {spec.diagnostics.map((d) => (

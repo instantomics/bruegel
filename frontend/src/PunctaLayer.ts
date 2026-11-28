@@ -1,8 +1,9 @@
 // Transcripts as puncta: each transcript of the genes shown a dot in its gene's colour, drawn
 // with WebGL from the transcripts themselves (a tile's x, y, plane and gene as typed arrays),
 // so colours, sizes and genes change at once and a dot can be pointed at. Zoomed out, the
-// server sends a sample per gene (at most gene_cap of a gene a tile) and says how many of how
-// many; at full resolution every transcript. See transcript_index.py.
+// server sends a share of each gene, the same in every tile of a level (about gene_cap in its
+// densest tile), and says how many of how many; at full resolution every transcript. See
+// transcript_index.py.
 import Layer from "ol/layer/Layer";
 import type { FrameState } from "ol/Map";
 

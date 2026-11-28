@@ -73,7 +73,7 @@ def test_zoomed_out_a_gene_is_sampled_and_says_how_much(index, monkeypatch):
     alpha, rare = ix.find("Alpha"), ix.find("Rare")
     top = ix.tile(2, 0, 0, [alpha, rare])  # one tile: the whole section
     shown, total = top.counts[alpha]
-    assert total == 2000 and 100 <= shown <= 120  # a share of each run, rounded up
+    assert total == 2000 and 80 <= shown <= 120  # a share of each run, rounded at random
     assert top.counts[rare] == (3, 3)  # a rare gene keeps all its puncta
     assert (top.gene == rare).sum() == 3
     # the sample is spread over the section, not one corner
@@ -81,15 +81,54 @@ def test_zoomed_out_a_gene_is_sampled_and_says_how_much(index, monkeypatch):
     assert a.min() < SIDE / 4 and a.max() > 3 * SIDE / 4
 
 
-def test_all_transcripts_zoomed_out_are_a_sample_per_tile(tmp_path, monkeypatch):
+def _hot(path: Path) -> None:
+    """Hot: 4,000 in one 512-pixel corner (a vein), 1,600 spread over the rest; 0.5 µm a
+    pixel."""
+    rng = np.random.default_rng(1)
+    spot = pd.DataFrame({"x": rng.uniform(0, 512, 4000) / 2, "y": rng.uniform(0, 512, 4000) / 2})
+    rest = pd.DataFrame({"x": rng.uniform(0, SIDE, 6000) / 2, "y": rng.uniform(0, SIDE, 6000) / 2})
+    rest = rest[(rest.x >= 256) | (rest.y >= 256)].iloc[:1600]
+    table = pd.concat([spot, rest], ignore_index=True)
+    table["gene"] = "Hot"
+    table.to_parquet(path)
+
+
+def test_every_tile_of_a_level_shows_the_same_share(tmp_path, monkeypatch):
+    """A gene denser in one tile shows the same share of it in every tile of a level, so the
+    tiles meet without an edge; rounding each run up would draw sparse corners denser."""
+    monkeypatch.setattr(ti, "GENE_CAP", 400)
+    _hot(tmp_path / "t.parquet")
+    ti.build_transcript_index(tmp_path / "t.parquet", tmp_path / "index", x="x", y="y",
+                              gene="gene", transform_xy=(2, 2, 0, 0), extent_xy=(SIDE, SIDE))
+    ix = ti.TranscriptIndex(tmp_path / "index")
+    hot = ix.find("Hot")
+    tiles = [ix.tile(1, tx, ty, [hot]).counts[hot] for ty in range(2) for tx in range(2)]
+    densest = max(total for _, total in tiles)
+    assert ix.share(hot, 1) == pytest.approx(400 / densest)
+    for shown, total in tiles:  # the hot corner's tile and the quiet ones alike
+        assert shown == pytest.approx(total * ix.share(hot, 1), abs=0.25 * total ** 0.5 + 4)
+    # every transcript at full resolution, a coarser level a subset of a finer one
+    assert ix.share(hot, 0) == 1.0 and ix.share(hot, 2) <= ix.share(hot, 1)
+    # all transcripts: the same stride everywhere
+    monkeypatch.setattr(ti, "ALL_CAP", 300)
+    ix = ti.TranscriptIndex(tmp_path / "index")
+    step = ix.step(1)
+    for ty in range(2):
+        for tx in range(2):
+            shown, held = ix.tile(1, tx, ty, None).shown_of
+            assert shown == pytest.approx(held / step, abs=0.25 * (held / step) ** 0.5 + 4)
+
+
+def test_all_transcripts_zoomed_out_are_a_sample(tmp_path, monkeypatch):
     monkeypatch.setattr(ti, "ALL_CAP", 50)
-    monkeypatch.setattr(ti, "ALL_FROM", 1)
     _table(tmp_path / "t.parquet")
     ti.build_transcript_index(tmp_path / "t.parquet", tmp_path / "index", x="x", y="y",
                               gene="gene", transform_xy=(2, 2, 0, 0), extent_xy=(SIDE, SIDE))
     ix = ti.TranscriptIndex(tmp_path / "index")
     top = ix.tile(2, 0, 0, None)
-    assert len(top.x) == 50 and top.shown_of == (50, 2303)
+    assert 40 <= len(top.x) <= 60 and top.shown_of == (len(top.x), 2303)
+    assert set(top.gene.tolist()) >= {ix.find("Alpha"), ix.find("Beta")}
+    assert len(ix.tile(0, 0, 0, None).x) == ix.held_in(0, 0, 0)  # every one at level 0
 
 
 def _project(tmp_path: Path, genes: list[dict] | None = None):

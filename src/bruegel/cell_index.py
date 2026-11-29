@@ -249,7 +249,11 @@ class CellIndex:
         if got is None:
             size = TILE * 2 ** level
             lc = math.ceil(self.cols / 2 ** level)
-            tiles = (self.cy // size).astype(np.int64) * lc + (self.cx // size).astype(np.int64)
+            lr = math.ceil(self.rows / 2 ** level)
+            # a centre just outside the extent counts in the edge's tile, as the build files it
+            tx = np.clip((self.cx // size).astype(np.int64), 0, lc - 1)
+            ty = np.clip((self.cy // size).astype(np.int64), 0, lr - 1)
+            tiles = ty * lc + tx
             got = int(np.bincount(tiles).max()) if len(tiles) else 0
             self._densest[level] = got
         return got

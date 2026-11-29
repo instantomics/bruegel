@@ -119,6 +119,19 @@ def test_a_plane_and_columns_can_be_named(tmp_path):
     assert run["cells"] == 2 and run["plane"] is None and run["columns"]["cell"] == "cell_id"
 
 
+def test_a_cell_whose_centre_is_just_outside_the_section(tmp_path):
+    """A part of a run cut out keeps a cell whose outline crosses the edge; its centre may lie
+    just outside (x < 0): it counts in the edge's tile at every level, as the build files it."""
+    pq.write_table(pa.table({"cell_id": ["edge", "inside"], "geometry_wkb": [
+        shapely.to_wkb(shapely.box(-1.4, 10, 1.0, 14)),
+        shapely.to_wkb(shapely.box(900, 900, 910, 910))]}), str(tmp_path / "cut.parquet"))
+    ci.build_cell_index(tmp_path / "cut.parquet", tmp_path / "i", transform_xy=(2, 2, 0, 0),
+                        extent_xy=(SIDE, SIDE))
+    index = ci.CellIndex(tmp_path / "i")
+    assert index.cx.min() < 0
+    assert [index.densest(level) for level in range(index.levels)][-1] == 2
+
+
 def test_types_from_a_table_of_their_own(index, tmp_path):
     _, _, ix = index
     lines = ["EntityID,leiden"] + [f"c-{gx}-{gy},{(gx + gy) % 3}" for gy in range(25)

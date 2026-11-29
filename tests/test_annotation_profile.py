@@ -874,3 +874,12 @@ def test_change_saves_apply_by_id_and_return_every_feature_the_server_changed(tm
     )
     assert invalid.status_code == 422
     assert "'cell'" in invalid.json()["error"]["message"]
+
+
+def test_a_project_annotated_cell_by_cell_opens_in_annotation_for_a_host(tmp_path: Path):
+    """A host opening projects in exploration still opens one with a profile in annotation:
+    its tools, marker panels and suggestions are only there."""
+    _write_profile_project(tmp_path)
+    app = create_annotation_app([tmp_path], default_mode="exploration")
+    client = TestClient(app)
+    assert client.get("/api/v1/annotations/profile").json()["default_mode"] == "annotation"

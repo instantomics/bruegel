@@ -1547,7 +1547,8 @@ def create_annotation_app(
     ``proxy_prefix``.
     ``store``: where groups are read and saved (a host's subclass of ``FilesystemGroupStore``;
     ``current_request()`` tells it whose request it serves).
-    ``default_mode``: the mode a project opens in the first time (ALN: exploration).
+    ``default_mode``: the mode a project opens in the first time (ALN: exploration); one
+    annotated cell by cell (its ``annotation_profile``) opens in annotation all the same.
     ``export_label``: what the export button says (ALN: "Save to experiment").
     ``panels``: where a project's marker panels are kept (a host's ``PanelHost``; else the
     ``bruegel_panels`` folders beside the manifests).
@@ -1752,7 +1753,11 @@ def create_annotation_app(
             restart_available=restart_callback is not None,
             proxy_prefix=prefix_of(request),
         )
-        host_words = {"default_mode": default_mode, "export_label": export_label}
+        # a project annotated cell by cell opens in annotation: its tools, panels and
+        # suggestions are only there (the host gives a profile only to who may edit)
+        mode = ("annotation" if default_mode is not None
+                and descriptor.annotation_profile is not None else default_mode)
+        host_words = {"default_mode": mode, "export_label": export_label}
         if any(value is not None for value in host_words.values()):
             descriptor = descriptor.model_copy(
                 update={key: value for key, value in host_words.items() if value is not None}

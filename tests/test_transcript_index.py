@@ -338,3 +338,31 @@ def test_a_section_is_annotated_with_its_transcripts_as_a_field(tmp_path):
                               {"cell_type": "Beta cell", "positive_genes": ["Beta"]}]}})
     assert r.status_code == 200, r.text
     assert r.json()["results"][0]["best_supported_type"] == "Rare cell"
+
+
+def test_a_sections_transcripts_follow_the_projects_depth(tmp_path):
+    """With a depth axis (a field and its z-stack), a section's transcript index steps
+    through the depth by its planes: a cell's transcripts at one depth are that depth's."""
+    project = _project(tmp_path)
+    config = project.config.model_dump(mode="json", exclude_none=True)
+    config["overlays"] = [{"overlay_id": "genes", "label": "Transcripts", "path": "transcripts",
+                           "format": "transcript_index", "semantic_type": "transcripts",
+                           "category_column": "gene"}]
+    config["depth_axis"] = {"positions": [0.0, 1.0, 2.0, 3.0], "unit": "µm", "initial": 1,
+                            "transcript_edges": [-0.5, 0.5, 1.5, 2.5, 3.5]}
+    client = _client(project_from_config(config, tmp_path / "section"))
+    overlay = client.get("/api/v1/annotations/p").json()["overlays"][0]
+    assert overlay["depth"] is True
+    square = {"type": "Polygon", "coordinates": [[[190, 190], [210, 190], [210, 210],
+                                                   [190, 210], [190, 190]]]}
+    about = client.get("/api/v1/annotations/p").json()
+    client.headers["X-Bruegel-CSRF"] = about["csrf_token"]
+
+    def rare(plane: int) -> int:
+        r = client.post(overlay["cell_density_url"], params={
+            "depth_start": plane, "depth_end": plane}, json={
+            "feature": "Rare", "cells": [{"annotation_id": "a", "geometry": square}]})
+        assert r.status_code == 200, r.text
+        return r.json()["cells"][0]["count"]
+
+    assert (rare(1), rare(0)) == (3, 0)  # the three Rare transcripts lie in plane 1

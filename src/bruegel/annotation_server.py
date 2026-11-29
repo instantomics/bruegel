@@ -2175,14 +2175,15 @@ def create_annotation_app(
                 "annotation_overlay_not_found", "Unknown overlay.", status_code=404
             ) from error
         _assert_runtime_path(project, overlay.path)
-        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth = _request_depth(project, _overlay_depth(project, overlay), request)
         depth_filters = _depth_filters(project, overlay, depth)
         if not overlay.path.is_file():
             raise BackendError(
                 "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
             )
         if overlay.index_folder is not None:  # every transcript, by its plane
-            return _index_point_tile(project, overlay, z, x, y, request)
+            return _index_point_tile(project, overlay, z, x, y, request,
+                                     _zrange(depth_filters))
         key = (*_overlay_cache_key(overlay), depth_filters)
         loaded = overlay_cache.get(key)
         if loaded is None:
@@ -2249,7 +2250,7 @@ def create_annotation_app(
                 "annotation_overlay_not_found", "Unknown overlay.", status_code=404
             ) from error
         _assert_runtime_path(project, overlay.path)
-        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth = _request_depth(project, _overlay_depth(project, overlay), request)
         depth_filters = _depth_filters(project, overlay, depth)
         key = (*_overlay_cache_key(overlay), depth_filters)
         loaded = overlay_cache.get(key)
@@ -2378,7 +2379,7 @@ def create_annotation_app(
         ring_radius: float,
     ) -> Response:
         overlay = _categorical_overlay(project, overlay_id)
-        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth = _request_depth(project, _overlay_depth(project, overlay), request)
         depth_filters = _depth_filters(project, overlay, depth)
         fallback, zone_styles = style
         zones = current_zones(project) if zone_styles else None
@@ -2417,7 +2418,8 @@ def create_annotation_app(
             )
             if overlay.index_folder is not None:  # a section's: the tile's own transcripts
                 tile_xs, tile_ys, _, tile_genes = _index_tile(project, overlay, z, x, y,
-                                                              selected_genes)
+                                                              selected_genes,
+                                                              _zrange(depth_filters))
                 loaded = (tile_xs, tile_ys, tile_genes)
             else:
                 loaded = category_selection_cache.get(key)
@@ -2632,10 +2634,11 @@ def create_annotation_app(
         target = _annotation_region_geometry(payload.target)
         references = _enrichment_references(payload)
 
-        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth = _request_depth(project, _overlay_depth(project, overlay), request)
         if overlay.index_folder is not None:  # a section's: those in a field around the target
             xs, ys, values = _index_region(overlay, _enrichment_bounds(
-                payload.reference_mode, target, references))
+                payload.reference_mode, target, references),
+                _zrange(_depth_filters(project, overlay, depth)))
         else:
             xs, ys, values = cached_transcript_overlay(
                 overlay, _depth_filters(project, overlay, depth))
@@ -2671,7 +2674,7 @@ def create_annotation_app(
                 "This overlay is not declared as transcript data.",
                 status_code=422,
             )
-        depth = _request_depth(project, bool(overlay.config.depth_column), request)
+        depth = _request_depth(project, _overlay_depth(project, overlay), request)
         if overlay.index_folder is not None:  # a section's: those where the cells are
             if _index_of(overlay).find(payload.feature) is None:
                 raise BackendError(
@@ -2680,7 +2683,8 @@ def create_annotation_app(
                     status_code=404,
                 )
             xs, ys, values = _index_region(overlay, union_all(
-                [_annotation_region_geometry(region) for region in payload.cells]).bounds)
+                [_annotation_region_geometry(region) for region in payload.cells]).bounds,
+                _zrange(_depth_filters(project, overlay, depth)))
         else:
             xs, ys, values = cached_transcript_overlay(
                 overlay, _depth_filters(project, overlay, depth))
@@ -3432,7 +3436,7 @@ def _describe_project(
                     "renderer": _OVERLAY_RENDERER_VERSION,
                     "selectors": _overlay_selectors(overlay),
                     "depth_axis": project.config.depth_axis.model_dump()
-                    if overlay.config.depth_column
+                    if _overlay_depth(project, overlay)
                     else None,
                 },
             )[:16]
@@ -3442,7 +3446,7 @@ def _describe_project(
         overlay_query_suffix = f"{query_suffix}{separator}v={version}"
         overlays.append(
             OverlayDescriptor(
-                depth=overlay.config.depth_column is not None,
+                depth=_overlay_depth(project, overlay),
                 overlay_id=overlay.config.overlay_id,
                 label=overlay.config.label or overlay.config.overlay_id.replace("_", " ").title(),
                 format=overlay.config.format,
@@ -3738,12 +3742,31 @@ def _request_depth(
     return _resolve_depth(project, enabled, selected)
 
 
+def _overlay_depth(project: AnnotationProject, overlay: ResolvedOverlay) -> bool:
+    """Whether an overlay follows the project's depth axis: a transcript table by its depth
+    column; a section's transcript index by its transcripts' planes, when the project has
+    an axis (its transcript edges in the planes' units)."""
+    return bool(overlay.config.depth_column) or (
+        overlay.index_folder is not None and project.config.depth_axis is not None)
+
+
 def _depth_filters(
     project: AnnotationProject, overlay: ResolvedOverlay, depth: DepthRange | None
 ) -> tuple:
+    """The filters of an overlay's transcripts at a depth: a table's on its depth column; a
+    transcript index's ``("z", low, high)``, the planes in the selected slices' edges."""
     if depth is None:
         return ()
+    if overlay.index_folder is not None:
+        selected = project.config.depth_axis.selection(depth)
+        edges = project.config.depth_axis.transcript_edges
+        return ("z", float(edges[selected.start]), float(edges[selected.end + 1]))
     return tuple(project.config.depth_axis.filters(overlay.config.depth_column, depth))
+
+
+def _zrange(filters: tuple) -> tuple[float, float] | None:
+    """A transcript index's planes from its depth filters (None: every plane)."""
+    return (filters[1], filters[2]) if filters and filters[0] == "z" else None
 
 
 def _project(catalog: ProjectCatalog, project_id: str) -> AnnotationProject:
@@ -4325,7 +4348,7 @@ def _index_of(overlay: ResolvedOverlay) -> Any:
 
 def _index_tile(
     project: AnnotationProject, overlay: ResolvedOverlay, z: int, x: int, y: int,
-    genes: tuple[str, ...] | None,
+    genes: tuple[str, ...] | None, zrange: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """A map tile's transcripts of a transcript index overlay (of ``genes``, None: all), as
     puncta are read: zoomed out a share of each gene (of all, every n-th), at full resolution
@@ -4339,10 +4362,10 @@ def _index_tile(
         return empty, empty, empty, np.empty(0, dtype=object)
     score = overlay.config.certainty
     if level >= 0:
-        points = index.tile(level, x, y, wanted, None, score)
+        points = index.tile(level, x, y, wanted, zrange, score)
     else:  # closer than full resolution: a part of a tile
         side = TILE_SIZE / 2 ** -level
-        points = index.within((x * side, y * side, (x + 1) * side, (y + 1) * side), None,
+        points = index.within((x * side, y * side, (x + 1) * side, (y + 1) * side), zrange,
                               score)
         if wanted is not None:
             keep = np.isin(points.gene, wanted)
@@ -4367,16 +4390,17 @@ def _enrichment_bounds(mode: str, target: BaseGeometry, references: list[BaseGeo
 
 
 def _index_point_tile(project: AnnotationProject, overlay: ResolvedOverlay, z: int, x: int,
-                      y: int, request: Request) -> Response:
+                      y: int, request: Request,
+                      zrange: tuple[float, float] | None = None) -> Response:
     """A map tile of a section's transcripts (a transcript index overlay): every one a dot
     coloured by its plane (sampled zoomed out, as puncta are)."""
     index = _index_of(overlay)
     etag = _asset_etag(overlay.path, {
         "renderer": f"index-point-overlay-v{_OVERLAY_RENDERER_VERSION}",
-        "certainty": overlay.config.certainty, "tile": [z, x, y]})
+        "certainty": overlay.config.certainty, "zrange": zrange, "tile": [z, x, y]})
     if _etag_matches(request, etag):
         return Response(status_code=304, headers={"ETag": f'"{etag}"'})
-    xs, ys, zs, _ = _index_tile(project, overlay, z, x, y, None)
+    xs, ys, zs, _ = _index_tile(project, overlay, z, x, y, None, zrange)
     low, high = (index.about.get("z") or [0.0, 1.0])[:2]
     tile = _render_overlay_tile(xs, ys, zs, (float(low), float(max(high, low + 1e-6))),
                                 dimensions=_project_dimensions(project), z=z, x=x, y=y,
@@ -4387,12 +4411,13 @@ def _index_point_tile(project: AnnotationProject, overlay: ResolvedOverlay, z: i
                     headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"})
 
 
-def _index_region(overlay: ResolvedOverlay, bounds: tuple[float, float, float, float]
+def _index_region(overlay: ResolvedOverlay, bounds: tuple[float, float, float, float],
+                  zrange: tuple[float, float] | None = None
                   ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Every transcript of a transcript index overlay in a rectangle of project pixels (at
     its certainty): x, y and gene name, as a table overlay's transcripts are given."""
     index = _index_of(overlay)
-    points = index.within(bounds, None, overlay.config.certainty)
+    points = index.within(bounds, zrange, overlay.config.certainty)
     return (points.x.astype(np.float64), points.y.astype(np.float64),
             index.name_array()[points.gene])
 

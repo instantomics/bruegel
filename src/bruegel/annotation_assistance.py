@@ -258,8 +258,10 @@ def register_annotation_assistance_routes(
         _group,
         _index_of,
         _index_region,
+        _overlay_depth,
         _project,
         _resolve_depth,
+        _zrange,
     )
 
     # Loaded transcript arrays are cached by identity, so their gene sets can be too.
@@ -368,9 +370,11 @@ def register_annotation_assistance_routes(
                     )
             overlay_id = overlay.config.overlay_id
             if overlay.index_folder is not None:  # a section's: read where the cells are
+                depth = _resolve_depth(project, _overlay_depth(project, overlay), body.depth)
                 bounds = _cell_bounds(body.geojson)
                 if bounds is not None:
-                    xs, ys, genes = _index_region(overlay, bounds)
+                    xs, ys, genes = _index_region(
+                        overlay, bounds, _zrange(_depth_filters(project, overlay, depth)))
                 observed_genes = _index_of(overlay).observed_genes()
             else:
                 xs, ys, genes = load_transcripts(overlay)

@@ -1,7 +1,7 @@
 import type { ProjectDetail } from "./types";
 
 export interface DepthRange { start: number; end: number }
-export interface DepthAxis { positions: number[]; unit: "plane" | "µm"; initial: number; transcript_edges: number[] }
+export interface DepthAxis { positions: number[]; unit: "plane" | "µm"; initial: number; transcript_edges: number[]; initial_all?: boolean }
 export interface DepthPreferences { shared: DepthRange; overrides: Record<string, DepthRange> }
 
 export function shiftDepth(range: DepthRange, delta: number, count: number): DepthRange {
@@ -25,7 +25,8 @@ export function depthUrl(url: string | undefined, range: DepthRange | null): str
 export function loadDepthPreferences(project: ProjectDetail): DepthPreferences | null {
   const axis = project.depth_axis;
   if (!axis) return null;
-  const initial = { shared: { start: axis.initial, end: axis.initial }, overrides: {} };
+  // the slice ``initial``, or the whole depth where the project starts there
+  const initial = { shared: axis.initial_all ? { start: 0, end: axis.positions.length - 1 } : { start: axis.initial, end: axis.initial }, overrides: {} };
   const valid = (r: DepthRange | undefined) => r && Number.isInteger(r.start) && Number.isInteger(r.end) && r.start >= 0 && r.end >= r.start && r.end < axis.positions.length;
   try {
     const stored = JSON.parse(localStorage.getItem(`bruegel.depth.v1:${project.project_id}`) ?? "null") as DepthPreferences | null;

@@ -25,6 +25,9 @@ class DepthAxis(BaseModel):
     # Edges are in the transcript depth column's units; positions are display coordinates.
     transcript_edges: list[float]
     initial: int = Field(default=0, ge=0)
+    # the whole depth at first (every slice, all transcripts shown; a host's choice), rather
+    # than the slice ``initial`` alone
+    initial_all: bool = False
 
     @model_validator(mode="after")
     def validate_axis(self) -> DepthAxis:

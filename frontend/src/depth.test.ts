@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { depthProject, depthUrl, shiftDepth } from "./depth";
+import { depthProject, depthUrl, loadDepthPreferences, shiftDepth } from "./depth";
 import type { ProjectDetail } from "./types";
 
 describe("depth selection", () => {
@@ -19,5 +19,11 @@ describe("depth selection", () => {
     expect(result.overlays[0].category_search_url).toBe("/search");
     expect(result.groups).toBe(project.groups);
     expect(depthUrl(result.rasters[0].tile_url, null)).toBe("/r/{z}/{x}/{y}.jpg?v=1");
+  });
+  it("starts on the slice it names, or on the whole depth where the project says so", () => {
+    const axis = { positions: [10, 11, 12, 13], unit: "µm", initial: 2, transcript_edges: [9.5, 10.5, 11.5, 12.5, 13.5] };
+    const project = (more: object) => ({ project_id: "p", depth_axis: { ...axis, ...more }, rasters: [], overlays: [] }) as unknown as ProjectDetail;
+    expect(loadDepthPreferences(project({}))?.shared).toEqual({ start: 2, end: 2 });
+    expect(loadDepthPreferences(project({ initial_all: true }))?.shared).toEqual({ start: 0, end: 3 });
   });
 });

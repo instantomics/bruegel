@@ -1472,7 +1472,9 @@
    above the dock, in its glass and colours; depth.css is the light layout's */
 
 .studio .floating-depth {
+  position: fixed;
   bottom: 84px;
+  z-index: 25; /* over the floating panels: beside a chat they meet it */
 }
 
 .studio .floating-depth-panel,

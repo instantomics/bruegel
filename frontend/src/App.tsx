@@ -99,7 +99,7 @@ TypingComparisonResult
 } from "./types";
 import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
 import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,FullScreenButton,MenuButton,ToolChoice,type ToolChoiceItem } from "./workbenchWidgets";
-import { readFoldedPanels,writeFoldedPanels,type FoldablePanel,type FoldedPanels } from "./panelPreferences";
+import { NARROW_WIDTH,defaultFoldedPanels,storedFoldedPanels,writeFoldedPanels,type FoldablePanel,type FoldedPanels } from "./panelPreferences";
 import {
   addExpressionLayer,automaticBackdrop,expressionLayers,layerZ,loadBackdrop,loadLayerStack,moveLayer,removeLayer,saveBackdrop,saveLayerStack,
   type Backdrop,type ExpressionLayerInstance,type LayerStack
@@ -119,6 +119,19 @@ import {
 DEFAULT_PROFILE_CLASS_VIEW,EMPTY_CLASS,NUCLEUS_CLASS,UNTYPED_CLASS,cellTypeClass,profileClass,type ProfileClassView
 } from "./profileClasses";
 import { TranscriptEnrichmentModal } from "./TranscriptEnrichmentModal";
+
+/** Whether the window is as narrow as a frame beside a host's chat, following its resizes. */
+function useNarrowWindow(): boolean {
+  const query = `(max-width: ${NARROW_WIDTH}px)`;
+  const [narrow, setNarrow] = useState(() => window.matchMedia(query).matches);
+  useEffect(() => {
+    const list = window.matchMedia(query);
+    const changed = () => setNarrow(list.matches);
+    list.addEventListener("change", changed);
+    return () => list.removeEventListener("change", changed);
+  }, [query]);
+  return narrow;
+}
 
 export function App() {
   const projectId = routeProjectId();
@@ -265,9 +278,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }>({ pending: false, message: null, error: false });
   const [selections, setSelections] = useState<SelectedAnnotation[]>([]);
   const [tableOpen, setTableOpen] = useState(false);
-  const [foldedPanels, setFoldedPanels] = useState<FoldedPanels>(readFoldedPanels);
-  const foldPanel = (panel: FoldablePanel) => setFoldedPanels((current) => {
-    const next = { ...current, [panel]: !current[panel] };
+  // the panels this browser folded; until it folds or unfolds one, the window's width decides
+  // (beside a host's chat the layers start folded, so that the map shows)
+  const [foldChoice, setFoldChoice] = useState<FoldedPanels | null>(storedFoldedPanels);
+  const narrow = useNarrowWindow();
+  const foldedPanels = foldChoice ?? defaultFoldedPanels(narrow);
+  const foldPanel = (panel: FoldablePanel) => setFoldChoice((current) => {
+    const base = current ?? defaultFoldedPanels(narrow);
+    const next = { ...base, [panel]: !base[panel] };
     writeFoldedPanels(next);
     return next;
   });

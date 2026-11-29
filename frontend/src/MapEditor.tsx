@@ -269,6 +269,14 @@ function usefulMaxZoom(project: ProjectDetail): number {
   return Math.max(1, ...project.rasters.map((raster) => raster.level_count)) - 1 + OVERZOOM_LEVELS;
 }
 
+// Locating a shape stops at twice the full resolution (8x blurred a single cell's stains);
+// the wheel still goes as far as usefulMaxZoom.
+const LOCATE_OVERZOOM_LEVELS = 1;
+
+function locateMaxZoom(project: ProjectDetail): number {
+  return usefulMaxZoom(project) - OVERZOOM_LEVELS + LOCATE_OVERZOOM_LEVELS;
+}
+
 function overlayLevelCount(project: ProjectDetail): number {
   const maximumLevels = Math.max(1, ...project.rasters.map((raster) => raster.level_count));
   return project.rasters.find((raster) => raster.available)?.level_count ?? maximumLevels;
@@ -1964,7 +1972,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         mapRef.current?.getView().fit(geometry.getExtent(), {
           padding: [90, 90, 90, 90],
           duration: 220,
-          maxZoom: usefulMaxZoom(project)
+          maxZoom: locateMaxZoom(project)
         });
       }
     },
@@ -2020,7 +2028,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         mapRef.current?.getView().fit(selectionExtent, {
           padding: [90, 90, 90, 90],
           duration: 220,
-          maxZoom: usefulMaxZoom(project)
+          maxZoom: locateMaxZoom(project)
         });
       }
     },
@@ -2746,7 +2754,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     mapRef.current?.getView().fit([x0, -y1, x1, -y0], {
       padding: [80, 80, 80, 80],
       duration: 250,
-      maxZoom: usefulMaxZoom(project)
+      maxZoom: locateMaxZoom(project)
     });
   }, [reviewKey, activeReviewRegion]);
 

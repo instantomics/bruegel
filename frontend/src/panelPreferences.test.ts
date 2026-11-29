@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { FOLDED_PANELS_KEY, readFoldedPanels, writeFoldedPanels } from "./panelPreferences";
+import { FOLDED_PANELS_KEY, defaultFoldedPanels, readFoldedPanels, storedFoldedPanels, writeFoldedPanels } from "./panelPreferences";
 
 describe("folded panels, kept in the browser", () => {
   let store: Map<string, string>;
@@ -14,6 +14,8 @@ describe("folded panels, kept in the browser", () => {
 
   it("starts with every panel open and keeps what was folded", () => {
     expect(readFoldedPanels()).toEqual({});
+    expect(storedFoldedPanels()).toBeNull(); // nothing chosen: the width decides
+    expect(defaultFoldedPanels(true)).toEqual({ layers: true }); // narrow: the map first
     writeFoldedPanels({ layers: true });
     expect(readFoldedPanels()).toEqual({ layers: true });
   });

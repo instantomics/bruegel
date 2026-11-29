@@ -212,7 +212,7 @@ class OverlayDescriptor(ApiModel):
     depth: bool = False
     overlay_id: str
     label: str
-    format: Literal["parquet", "npz"]
+    format: Literal["parquet", "npz", "transcript_index"]
     available: bool
     visible: bool
     opacity: float
@@ -493,6 +493,11 @@ class TranscriptCertainty(ApiModel):
     misidentified: float | None = None
     #: a quality's step it is (Q ≥ 20), when the scores are a quality
     label: str | None = None
+
+
+#: a region's whole field, for its top genes in a section (a transcript index overlay): this
+#: many project pixels a side around it (about 200 µm at 0.2125 µm a pixel, a manual field)
+ENRICHMENT_FIELD = 1024
 
 
 class TranscriptLayerDescriptor(ApiModel):
@@ -2168,6 +2173,8 @@ def create_annotation_app(
             raise BackendError(
                 "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
             )
+        if overlay.index_folder is not None:  # every transcript, by its plane
+            return _index_point_tile(project, overlay, z, x, y, request)
         key = (*_overlay_cache_key(overlay), depth_filters)
         loaded = overlay_cache.get(key)
         if loaded is None:
@@ -2400,17 +2407,24 @@ def create_annotation_app(
                 selected_genes,
                 depth_filters,
             )
-            loaded = category_selection_cache.get(key)
-            if loaded is None:
-                loaded = _load_categorical_overlay(overlay, selected_genes, depth_filters)
-                category_selection_cache[key] = loaded
-                if len(category_selection_cache) > _CATEGORY_SELECTION_CACHE_SIZE:
-                    category_selection_cache.popitem(last=False)
+            if overlay.index_folder is not None:  # a section's: the tile's own transcripts
+                tile_xs, tile_ys, _, tile_genes = _index_tile(project, overlay, z, x, y,
+                                                              selected_genes)
+                loaded = (tile_xs, tile_ys, tile_genes)
             else:
-                category_selection_cache.move_to_end(key)
+                loaded = category_selection_cache.get(key)
+                if loaded is None:
+                    loaded = _load_categorical_overlay(overlay, selected_genes, depth_filters)
+                    category_selection_cache[key] = loaded
+                    if len(category_selection_cache) > _CATEGORY_SELECTION_CACHE_SIZE:
+                        category_selection_cache.popitem(last=False)
+                else:
+                    category_selection_cache.move_to_end(key)
             slots = None
             if zones is not None and zones.geometries:
-                zone_key = (*key, "zones", zones.revision)
+                # (a section's transcripts are a tile's own: their zones too)
+                zone_key = (*key, "zones", zones.revision,
+                            *((z, x, y) if overlay.index_folder is not None else ()))
                 positions = zone_assignment_cache.get(zone_key)
                 if positions is None:
                     positions = zones.zone_of_points(loaded[0], loaded[1])
@@ -2608,28 +2622,15 @@ def create_annotation_app(
                 status_code=422,
             )
         target = _annotation_region_geometry(payload.target)
-        if payload.reference_mode == "field":
-            if payload.references:
-                raise BackendError(
-                    "annotation_enrichment_reference_invalid",
-                    "Whole-field comparison does not accept reference annotations.",
-                    status_code=422,
-                )
-            references: list[BaseGeometry] = []
-        else:
-            expected = 1 if payload.reference_mode == "annotation" else None
-            if not payload.references or (
-                expected is not None and len(payload.references) != expected
-            ):
-                raise BackendError(
-                    "annotation_enrichment_reference_invalid",
-                    "Choose reference annotations for this comparison.",
-                    status_code=422,
-                )
-            references = [_annotation_region_geometry(item) for item in payload.references]
+        references = _enrichment_references(payload)
 
         depth = _request_depth(project, bool(overlay.config.depth_column), request)
-        xs, ys, values = cached_transcript_overlay(overlay, _depth_filters(project, overlay, depth))
+        if overlay.index_folder is not None:  # a section's: those in a field around the target
+            xs, ys, values = _index_region(overlay, _enrichment_bounds(
+                payload.reference_mode, target, references))
+        else:
+            xs, ys, values = cached_transcript_overlay(
+                overlay, _depth_filters(project, overlay, depth))
         target_mask = intersects_xy(target, xs, ys)
         if payload.reference_mode == "field":
             reference_mask = ~target_mask
@@ -2663,9 +2664,20 @@ def create_annotation_app(
                 status_code=422,
             )
         depth = _request_depth(project, bool(overlay.config.depth_column), request)
-        xs, ys, values = cached_transcript_overlay(overlay, _depth_filters(project, overlay, depth))
+        if overlay.index_folder is not None:  # a section's: those where the cells are
+            if _index_of(overlay).find(payload.feature) is None:
+                raise BackendError(
+                    "annotation_overlay_feature_not_found",
+                    f"Transcript feature {payload.feature!r} is not available.",
+                    status_code=404,
+                )
+            xs, ys, values = _index_region(overlay, union_all(
+                [_annotation_region_geometry(region) for region in payload.cells]).bounds)
+        else:
+            xs, ys, values = cached_transcript_overlay(
+                overlay, _depth_filters(project, overlay, depth))
         selected = values == payload.feature
-        if not np.any(selected) and payload.feature not in set(
+        if overlay.index_folder is None and not np.any(selected) and payload.feature not in set(
             cached_transcript_overlay(overlay)[2]
         ):
             raise BackendError(
@@ -3747,7 +3759,8 @@ def _categorical_overlay(project: AnnotationProject, overlay_id: str) -> Resolve
         raise BackendError(
             "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
         )
-    if overlay.config.format != "parquet" or overlay.config.category_column is None:
+    if overlay.config.format not in ("parquet", "transcript_index") \
+            or overlay.config.category_column is None:
         raise BackendError(
             "annotation_overlay_categories_unavailable",
             "This overlay does not provide categories.",
@@ -4290,6 +4303,92 @@ def _annotation_region_geometry(region: AnnotationRegion) -> BaseGeometry:
     return geometry
 
 
+def _index_of(overlay: ResolvedOverlay) -> Any:
+    """A transcript index overlay's index (opened once, kept)."""
+    from .transcript_index import open_index
+
+    assert overlay.index_folder is not None
+    try:
+        return open_index(overlay.index_folder)
+    except (OSError, ValueError) as error:
+        raise BackendError("annotation_overlay_unavailable",
+                           f"The transcripts cannot be read: {error}", status_code=404) from error
+
+
+def _index_tile(
+    project: AnnotationProject, overlay: ResolvedOverlay, z: int, x: int, y: int,
+    genes: tuple[str, ...] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """A map tile's transcripts of a transcript index overlay (of ``genes``, None: all), as
+    puncta are read: zoomed out a share of each gene (of all, every n-th), at full resolution
+    and closer every one. x, y, plane, gene name; sorted by x, as the tile drawings want."""
+    index = _index_of(overlay)
+    wanted = None if genes is None else [g for g in (index.find(n) for n in genes)
+                                         if g is not None]
+    level = len(_project_dimensions(project)[2]) - 1 - z
+    empty = np.empty(0)
+    if wanted == [] or level >= index.levels or x < 0 or y < 0:
+        return empty, empty, empty, np.empty(0, dtype=object)
+    score = overlay.config.certainty
+    if level >= 0:
+        points = index.tile(level, x, y, wanted, None, score)
+    else:  # closer than full resolution: a part of a tile
+        side = TILE_SIZE / 2 ** -level
+        points = index.within((x * side, y * side, (x + 1) * side, (y + 1) * side), None,
+                              score)
+        if wanted is not None:
+            keep = np.isin(points.gene, wanted)
+            points = replace(points, x=points.x[keep], y=points.y[keep], z=points.z[keep],
+                             gene=points.gene[keep])
+    order = np.argsort(points.x, kind="stable")
+    return (points.x[order].astype(np.float64), points.y[order].astype(np.float64),
+            points.z[order].astype(np.float64), index.name_array()[points.gene[order]])
+
+
+def _enrichment_bounds(mode: str, target: BaseGeometry, references: list[BaseGeometry]
+                       ) -> tuple[float, float, float, float]:
+    """Where a region's enrichment reads a section's transcripts: for the whole field, the
+    square of ``ENRICHMENT_FIELD`` pixels around it (a manual field's size); else around it
+    and its references."""
+    if mode != "field":
+        return union_all([target, *references]).bounds
+    x0, y0, x1, y1 = target.bounds
+    half = max(ENRICHMENT_FIELD / 2, (x1 - x0) / 2, (y1 - y0) / 2)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return cx - half, cy - half, cx + half, cy + half
+
+
+def _index_point_tile(project: AnnotationProject, overlay: ResolvedOverlay, z: int, x: int,
+                      y: int, request: Request) -> Response:
+    """A map tile of a section's transcripts (a transcript index overlay): every one a dot
+    coloured by its plane (sampled zoomed out, as puncta are)."""
+    index = _index_of(overlay)
+    etag = _asset_etag(overlay.path, {
+        "renderer": f"index-point-overlay-v{_OVERLAY_RENDERER_VERSION}",
+        "certainty": overlay.config.certainty, "tile": [z, x, y]})
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+    xs, ys, zs, _ = _index_tile(project, overlay, z, x, y, None)
+    low, high = (index.about.get("z") or [0.0, 1.0])[:2]
+    tile = _render_overlay_tile(xs, ys, zs, (float(low), float(max(high, low + 1e-6))),
+                                dimensions=_project_dimensions(project), z=z, x=x, y=y,
+                                lattice=False)
+    if tile is None:
+        raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+    return Response(tile, media_type="image/png",
+                    headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"})
+
+
+def _index_region(overlay: ResolvedOverlay, bounds: tuple[float, float, float, float]
+                  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every transcript of a transcript index overlay in a rectangle of project pixels (at
+    its certainty): x, y and gene name, as a table overlay's transcripts are given."""
+    index = _index_of(overlay)
+    points = index.within(bounds, None, overlay.config.certainty)
+    return (points.x.astype(np.float64), points.y.astype(np.float64),
+            index.name_array()[points.gene])
+
+
 def _load_transcript_overlay(
     overlay: ResolvedOverlay,
     filters: tuple = (),
@@ -4327,6 +4426,27 @@ def _load_transcript_overlay(
     non_null = np.fromiter((value is not None for value in values), dtype=bool, count=len(values))
     finite_rows = np.isfinite(xs) & np.isfinite(ys) & non_null
     return xs[finite_rows], ys[finite_rows], values[finite_rows]
+
+
+def _enrichment_references(payload: TranscriptEnrichmentRequest) -> list[BaseGeometry]:
+    """The shapes a region's transcripts are compared with: none for the whole field (all
+    the others), one annotation, or the annotated cells."""
+    if payload.reference_mode == "field":
+        if payload.references:
+            raise BackendError(
+                "annotation_enrichment_reference_invalid",
+                "Whole-field comparison does not accept reference annotations.",
+                status_code=422,
+            )
+        return []
+    expected = 1 if payload.reference_mode == "annotation" else None
+    if not payload.references or (expected is not None and len(payload.references) != expected):
+        raise BackendError(
+            "annotation_enrichment_reference_invalid",
+            "Choose reference annotations for this comparison.",
+            status_code=422,
+        )
+    return [_annotation_region_geometry(item) for item in payload.references]
 
 
 def _transcript_enrichment_response(
@@ -4436,6 +4556,12 @@ def _load_overlay(
 
 
 def _load_overlay_category_index(overlay: ResolvedOverlay) -> tuple[OverlayCategory, ...]:
+    if overlay.index_folder is not None:
+        index = _index_of(overlay)
+        return tuple(sorted(
+            (OverlayCategory(name=name, count=int(total))
+             for name, total in zip(index.names, index.totals, strict=True) if total),
+            key=lambda item: (-item.count, item.name.casefold())))
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq

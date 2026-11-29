@@ -442,6 +442,20 @@ class TranscriptIndex:
                                           self.runs_start[last] + self.runs_len[last]])
         self.held_cells = held
 
+    def observed_genes(self) -> set[str]:
+        """The genes the section has transcripts of."""
+        got = getattr(self, "_observed", None)
+        if got is None:
+            got = self._observed = {n for n, t in zip(self.names, self.totals, strict=True) if t}
+        return got
+
+    def name_array(self) -> np.ndarray:
+        """The genes' names by number, as an array (to name many transcripts at once)."""
+        got = getattr(self, "_name_array", None)
+        if got is None:
+            got = self._name_array = np.asarray(self.names, dtype=object)
+        return got
+
     def find(self, name: str) -> int | None:
         return self._by_name.get(name.strip().casefold())
 
@@ -546,6 +560,29 @@ class TranscriptIndex:
             takes.append(take)
             counts[g] = (int(take.sum()), total)
         return self._points(_ranges(starts, takes), counts, keep)
+
+    def within(self, bounds: tuple[float, float, float, float],
+               zrange: tuple[float, float] | None = None,
+               score: float | None = None) -> TilePoints:
+        """Every transcript in a rectangle of project pixels (x0, y0, x1, y1), of all genes,
+        in the planes and at the certainty asked for: the full-resolution tiles it touches,
+        read whole, then cut to it. For counting what lies in a shape (the genes of a cell),
+        not for drawing: nothing is sampled."""
+        x0, y0, x1, y1 = (float(v) for v in bounds)
+        c0, c1 = max(0, int(x0 // TILE)), min(self.cols, int(x1 // TILE) + 1)
+        r0, r1 = max(0, int(y0 // TILE)), min(self.rows, int(y1 // TILE) + 1)
+        empty = np.empty(0, dtype=np.int64)
+        if c0 >= c1 or r0 >= r1:
+            return self._points(empty, {}, (zrange, score))
+        inside = ((self.cell_x >= c0) & (self.cell_x < c1)
+                  & (self.cell_y >= r0) & (self.cell_y < r1))
+        rows = self.cell_rows[inside]
+        index = (_ranges([rows[:, 0]], [(rows[:, 1] - rows[:, 0]).astype(np.int64)])
+                 if len(rows) else empty)
+        p = self._points(index, {}, (zrange, score))
+        keep = (p.x >= x0) & (p.x <= x1) & (p.y >= y0) & (p.y <= y1)
+        return TilePoints(p.x[keep], p.y[keep], p.z[keep], p.gene[keep], {},
+                          (int(keep.sum()), 0))
 
     def _points(self, index: np.ndarray, counts: dict[int, tuple[int, int]],
                 keep: tuple[tuple[float, float] | None, float | None],

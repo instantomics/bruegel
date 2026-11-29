@@ -256,6 +256,8 @@ def register_annotation_assistance_routes(
         _categorical_overlay,
         _depth_filters,
         _group,
+        _index_of,
+        _index_region,
         _project,
         _resolve_depth,
     )
@@ -365,12 +367,19 @@ def register_annotation_assistance_routes(
                         status_code=422,
                     )
             overlay_id = overlay.config.overlay_id
-            xs, ys, genes = load_transcripts(overlay)
-            observed_genes = observed_genes_of(genes)
-            depth = _resolve_depth(project, bool(overlay.config.depth_column), body.depth)
-            if depth is not None:
-                xs, ys, genes = load_transcripts(overlay, _depth_filters(project, overlay, depth))
-            xs, ys, genes = _within_cell_bounds(body.geojson, xs, ys, genes)
+            if overlay.index_folder is not None:  # a section's: read where the cells are
+                bounds = _cell_bounds(body.geojson)
+                if bounds is not None:
+                    xs, ys, genes = _index_region(overlay, bounds)
+                observed_genes = _index_of(overlay).observed_genes()
+            else:
+                xs, ys, genes = load_transcripts(overlay)
+                observed_genes = observed_genes_of(genes)
+                depth = _resolve_depth(project, bool(overlay.config.depth_column), body.depth)
+                if depth is not None:
+                    xs, ys, genes = load_transcripts(
+                        overlay, _depth_filters(project, overlay, depth))
+                xs, ys, genes = _within_cell_bounds(body.geojson, xs, ys, genes)
 
         return analyze_annotations(
             project_id=project_id,
@@ -830,6 +839,16 @@ def _within_cell_bounds(
     A single-cell request then scales with that cell, not with the whole dataset.
     """
 
+    bounds = _cell_bounds(geojson)
+    if bounds is None:
+        return xs[:0], ys[:0], genes[:0]
+    left, bottom, right, top = bounds
+    keep = (xs >= left) & (xs <= right) & (ys >= bottom) & (ys <= top)
+    return xs[keep], ys[keep], genes[keep]
+
+
+def _cell_bounds(geojson: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """The rectangle around a request's cells (None: no cell with a shape)."""
     features = geojson.get("features") if isinstance(geojson, dict) else None
     bounds = []
     for feature in features if isinstance(features, list) else []:
@@ -843,11 +862,10 @@ def _within_cell_bounds(
         if not geometry.is_empty:
             bounds.append(geometry.bounds)
     if not bounds:
-        return xs[:0], ys[:0], genes[:0]
+        return None
     left, bottom = min(item[0] for item in bounds), min(item[1] for item in bounds)
     right, top = max(item[2] for item in bounds), max(item[3] for item in bounds)
-    keep = (xs >= left) & (xs <= right) & (ys >= bottom) & (ys <= top)
-    return xs[keep], ys[keep], genes[keep]
+    return left, bottom, right, top
 
 
 def _validate_transcripts(

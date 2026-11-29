@@ -78,9 +78,14 @@ class RasterConfig(StrictModel):
 
 
 class OverlayConfig(StrictModel):
+    """Points over the map: a table (parquet, npz) of values or of categories (genes), or a
+    section's transcript index (``transcript_index``, its folder): every transcript as a gene
+    category, read where a tile or a shape is, never whole, for annotating a whole section as
+    a field (genes in groups by colour, a cell's top genes, marker suggestions)."""
+
     overlay_id: str = Field(pattern=_ID_PATTERN)
     path: str = Field(min_length=1)
-    format: Literal["parquet", "npz"]
+    format: Literal["parquet", "npz", "transcript_index"]
     label: str | None = None
     coordinate_columns_yx: list[str] | None = None
     coordinates_key: str | None = None
@@ -95,9 +100,24 @@ class OverlayConfig(StrictModel):
     minimum: float | None = None
     maximum: float | None = None
     coordinate_transform_xy: list[float] | None = None
+    #: a transcript index's transcripts at or above this certainty only (its scores, 0 to 1)
+    certainty: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def validate_format_fields(self) -> OverlayConfig:
+        if self.format == "transcript_index":
+            if self.semantic_type != "transcripts" or self.category_column is None:
+                raise ValueError("a transcript index overlay is transcripts by gene: "
+                                 "semantic_type transcripts and a category_column (a name)")
+            if any(v is not None for v in (
+                    self.coordinate_columns_yx, self.coordinates_key, self.value_column,
+                    self.values_key, self.depth_column, self.coordinate_transform_xy,
+                    self.category_scaling_group)):
+                raise ValueError("a transcript index overlay is in project pixels already: "
+                                 "no columns, keys, depth or transform")
+            return self
+        if self.certainty is not None:
+            raise ValueError("certainty is for transcript index overlays")
         if self.depth_column is not None and (
             self.format != "parquet" or self.semantic_type != "transcripts"
         ):
@@ -595,7 +615,12 @@ class ResolvedRaster:
 @dataclass(frozen=True)
 class ResolvedOverlay:
     config: OverlayConfig
+    #: the table; of a transcript index its ``index.json`` (its folder: ``index_folder``)
     path: Path
+
+    @property
+    def index_folder(self) -> Path | None:
+        return self.path.parent if self.config.format == "transcript_index" else None
 
 
 @dataclass(frozen=True)
@@ -893,11 +918,14 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
     overlays = tuple(
         ResolvedOverlay(
             overlay,
-            _resolve_confined(root, overlay.path, f"overlay {overlay.overlay_id!r}"),
+            _resolve_confined(root, overlay.path, f"overlay {overlay.overlay_id!r}")
+            / ("index.json" if overlay.format == "transcript_index" else ""),
         )
         for overlay in config.overlays
     )
     for overlay in overlays:
+        if overlay.index_folder is not None:
+            continue
         if not overlay.path.exists() and not overlay.path.is_relative_to(output_path):
             raise ManifestError(
                 f"overlay {overlay.config.overlay_id!r} does not exist: {overlay.path}"

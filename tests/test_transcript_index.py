@@ -283,3 +283,58 @@ def test_built_in_bands_the_index_is_the_same(tmp_path):
             pa_, pb = a.tile(0, tx, ty, None), b.tile(0, tx, ty, None)
             assert sorted(zip(pa_.x, pa_.y, pa_.gene)) == sorted(zip(pb.x, pb.y, pb.gene))
     assert not (tmp_path / "many.part").exists()
+
+
+
+def test_a_section_is_annotated_with_its_transcripts_as_a_field(tmp_path):
+    """A transcript index as a transcript overlay (a whole section annotated as a field is):
+    genes found and drawn by tile, a drawn shape's top genes, a gene in cells and a cell's
+    suggested type, each read from the transcripts where the tile or the shape is."""
+    table = _table(tmp_path / "check.parquet")
+    project = _project(tmp_path)
+    config = project.config.model_dump(mode="json", exclude_none=True)
+    config["overlays"] = [{"overlay_id": "genes", "label": "Transcripts", "path": "transcripts",
+                           "format": "transcript_index", "semantic_type": "transcripts",
+                           "category_column": "gene"}]
+    config["groups"] = [{"group_id": "annotations", "geometry_types": ["polygon"],
+                         "editable": True, "draft_path": "draft.geojson",
+                         "export_path": "export.geojson", "fields": [
+                             {"name": "annotation_kind", "value_type": "str",
+                              "choices": ["Cell", "Nucleus"], "required": True},
+                             {"name": "cell_type", "value_type": "str",
+                              "choices": ["Rare cell", "Beta cell"]},
+                             {"name": "cell_type_candidates", "value_type": "str",
+                              "choices_from": "cell_type", "multiple": True},
+                             {"name": "parent_cell_id", "value_type": "str"}]}]
+    config["annotation_profile"] = {"type": "cell_nucleus", "group_id": "annotations"}
+    client = _client(project_from_config(config, tmp_path / "section"))
+    about = client.get("/api/v1/annotations/p").json()
+    overlay = about["overlays"][0]
+    client.headers["X-Bruegel-CSRF"] = about["csrf_token"]
+    found = client.get(overlay["category_search_url"], params={"q": "a"}).json()["categories"]
+    assert [(c["name"], c["count"]) for c in found][:2] == [("Alpha", 2000), ("Beta", 300)]
+    tile = overlay["category_tile_url"].replace("{z}", "2").replace("{x}", "0") \
+        .replace("{y}", "0")
+    assert client.get(tile, params={"gene": "Rare", "color": "#ff0000", "size": 4}) \
+        .status_code == 200
+    square = {"type": "Polygon", "coordinates": [[[190, 190], [210, 190], [210, 210],
+                                                   [190, 210], [190, 190]]]}
+    r = client.post(overlay["transcript_enrichment_url"], json={
+        "target": {"annotation_id": "a", "geometry": square}, "reference_mode": "field"})
+    assert r.status_code == 200, r.text
+    assert r.json()["features"][0]["feature"] == "Rare"
+    inside = table[(table.x * 2).between(190, 210) & (table.y * 2).between(190, 210)]
+    assert r.json()["target_total"] == len(inside)
+    r = client.post(overlay["cell_density_url"], json={
+        "feature": "Rare", "cells": [{"annotation_id": "a", "geometry": square}]})
+    assert r.status_code == 200 and r.json()["cells"][0]["count"] == 3
+    cell = {"type": "Feature", "id": "c", "geometry": square,
+            "properties": {"instance_id": "c", "annotation_kind": "Cell"}}
+    r = client.post("/api/v1/annotations/p/assistance", json={
+        "group_id": "annotations", "overlay_id": "genes",
+        "geojson": {"type": "FeatureCollection", "features": [cell]},
+        "panel": {"id": "x", "name": "X", "minimum_cell_transcripts": 1,
+                  "entries": [{"cell_type": "Rare cell", "positive_genes": ["Rare"]},
+                              {"cell_type": "Beta cell", "positive_genes": ["Beta"]}]}})
+    assert r.status_code == 200, r.text
+    assert r.json()["results"][0]["best_supported_type"] == "Rare cell"

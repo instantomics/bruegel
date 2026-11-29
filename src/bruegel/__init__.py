@@ -37,6 +37,7 @@ _EXPORTS: dict[str, tuple[str, str | None]] = {
     "safe_extract_tar_gz": (".archives", "safe_extract_tar_gz"),
     "build_expression_cache": (".expression_cache", "build_expression_cache"),
     "PYRAMID_MARKER": (".pyramid", "PYRAMID_MARKER"),
+    "convert_regions_to_ome_ngff": (".pyramid", "convert_regions_to_ome_ngff"),
     "convert_tiff_to_ome_ngff": (".pyramid", "convert_tiff_to_ome_ngff"),
     "QuPathAnnotation": (".qupath", "QuPathAnnotation"),
     "iter_rasterized_qupath_annotations": (

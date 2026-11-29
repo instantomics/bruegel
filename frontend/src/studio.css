@@ -1,0 +1,1454 @@
+/*
+ * Studio: a dark workbench whose map fills the window, with the panels floating over it on
+ * glass: the title and the mode switch top left, the layers below them, the inspector on the
+ * right, the tools in a dock at the bottom and the save button bottom right. On narrow
+ * screens the panels stack under the map as before, in the same colours.
+ */
+
+.studio {
+  color-scheme: dark;
+  --pt-bg: #0e0f12;
+  --pt-surface: #1d2027;
+  --pt-surface-subtle: #171a1f;
+  --pt-border: rgba(255, 255, 255, 0.1);
+  --pt-border-strong: rgba(255, 255, 255, 0.18);
+  --pt-text: #e8eaed;
+  --pt-text-muted: #9aa0a8;
+  --pt-accent: #8ab4ff;
+  --pt-accent-hover: #a9c7ff;
+  --pt-accent-subtle: rgba(138, 180, 255, 0.16);
+  --pt-danger: #ff7b72;
+  --pt-danger-hover: #ff958e;
+  --pt-warning: #f2c744;
+  --pt-success: #4cc38a;
+  --bs-border-radius: 8px;
+  --bs-border-radius-pill: 999px;
+  --studio-glass: rgba(22, 24, 29, 0.78);
+  --studio-edge: rgba(255, 255, 255, 0.09);
+  --studio-shadow: 0 10px 30px rgba(0, 0, 0, 0.38);
+  --studio-ink-on-accent: #0b1020;
+  color: var(--pt-text);
+  background: var(--pt-bg);
+  font-family: Inter, ui-sans-serif, system-ui, sans-serif;
+  font-size: 13px;
+}
+
+/* small headings in the sans, not the monospace; ids and numbers keep it */
+.studio .save-indicator,
+.studio .layer-section h3,
+.studio .project-note > summary,
+.studio .export-block > div > span,
+.studio .import-block > div > span,
+.studio .normalize-block > div > span,
+.studio .generated-active span,
+.studio .expression-search > span,
+.studio .selected-expression-id > span,
+.studio .selected-overlay-category strong {
+  font-family: inherit;
+}
+
+/* ---- the controls, in dark ---- */
+
+.studio .pt-button:not(.btn) {
+  border-radius: 8px;
+}
+
+.studio .pt-button:not(.btn):hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+
+.studio .pt-button:not(.btn):disabled {
+  color: #5f656d;
+  background: transparent;
+  border-color: var(--pt-border);
+}
+
+.studio .pt-button-primary:not(.btn),
+.studio .pt-button-primary:not(.btn):hover:not(:disabled) {
+  color: var(--studio-ink-on-accent);
+  background: var(--pt-accent);
+  border-color: var(--pt-accent);
+}
+
+.studio .pt-button-primary:not(.btn):disabled {
+  color: #4a5060;
+  background: #2a2f3a;
+  border-color: #2a2f3a;
+}
+
+.studio .pt-button-danger:not(.btn) {
+  color: var(--pt-danger);
+  border-color: rgba(255, 123, 114, 0.35);
+}
+
+.studio .pt-button-danger:not(.btn):hover:not(:disabled) {
+  color: var(--studio-ink-on-accent);
+}
+
+.studio .pt-button-active:not(.btn),
+.studio .pt-button-active:not(.btn):hover:not(:disabled) {
+  color: var(--studio-ink-on-accent);
+  background: var(--pt-accent);
+  border-color: var(--pt-accent);
+}
+
+.studio .pt-panel-header {
+  background: transparent;
+}
+
+.studio .pt-badge-success:not(.badge),
+.studio .pt-badge-warning:not(.badge),
+.studio .pt-badge-danger:not(.badge) {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.studio input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
+.studio select,
+.studio textarea,
+.studio .pt-input {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--pt-border-strong);
+  border-radius: 8px;
+}
+
+.studio input::placeholder,
+.studio textarea::placeholder {
+  color: #6d737b;
+}
+
+.studio input[type="range"],
+.studio input[type="checkbox"],
+.studio input[type="radio"] {
+  accent-color: var(--pt-accent);
+}
+
+.studio a {
+  color: var(--pt-accent);
+}
+
+.studio kbd {
+  padding: 1px 5px;
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.1);
+  border: 0;
+  border-radius: 4px;
+  font-size: 10px;
+}
+
+.studio .pt-notice:not(.alert) {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.05);
+  border-color: var(--pt-border);
+}
+
+.studio .error-text,
+.studio .operation-error {
+  color: #ffb4ac;
+}
+
+.studio .operation-error,
+.studio .issue {
+  background: #3a1f1d;
+  border-color: #6b3330;
+}
+
+.studio .issue {
+  color: #ffd9d4;
+}
+
+.studio .vertex-help,
+.studio .type-command {
+  color: var(--pt-text);
+  background: var(--studio-glass);
+  border: 1px solid var(--studio-edge);
+  border-radius: 10px;
+  backdrop-filter: blur(14px);
+}
+
+/* the map itself: dark around the slide */
+.studio .map-column,
+.studio .map-frame {
+  background: radial-gradient(ellipse at center, #1b1d22 0%, #0e0f12 75%);
+}
+
+.studio .coordinate-readout,
+.studio .map-scale-label {
+  color: var(--pt-text-muted);
+  background: rgba(22, 24, 29, 0.85);
+  border-color: var(--studio-edge);
+  border-radius: 8px;
+}
+
+/* OpenLayers' own zoom buttons give way to the navigation panel */
+.studio .ol-zoom {
+  display: none;
+}
+
+.studio .ol-attribution,
+.studio .ol-scale-line {
+  background: var(--studio-glass);
+  border-radius: 8px;
+}
+
+/* ---- the header: brand, title and the mode switch ---- */
+
+.studio .workbench-header {
+  background: var(--pt-surface-subtle);
+  border-color: var(--pt-border);
+}
+
+.studio .compact-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--pt-text);
+}
+
+.studio .compact-brand i {
+  color: var(--pt-accent);
+  font-size: 18px;
+}
+
+.studio .project-title {
+  border-left-color: var(--pt-border);
+}
+
+.studio .project-title h1 {
+  font-size: 14px;
+}
+
+.studio .workbench-mode-controls .mode-description {
+  display: none;
+}
+
+.mode-switch {
+  display: inline-flex;
+  gap: 2px;
+  padding: 3px;
+  background: rgba(127, 127, 127, 0.12);
+  border-radius: 10px;
+}
+
+.mode-switch > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  color: var(--pt-text-muted, #68717d);
+  background: none;
+  border: 0;
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.mode-switch > button:hover {
+  color: var(--pt-text, #20252b);
+}
+
+.mode-switch > button.active {
+  color: #111;
+  background: #fff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+}
+
+/* ---- the layers ---- */
+
+.studio .layer-section {
+  padding: 6px 8px 4px;
+  border-bottom: 0;
+}
+
+.studio .layer-section h3 {
+  font-size: 10.5px;
+  letter-spacing: 0.12em;
+}
+
+.studio .layer-section h3 button {
+  min-width: 0;
+  text-align: left;
+  white-space: nowrap;
+}
+
+.studio .layer-section h3 small {
+  white-space: nowrap;
+}
+
+.studio .layer-section-icon {
+  margin: 0 2px 0 2px;
+  font-size: 12px;
+}
+
+.studio .layer-control {
+  border-radius: 10px;
+}
+
+.studio .layer-control:hover {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.studio .layer-control.active {
+  background: rgba(138, 180, 255, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(138, 180, 255, 0.35);
+}
+
+/* visibility as an eye */
+.studio .visibility-toggle,
+.studio .visibility-toggle span {
+  width: 24px;
+  height: 24px;
+}
+
+.studio .visibility-toggle span {
+  color: var(--pt-text-muted);
+  background: transparent;
+  border: 0;
+  border-radius: 6px;
+}
+
+.studio .visibility-toggle:hover span {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.studio .visibility-toggle span::before {
+  content: "\f340";
+  font-family: "bootstrap-icons";
+  font-size: 15px;
+  line-height: 1;
+}
+
+.studio .visibility-toggle input:checked + span {
+  color: var(--pt-text);
+}
+
+.studio .visibility-toggle input:checked + span::before {
+  content: "\f341";
+}
+
+.studio .visibility-toggle input:checked + span::after {
+  content: none;
+}
+
+.studio .layer-control:has(.visibility-toggle input:not(:checked)) .layer-identity {
+  opacity: 0.55;
+}
+
+.studio .project-note {
+  margin: 4px 8px 8px;
+  color: var(--pt-text-muted);
+}
+
+/* white behind a colour picture (H&E) */
+.studio.light-backdrop .map-column,
+.studio.light-backdrop .map-frame {
+  background: #fff;
+}
+
+/* ---- tools ---- */
+
+.studio .map-toolbar .pt-button {
+  min-height: 34px;
+  font-size: 11px;
+}
+
+/* ---- the inspector, and saving ---- */
+
+.studio .inspector-empty p,
+.studio .exploration-inspector small {
+  color: var(--pt-text-muted);
+}
+
+.studio .export-block,
+.studio .import-block,
+.studio .normalize-block {
+  border-color: var(--pt-border);
+}
+
+.studio-save {
+  display: none;
+}
+
+/* ---- the annotation table ---- */
+
+.studio .annotation-table-panel,
+.studio .annotation-table-tabs {
+  background: transparent;
+}
+
+.studio .annotation-table-tablist > button.active {
+  color: var(--pt-text);
+  background: var(--pt-accent-subtle);
+}
+
+.studio .annotation-table-scroll th {
+  background: var(--pt-surface-subtle);
+}
+
+.studio .annotation-table-scroll tbody tr:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.studio .annotation-table-scroll tbody tr.selected,
+.studio .annotation-table-scroll tbody tr.focused {
+  background: var(--pt-accent-subtle);
+}
+
+/* ---- modals keep the dark ---- */
+
+.studio .overlay-modal {
+  color: var(--pt-text);
+  background: #181a20;
+  border: 1px solid var(--studio-edge);
+  border-radius: 14px;
+}
+
+.studio .overlay-modal-header {
+  background: transparent;
+  border-color: var(--pt-border);
+}
+
+/* the navigation panel and the save button only float on wide screens */
+.map-navigation {
+  display: none;
+}
+
+/* ---- wide enough: everything floats over the map ---- */
+
+@media (min-width: 561px) {
+  .studio {
+    --studio-side: 300px;
+  }
+
+  .studio.workbench {
+    position: fixed;
+    inset: 0;
+    height: auto;
+  }
+
+  .studio .workbench-grid {
+    position: absolute;
+    inset: 0;
+    display: block;
+  }
+
+  .studio .map-column {
+    position: absolute;
+    inset: 0;
+  }
+
+  .studio .map-frame {
+    position: absolute;
+    inset: 0;
+    min-height: 0;
+  }
+
+  /* glass */
+  .studio .workbench-header,
+  .studio .layers-panel,
+  .studio .inspector-panel,
+  .studio .map-toolbar,
+  .studio .map-navigation,
+  .studio .coordinate-readout,
+  .studio .annotation-table-panel,
+  .studio .issue-strip {
+    position: fixed;
+    z-index: 20;
+    background: var(--studio-glass);
+    backdrop-filter: blur(14px) saturate(1.2);
+    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+    border: 1px solid var(--studio-edge);
+    border-radius: 14px;
+    box-shadow: var(--studio-shadow);
+  }
+
+  .studio .workbench-header {
+    top: 16px;
+    left: 16px;
+    max-width: calc(100vw - 48px - var(--studio-side));
+    min-height: 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px 14px;
+    padding: 9px 12px;
+  }
+
+  .studio.exploration-workbench .workbench-header {
+    max-width: calc(100vw - 32px);
+  }
+
+  .studio .compact-brand span {
+    display: none;
+  }
+
+  .studio .project-title {
+    padding-left: 0;
+    border-left: 0;
+  }
+
+  .studio .workbench-mode-controls {
+    order: 2;
+    flex-wrap: nowrap;
+    padding: 0;
+  }
+
+  .studio .header-actions {
+    order: 3;
+  }
+
+  .studio .issue-strip {
+    top: 16px;
+    left: 50%;
+    width: min(560px, 50vw);
+    overflow: hidden;
+    transform: translateX(-50%);
+  }
+
+  .studio .layers-panel {
+    top: 84px;
+    left: 16px;
+    width: var(--studio-side);
+    max-height: calc(100vh - 84px - 82px);
+    overflow-y: auto;
+    padding: 4px 0;
+  }
+
+  .studio .layers-panel > .pt-panel-header {
+    min-height: 0;
+    padding: 6px 10px 4px 14px;
+    border-bottom: 0;
+  }
+
+  .studio .layers-panel > .pt-panel-header .pt-panel-title {
+    color: var(--pt-text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  .studio .inspector-panel {
+    top: 16px;
+    right: 16px;
+    width: var(--studio-side);
+    max-height: calc(100vh - 16px - 140px);
+    overflow-y: auto;
+  }
+
+  .studio .inspector-panel.is-idle {
+    display: none;
+  }
+
+  .studio .inspector-panel > .pt-panel-header {
+    min-height: 0;
+    padding: 10px 14px 4px;
+    border-bottom: 0;
+  }
+
+  /* where the inspector is, the navigation moves out of its way */
+  .studio .map-navigation {
+    position: fixed;
+    top: 50%;
+    right: 16px;
+    display: grid;
+    gap: 2px;
+    padding: 4px;
+    transform: translateY(-50%);
+  }
+
+  .studio.comparison-workbench .map-navigation,
+  .studio:has(.inspector-panel:not(.is-idle):not(.is-collapsed)) .map-navigation {
+    right: calc(32px + var(--studio-side));
+  }
+
+  .map-navigation > button {
+    width: 34px;
+    height: 34px;
+    color: var(--pt-text);
+    background: none;
+    border: 0;
+    border-radius: 8px;
+    font-size: 15px;
+    cursor: pointer;
+  }
+
+  .map-navigation > button:hover {
+    background: rgba(255, 255, 255, 0.08);
+  }
+
+  /* the dock */
+  .studio .map-toolbar {
+    left: 50%;
+    bottom: 18px;
+    max-width: calc(100vw - 2 * (28px + var(--studio-side)));
+    width: max-content;
+    min-height: 0;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 4px;
+    padding: 6px;
+    overflow: visible;
+    transform: translateX(-50%);
+  }
+
+  .studio .map-toolbar .tool-group {
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+  }
+
+  .studio .map-toolbar .tool-group + .tool-group {
+    padding-left: 6px;
+    border-left: 1px solid var(--studio-edge);
+  }
+
+  .studio .map-toolbar .mode-description,
+  .studio .map-toolbar .shortcut-hint {
+    display: none;
+  }
+
+  .studio .annotation-mode-tools {
+    margin-right: 0;
+    padding-right: 6px;
+    border-right-color: var(--studio-edge);
+  }
+
+  .studio .map-toolbar .pt-button {
+    position: relative;
+    width: 40px;
+    height: 40px;
+    min-height: 40px;
+    padding: 0;
+    color: var(--pt-text);
+    background: none;
+    border: 0;
+    border-radius: 10px;
+  }
+
+  .studio .map-toolbar .pt-button-danger {
+    color: var(--pt-danger);
+  }
+
+  .studio .map-toolbar .pt-button:disabled {
+    color: #555b63;
+    background: none;
+  }
+
+  .studio .map-toolbar .pt-button-active,
+  .studio .map-toolbar .pt-button-active:hover:not(:disabled) {
+    color: var(--studio-ink-on-accent);
+    background: var(--pt-accent);
+  }
+
+  .studio .map-toolbar .pt-button .tool-icon {
+    width: 19px;
+    height: 19px;
+  }
+
+  .studio .map-toolbar .tool-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+  }
+
+  .studio .map-toolbar .pt-button[data-key]::after {
+    content: attr(data-key);
+    position: absolute;
+    right: 4px;
+    bottom: 2px;
+    color: var(--pt-text-muted);
+    font-size: 8.5px;
+    font-weight: 600;
+  }
+
+  .studio .map-toolbar .pt-button-active[data-key]::after {
+    color: var(--studio-ink-on-accent);
+  }
+
+  .studio .next-cell-type {
+    font-size: 10px;
+  }
+
+  .studio .operation-error {
+    position: fixed;
+    left: 50%;
+    bottom: 80px;
+    z-index: 21;
+    max-width: min(560px, 60vw);
+    border: 1px solid #6b3330;
+    border-radius: 10px;
+    transform: translateX(-50%);
+  }
+
+  .studio .vertex-help {
+    top: auto;
+    right: auto;
+    left: 50%;
+    bottom: 80px;
+    transform: translateX(-50%);
+  }
+
+  .studio .coordinate-readout {
+    left: auto;
+    right: 16px;
+    bottom: 18px;
+    padding: 6px 10px;
+    color: var(--pt-text-muted);
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .studio .map-scale-label {
+    display: none;
+  }
+
+  .studio.annotation-workbench .coordinate-readout {
+    bottom: 74px;
+  }
+
+  /* where the pointer is, only while it is on the map */
+  .studio .map-frame:not(:hover) .coordinate-readout {
+    visibility: hidden;
+  }
+
+  /* saving: bottom right */
+  .studio-save {
+    position: fixed;
+    right: 16px;
+    bottom: 18px;
+    z-index: 21;
+    display: grid;
+    justify-items: end;
+    gap: 6px;
+  }
+
+  .studio-save .pt-button {
+    min-height: 40px;
+    padding: 8px 14px;
+    border-radius: 12px;
+    font-size: 13px;
+    box-shadow: var(--studio-shadow);
+  }
+
+  .studio-save .export-message {
+    max-width: 300px;
+    padding: 6px 10px;
+    color: var(--pt-text-muted);
+    background: var(--studio-glass);
+    border: 1px solid var(--studio-edge);
+    border-radius: 10px;
+    font-size: 11.5px;
+  }
+
+  .studio-save .export-message.error-text {
+    color: #ffb4ac;
+  }
+
+  /* what the inspector says about saving and the group's other actions are bottom right,
+     beside the save button */
+  .studio .review-actions {
+    display: none;
+  }
+
+  .studio-save-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .studio-save-more {
+    width: 40px;
+    height: 40px;
+    color: var(--pt-text);
+    background: var(--studio-glass);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border: 1px solid var(--studio-edge);
+    border-radius: 12px;
+    box-shadow: var(--studio-shadow);
+    cursor: pointer;
+  }
+
+  .studio-save-more:hover,
+  .studio-save-more[aria-expanded="true"] {
+    background: #2a2e36;
+  }
+
+  /* a folded panel is its title */
+  .studio .panel-collapse {
+    display: inline-grid;
+  }
+
+  .studio .layers-panel > .pt-panel-header .pt-panel-title,
+  .studio .inspector-panel > .pt-panel-header .pt-panel-title {
+    margin-right: auto;
+  }
+
+  .studio .layers-panel.is-collapsed,
+  .studio .inspector-panel.is-collapsed {
+    width: auto;
+    padding: 0;
+    overflow: hidden;
+  }
+
+  .studio .layers-panel.is-collapsed > :not(.pt-panel-header),
+  .studio .inspector-panel.is-collapsed > :not(.pt-panel-header) {
+    display: none;
+  }
+
+  .studio .is-collapsed > .pt-panel-header {
+    gap: 10px;
+    padding: 6px 6px 6px 14px;
+  }
+
+  .studio .inspector-panel.is-collapsed > .pt-panel-header .pt-panel-title {
+    color: var(--pt-text-muted);
+    font-size: 10.5px;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    text-transform: uppercase;
+  }
+
+  /* the dock: a tool's name over it at once, its help a moment later (the title) */
+  .studio .map-toolbar .pt-button:hover .tool-label,
+  .studio .map-toolbar .pt-button:focus-visible .tool-label {
+    left: 50%;
+    bottom: calc(100% + 10px);
+    z-index: 30;
+    width: auto;
+    height: auto;
+    overflow: visible;
+    clip: auto;
+    padding: 4px 8px;
+    color: var(--pt-text);
+    background: #0b0c0f;
+    border: 1px solid var(--studio-edge);
+    border-radius: 6px;
+    font-size: 11.5px;
+    font-weight: 500;
+    pointer-events: none;
+    transform: translateX(-50%);
+  }
+
+  .studio .map-toolbar .tool-label .tool-shortcut {
+    text-decoration: none;
+  }
+
+  /* closed, the table is one small button */
+  .studio .annotation-table-panel.is-compact {
+    width: auto;
+  }
+
+  .annotation-table-open {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 13px;
+    color: var(--pt-text);
+    background: none;
+    border: 0;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  .annotation-table-open:hover {
+    background: rgba(255, 255, 255, 0.06);
+  }
+
+  /* the annotation table: a tab bar bottom left; open, a sheet between the panels */
+  .studio .annotation-table-panel {
+    left: 16px;
+    bottom: 18px;
+    width: var(--studio-side);
+    overflow: hidden;
+  }
+
+  .studio .workbench-grid.table-open .annotation-table-panel {
+    left: calc(32px + var(--studio-side));
+    right: calc(32px + var(--studio-side));
+    bottom: 80px;
+    width: auto;
+    height: min(42vh, 420px);
+  }
+
+  .studio .annotation-table-tabs {
+    border-bottom-color: var(--studio-edge);
+  }
+
+  .studio .mobile-panel-tabs {
+    display: none;
+  }
+}
+
+@media (min-width: 561px) and (max-width: 1280px) {
+  .studio {
+    --studio-side: 250px;
+  }
+}
+
+/* in a frame beside ALN's chat: the dock takes the bottom row; the table bar and the save
+   button sit above it */
+@media (min-width: 561px) and (max-width: 1080px) {
+  .studio {
+    --studio-side: 236px;
+  }
+
+  .studio .workbench-header {
+    right: 16px;
+    max-width: none;
+    flex-wrap: nowrap;
+  }
+
+  .studio .project-title {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .studio .project-title code,
+  .studio .header-actions .save-indicator {
+    display: none;
+  }
+
+  .studio .map-toolbar {
+    max-width: calc(100vw - 32px);
+  }
+
+  .studio .annotation-table-panel,
+  .studio-save {
+    bottom: 76px;
+  }
+
+  .studio .map-fab-group {
+    bottom: 128px;
+  }
+
+  .studio .workbench-grid.table-open .annotation-table-panel {
+    left: 16px;
+    right: 16px;
+    bottom: 76px;
+  }
+
+  .studio .layers-panel {
+    max-height: calc(100vh - 84px - 140px);
+  }
+
+  .studio .inspector-panel {
+    top: 84px;
+    max-height: calc(100vh - 84px - 140px);
+  }
+
+  .studio .coordinate-readout {
+    display: none;
+  }
+
+  /* below 761 px Bruegel's own layout folds the header and keeps one panel at a time:
+     floating, all show */
+  .studio .header-toggle {
+    display: none;
+  }
+
+  .studio .workbench-header:not(.is-open) .workbench-mode-controls,
+  .studio .workbench-header:not(.is-open) .header-actions > .restart-control {
+    display: flex;
+  }
+
+  .studio .workbench-grid > .layers-panel,
+  .studio .workbench-grid > .inspector-panel {
+    display: block;
+    max-height: calc(100vh - 84px - 140px);
+    border: 1px solid var(--studio-edge);
+    box-shadow: var(--studio-shadow);
+  }
+
+  .studio .workbench-grid > .annotation-table-panel {
+    display: flex;
+    max-height: none;
+    border: 1px solid var(--studio-edge);
+  }
+
+  .studio .workbench-grid > .inspector-panel.is-idle {
+    display: none;
+  }
+}
+
+/* ---- a dock button that stands for several tools, and its menu ---- */
+
+.tool-choice {
+  display: inline-flex;
+  align-items: center;
+}
+
+.tool-choice-more {
+  display: grid;
+  place-items: center;
+  width: 14px;
+  height: 40px;
+  margin-left: -3px;
+  padding: 0;
+  color: var(--pt-text-muted);
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  cursor: pointer;
+}
+
+.tool-choice-more svg {
+  width: 8px;
+  height: 8px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.tool-choice-more:hover:not(:disabled),
+.tool-choice-more[aria-expanded="true"] {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.tool-choice-more:disabled {
+  color: #555b63;
+  cursor: default;
+}
+
+.popup-menu {
+  position: fixed;
+  z-index: 60;
+  display: grid;
+  min-width: 170px;
+  padding: 4px;
+  color: var(--pt-text);
+  background: #16181d;
+  border: 1px solid var(--studio-edge);
+  border-radius: 10px;
+  box-shadow: var(--studio-shadow);
+}
+
+.popup-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 10px;
+  color: inherit;
+  background: none;
+  border: 0;
+  border-radius: 7px;
+  font: inherit;
+  font-size: 12.5px;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.popup-menu-item .tool-icon {
+  flex: 0 0 auto;
+  width: 17px;
+  height: 17px;
+}
+
+.popup-menu-item > span {
+  flex: 1 1 auto;
+}
+
+.popup-menu-item kbd {
+  color: var(--pt-text-muted);
+  background: none;
+  border: 0;
+  font-size: 11px;
+}
+
+.popup-menu-item:hover:not(:disabled),
+.popup-menu-item:focus-visible {
+  background: rgba(255, 255, 255, 0.08);
+  outline: none;
+}
+
+.popup-menu-item.active {
+  color: var(--pt-accent);
+}
+
+.popup-menu-item.danger {
+  color: var(--pt-danger);
+}
+
+.popup-menu-item:disabled {
+  color: #5d636b;
+  cursor: default;
+}
+
+.panel-collapse {
+  display: none;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  color: var(--pt-text-muted);
+  background: none;
+  border: 0;
+  border-radius: 6px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.panel-collapse:hover {
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.popup-panel {
+  width: 250px;
+  padding: 2px 12px 10px;
+}
+
+/* ---- an embedding (UMAP) beside the map ---- */
+
+.embedding-panel {
+  --embedding-width: min(44vw, 720px);
+  display: flex;
+  flex-direction: column;
+  min-height: 280px;
+  color: var(--pt-text);
+  background: #101216;
+  border: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+}
+
+.embedding-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+  font-size: 12px;
+}
+
+.embedding-head strong {
+  font-size: 12.5px;
+}
+
+.embedding-head small,
+.embedding-head > span:not(.embedding-chosen) {
+  color: var(--pt-text-muted);
+}
+
+.embedding-head select {
+  max-width: 160px;
+  font-size: 12px;
+}
+
+.embedding-spacer {
+  flex: 1 1 auto;
+}
+
+.embedding-chosen {
+  color: var(--pt-accent);
+  font-weight: 600;
+}
+
+.embedding-head button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 8px;
+  color: var(--pt-text);
+  background: none;
+  border: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.embedding-head button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.embedding-hint {
+  color: var(--pt-text-muted);
+  cursor: help;
+}
+
+.embedding-plot {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+  cursor: grab;
+  touch-action: none;
+}
+
+/* the cells' lasso, on the map and in the embedding: a crosshair; with Shift a plus (adds to
+   those chosen), with Alt a minus (takes them out). The embedding moves with a hand. */
+.embedding-plot:not([data-keys]):active {
+  cursor: grabbing;
+}
+
+.embedding-plot.is-lasso,
+.map-target[data-tool="cell-lasso"],
+.map-target[data-tool="cell-lasso"] canvas {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='black' stroke-width='1.3'/%3E%3C/svg%3E") 12 12, crosshair;
+}
+
+.embedding-plot[data-keys="add"],
+.map-target[data-tool="cell-lasso"][data-keys="add"],
+.map-target[data-tool="cell-lasso"][data-keys="add"] canvas {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='black' stroke-width='1.3'/%3E%3Ccircle cx='18.2' cy='18.2' r='5.2' fill='white' stroke='black' stroke-width='1.2'/%3E%3Cpath d='M18.2 15.4v5.6M15.4 18.2h5.6' stroke='black' stroke-width='1.7'/%3E%3C/svg%3E") 12 12, copy;
+}
+
+.embedding-plot[data-keys="remove"],
+.map-target[data-tool="cell-lasso"][data-keys="remove"],
+.map-target[data-tool="cell-lasso"][data-keys="remove"] canvas {
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='white' stroke-width='3'/%3E%3Cpath d='M12 3v6M12 15v6M3 12h6M15 12h6' stroke='black' stroke-width='1.3'/%3E%3Ccircle cx='18.2' cy='18.2' r='5.2' fill='white' stroke='black' stroke-width='1.2'/%3E%3Cpath d='M15.4 18.2h5.6' stroke='black' stroke-width='1.7'/%3E%3C/svg%3E") 12 12, alias;
+}
+
+/* Move | Lasso: what dragging does, here and on the map */
+.embedding-tools {
+  display: inline-flex;
+}
+
+.embedding-head .embedding-tools button {
+  border-radius: 0;
+}
+
+.embedding-head .embedding-tools button:first-child {
+  border-radius: 7px 0 0 7px;
+}
+
+.embedding-head .embedding-tools button:last-child {
+  margin-left: -1px;
+  border-radius: 0 7px 7px 0;
+}
+
+.embedding-tools .tool-icon {
+  width: 15px;
+  height: 15px;
+}
+
+.embedding-head .embedding-tools button[aria-pressed="true"] {
+  color: var(--studio-ink-on-accent, #0b1020);
+  background: var(--pt-accent);
+}
+
+/* a segmentation's row: how many of its cells are chosen */
+.cells-chosen {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 6px;
+  color: var(--pt-accent);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.cells-chosen button {
+  padding: 2px 8px;
+  color: var(--pt-text);
+  background: none;
+  border: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 400;
+  cursor: pointer;
+}
+
+.embedding-plot canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.embedding-sketch {
+  pointer-events: none;
+}
+
+.embedding-note {
+  position: absolute;
+  inset: 45% 0 auto;
+  color: var(--pt-text-muted);
+  text-align: center;
+}
+
+.embedding-tip {
+  position: absolute;
+  z-index: 2;
+  padding: 3px 7px;
+  color: var(--pt-text);
+  background: #0b0c0f;
+  border: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+  border-radius: 6px;
+  font-size: 11.5px;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.cells-embedding {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 2px 0 6px;
+  padding: 4px 9px;
+  color: var(--pt-text);
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--studio-edge, rgba(255, 255, 255, 0.09));
+  border-radius: 7px;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.cells-embedding[aria-pressed="true"] {
+  color: var(--studio-ink-on-accent, #0b1020);
+  background: var(--pt-accent);
+}
+
+/* narrow (a phone): the embedding below the map, in the page */
+.embedding-panel {
+  height: 50vh;
+}
+
+@media (min-width: 561px) {
+  /* wide: the embedding takes the right side, the map the rest */
+  .studio .embedding-panel {
+    position: fixed;
+    z-index: 20;
+    top: 16px;
+    right: 16px;
+    bottom: 18px;
+    width: var(--embedding-width);
+    height: auto;
+    border-radius: 14px;
+    box-shadow: var(--studio-shadow);
+    overflow: hidden;
+  }
+
+  .studio.embedding-open {
+    --embedding-room: calc(min(44vw, 720px) + 32px);
+  }
+
+  .studio.embedding-open .map-column {
+    right: var(--embedding-room);
+  }
+
+  .studio.embedding-open .inspector-panel,
+  .studio.embedding-open .studio-save,
+  .studio.embedding-open .coordinate-readout {
+    right: var(--embedding-room);
+  }
+
+  .studio.embedding-open .map-navigation {
+    right: var(--embedding-room);
+  }
+
+  .studio.embedding-open .map-toolbar {
+    left: calc((100vw - var(--embedding-room)) / 2);
+    max-width: calc(100vw - var(--embedding-room) - 32px);
+  }
+
+  .studio.embedding-open .workbench-header {
+    max-width: calc(100vw - var(--embedding-room) - 32px);
+  }
+}
+
+/* beside ALN's chat: too narrow for both side by side, the embedding takes the lower part */
+@media (min-width: 561px) and (max-width: 1080px) {
+  .studio .embedding-panel {
+    top: auto;
+    left: 16px;
+    right: 16px;
+    bottom: 76px;
+    width: auto;
+    height: 40vh;
+  }
+
+  .studio.embedding-open {
+    --embedding-room: 16px;
+  }
+
+  .studio.embedding-open .map-column {
+    right: 0;
+    bottom: calc(40vh + 92px);
+  }
+
+  .studio.embedding-open .map-toolbar {
+    left: 50%;
+    max-width: calc(100vw - 32px);
+  }
+
+  .studio.embedding-open .annotation-table-panel,
+  .studio.embedding-open .studio-save {
+    display: none;
+  }
+
+  /* the panels and the zoom keep to the map above the embedding */
+  .studio.embedding-open .layers-panel,
+  .studio.embedding-open .inspector-panel {
+    max-height: calc(100vh - 40vh - 84px - 108px);
+  }
+
+  .studio.embedding-open .map-navigation {
+    top: calc((100vh - 40vh - 92px) / 2);
+  }
+}
+
+.cells-gene {
+  display: grid;
+  gap: 4px;
+  margin: 2px 0 6px;
+}
+
+.cells-gene small {
+  color: var(--pt-text-muted);
+  font-size: 11px;
+}
+
+.cells-ramp {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--pt-text-muted);
+}
+
+.cells-ramp i {
+  flex: 1 1 auto;
+  height: 8px;
+  border-radius: 4px;
+}
+
+/* the cell and nucleus profile: a cell's suggested types beside it, in the dock's glass */
+.studio .cell-suggestion {
+  background: var(--studio-glass);
+  border: 1px solid var(--studio-edge);
+  box-shadow: var(--studio-shadow);
+  backdrop-filter: blur(10px);
+}
+
+.studio .cell-suggestion-option:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.studio .cell-suggestion-option.is-active {
+  background: var(--pt-accent-subtle);
+}
+
+/* the profile's "N to type" button, as Studio's other floating buttons: above the save button */
+.studio .map-fab {
+  color: var(--pt-text);
+  background: var(--studio-glass);
+  border-color: var(--studio-edge);
+  box-shadow: var(--studio-shadow);
+  backdrop-filter: blur(10px);
+}
+
+.studio .map-fab-group {
+  right: 16px;
+  bottom: 70px;
+}

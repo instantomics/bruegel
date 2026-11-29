@@ -5,6 +5,13 @@ import { fileURLToPath, URL } from "node:url";
 export default defineConfig({
   base: "/assets/",
   plugins: [react()],
+  // a host mounts Bruegel under a prefix of its own and rewrites the page's links to the
+  // assets; the stylesheet's (its fonts) are written beside it, so they follow by themselves
+  experimental: {
+    renderBuiltUrl(_filename, { hostType }) {
+      return hostType === "css" ? { relative: true } : undefined;
+    }
+  },
   build: {
     outDir: fileURLToPath(new URL("../src/bruegel/web/assets", import.meta.url)),
     assetsDir: "",

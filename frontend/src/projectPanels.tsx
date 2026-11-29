@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
-import { ApiError, basePath, getPanelLibrary, getProjectPanels, putPanel, searchOverlayCategories } from "./api";
+import { ApiError, basePath, getProjectPanels, putPanel, searchOverlayCategories } from "./api";
 import { ANNOTATION_PALETTE } from "./displayColors";
 import {
   displayFromGroups,
@@ -203,7 +203,7 @@ export function usePanelSync({
   async function save(panel: StoredPanel, next: Panel, current: { id: string; revision: string; omitted: OmittedGenes }, shown: TranscriptColorGroup[], leaving: boolean): Promise<void> {
     setSaving(true);
     try {
-      const saved = await putPanel(panel.id, next, panel.revision, null, csrfToken);
+      const saved = await putPanel(panel.id, next, panel.revision, null, csrfToken, projectId);
       setPanels((existing) => existing.map((item) => item.id === saved.id ? saved : item));
       setMessage(null);
       // A panel saved on the way out no longer owns the sidebar groups.
@@ -266,11 +266,9 @@ export function usePanelSync({
     }
     setSaving(true);
     try {
-      const library = await getPanelLibrary();
-      const source = library.projects.find((project) => project.project_id === projectId)?.source ?? null;
       const draft = { name: name.trim(), projects: [projectId], groups: [] };
       const panel = { ...draft, groups: groupsToPanel(groups, draft, {}, cellTypes, fallbackColor).groups };
-      const saved = await putPanel(id, panel, null, source, csrfToken);
+      const saved = await putPanel(id, panel, null, null, csrfToken, projectId);
       setPanels((existing) => [...existing, saved]);
       setAuto(false);
       selectPanel(saved.id);

@@ -5,13 +5,13 @@ import os
 import shutil
 from numbers import Integral
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import tiffslide
-import zarr
 from numcodecs import Blosc
 
+from ._zarr import create_array, open_group_v2
 from .acquisition import file_md5
 
 PYRAMID_MARKER = ".complete.json"
@@ -100,21 +100,107 @@ def convert_tiff_to_ome_ngff(
     staging.mkdir()
 
     try:
-        _write_pyramid(
-            source,
-            staging,
-            chunk_y=chunk_y,
-            chunk_x=chunk_x,
-            config=config,
-            dimensions=dimensions,
-            original_shape=(original_height, original_width),
-        )
+        slide = tiffslide.TiffSlide(source)
+        try:
+            _write_pyramid(
+                lambda x, y, w, h: slide.read_region((x, y), 0, (w, h), as_array=True),
+                source.stem,
+                staging,
+                chunk_y=chunk_y,
+                chunk_x=chunk_x,
+                config=config,
+                dimensions=dimensions,
+                original_shape=(original_height, original_width),
+            )
+        finally:
+            slide.close()
         _atomic_json_write(staging / PYRAMID_MARKER, expected_marker)
         if destination.exists():
             if destination.is_dir():
                 shutil.rmtree(destination)
             else:
                 destination.unlink()
+        os.replace(staging, destination)
+    except BaseException:
+        if staging.exists():
+            shutil.rmtree(staging)
+        raise
+    return destination
+
+
+def convert_regions_to_ome_ngff(
+    read_region: Callable[[int, int, int, int], np.ndarray],
+    shape_yx: tuple[int, int],
+    destination: str | Path,
+    *,
+    name: str,
+    source: dict[str, Any] | None = None,
+    chunk_shape: tuple[int, int] = (1024, 1024),
+    min_level_size: int = 512,
+    max_levels: int | None = None,
+    compression: str = "zstd",
+    compression_level: int = 5,
+) -> Path:
+    """The same pyramid as ``convert_tiff_to_ome_ngff``, from any reader of a picture's
+    full-resolution regions: a host's own reader of a microscope file (a CZI scene, a LIF
+    image) that TiffSlide does not open.
+
+    ``read_region(x, y, width, height)`` gives that region as an RGB (or grey) uint8 array,
+    height x width (x 3). ``shape_yx`` is the picture's size; ``source`` what the host says it
+    was made from (kept in the completion marker). The destination must not exist yet: the
+    host decides when a pyramid is made again.
+    """
+
+    destination = Path(destination)
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    chunk_y, chunk_x = _validate_conversion_config(
+        chunk_shape, min_level_size, max_levels, compression, compression_level
+    )
+    height, width = (int(v) for v in shape_yx)
+    if height < 1 or width < 1:
+        raise ValueError(f"shape_yx must be positive: {shape_yx}")
+    dimensions = _pyramid_dimensions(
+        height, width, min_level_size=min_level_size, max_levels=max_levels
+    )
+    config = {
+        "chunk_shape_yx": [chunk_y, chunk_x],
+        "min_level_size": min_level_size,
+        "max_levels": max_levels,
+        "compression": compression,
+        "compression_level": compression_level,
+        "padded_shape_yx": list(dimensions[0]),
+        "n_levels": len(dimensions),
+        "padding": "bottom-right-white-v1",
+        "downsample": "2x2-rounded-mean-v2",
+        "output": "ome-ngff-0.4-zarr-v2-rgb-cyx-v2",
+    }
+    staging = destination.with_name(f"{destination.name}.part")
+    if staging.is_dir():
+        shutil.rmtree(staging)
+    elif staging.exists():
+        staging.unlink()
+    staging.mkdir()
+    try:
+        _write_pyramid(
+            read_region,
+            name,
+            staging,
+            chunk_y=chunk_y,
+            chunk_x=chunk_x,
+            config=config,
+            dimensions=dimensions,
+            original_shape=(height, width),
+        )
+        _atomic_json_write(
+            staging / PYRAMID_MARKER,
+            {
+                "schema_version": PYRAMID_SCHEMA_VERSION,
+                "source": {**(source or {}), "original_shape_yx": [height, width]},
+                "conversion": config,
+            },
+        )
         os.replace(staging, destination)
     except BaseException:
         if staging.exists():
@@ -157,7 +243,8 @@ def _validate_conversion_config(
 
 
 def _write_pyramid(
-    source: Path,
+    read_region: Callable[[int, int, int, int], np.ndarray],
+    name: str,
     staging: Path,
     *,
     chunk_y: int,
@@ -166,67 +253,63 @@ def _write_pyramid(
     dimensions: list[tuple[int, int]],
     original_shape: tuple[int, int],
 ) -> None:
-    slide = tiffslide.TiffSlide(source)
-    try:
-        compressor = Blosc(
-            cname=config["compression"],
-            clevel=config["compression_level"],
-            shuffle=Blosc.BITSHUFFLE,
+    compressor = Blosc(
+        cname=config["compression"],
+        clevel=config["compression_level"],
+        shuffle=Blosc.BITSHUFFLE,
+    )
+    root = open_group_v2(str(staging))
+    datasets = []
+    for level, (level_height, level_width) in enumerate(dimensions):
+        array = create_array(root,
+            str(level),
+            shape=(3, level_height, level_width),
+            chunks=(3, min(chunk_y, level_height), min(chunk_x, level_width)),
+            dtype="u1",
+            compressor=compressor,
+            fill_value=255,
+            overwrite=False,
+            slash_keys=True,
         )
-        root = zarr.open_group(str(staging), mode="w", zarr_version=2)
-        datasets = []
-        for level, (level_height, level_width) in enumerate(dimensions):
-            array = root.create_dataset(
-                str(level),
-                shape=(3, level_height, level_width),
-                chunks=(3, min(chunk_y, level_height), min(chunk_x, level_width)),
-                dtype="u1",
-                compressor=compressor,
-                fill_value=255,
-                overwrite=False,
-                dimension_separator="/",
+        array.attrs["_ARRAY_DIMENSIONS"] = ["c", "y", "x"]
+        if level == 0:
+            _copy_level_zero(
+                read_region,
+                array,
+                original_shape=original_shape,
+                chunk_y=chunk_y,
+                chunk_x=chunk_x,
             )
-            array.attrs["_ARRAY_DIMENSIONS"] = ["c", "y", "x"]
-            if level == 0:
-                _copy_level_zero(
-                    slide,
-                    array,
-                    original_shape=original_shape,
-                    chunk_y=chunk_y,
-                    chunk_x=chunk_x,
-                )
-            else:
-                _downsample_level(root[str(level - 1)], array, chunk_y=chunk_y, chunk_x=chunk_x)
-            datasets.append(
-                {
-                    "path": str(level),
-                    "coordinateTransformations": [
-                        {"type": "scale", "scale": [1.0, 2**level, 2**level]}
-                    ],
-                }
-            )
-
-        root.attrs["multiscales"] = [
+        else:
+            _downsample_level(root[str(level - 1)], array, chunk_y=chunk_y, chunk_x=chunk_x)
+        datasets.append(
             {
-                "version": "0.4",
-                "name": source.stem,
-                "axes": [
-                    {"name": "c", "type": "channel"},
-                    {"name": "y", "type": "space"},
-                    {"name": "x", "type": "space"},
+                "path": str(level),
+                "coordinateTransformations": [
+                    {"type": "scale", "scale": [1.0, 2**level, 2**level]}
                 ],
-                "datasets": datasets,
             }
-        ]
-        root.attrs["bruegel"] = {
-            "original_shape_yx": list(original_shape),
-            "padded_shape_yx": list(dimensions[0]),
-            "source_region_yx": [[0, original_shape[0]], [0, original_shape[1]]],
-            "padding": "white pixels on bottom and right only",
-            "annotation_coordinates": "original full-resolution image pixels",
+        )
+
+    root.attrs["multiscales"] = [
+        {
+            "version": "0.4",
+            "name": name,
+            "axes": [
+                {"name": "c", "type": "channel"},
+                {"name": "y", "type": "space"},
+                {"name": "x", "type": "space"},
+            ],
+            "datasets": datasets,
         }
-    finally:
-        slide.close()
+    ]
+    root.attrs["bruegel"] = {
+        "original_shape_yx": list(original_shape),
+        "padded_shape_yx": list(dimensions[0]),
+        "source_region_yx": [[0, original_shape[0]], [0, original_shape[1]]],
+        "padding": "white pixels on bottom and right only",
+        "annotation_coordinates": "original full-resolution image pixels",
+    }
 
 
 def _pyramid_dimensions(
@@ -244,7 +327,7 @@ def _pyramid_dimensions(
 
 
 def _copy_level_zero(
-    slide,
+    read_region: Callable[[int, int, int, int], np.ndarray],
     destination,
     *,
     original_shape: tuple[int, int],
@@ -256,7 +339,7 @@ def _copy_level_zero(
         tile_height = min(chunk_y, height - y)
         for x in range(0, width, chunk_x):
             tile_width = min(chunk_x, width - x)
-            tile = slide.read_region((x, y), 0, (tile_width, tile_height), as_array=True)
+            tile = read_region(x, y, tile_width, tile_height)
             destination[:, y : y + tile_height, x : x + tile_width] = np.moveaxis(
                 _as_rgb_uint8(tile), -1, 0
             )
@@ -271,9 +354,9 @@ def _as_rgb_uint8(tile: np.ndarray) -> np.ndarray:
     elif tile.ndim == 3 and tile.shape[2] >= 3:
         tile = tile[..., :3]
     else:
-        raise ValueError(f"Unsupported TIFF tile shape: {tile.shape}")
+        raise ValueError(f"unsupported tile shape: {tile.shape}")
     if tile.dtype != np.uint8:
-        raise ValueError(f"TiffSlide returned unsupported pixel dtype: {tile.dtype}")
+        raise ValueError(f"unsupported pixel dtype for an RGB pyramid: {tile.dtype}")
     return tile
 
 
@@ -329,4 +412,4 @@ def _atomic_json_write(path: Path, payload: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-__all__ = ["PYRAMID_MARKER", "convert_tiff_to_ome_ngff"]
+__all__ = ["PYRAMID_MARKER", "convert_regions_to_ome_ngff", "convert_tiff_to_ome_ngff"]

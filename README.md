@@ -80,6 +80,30 @@ micrometers, also `(x, y)`, derived from `(array_col, array_row)` and the bin
 size. These contracts are repeated in `adata.uns["coordinate_semantics"]`.
 Pass `bin_size_um` explicitly when it cannot be inferred from either input path.
 
+### 10x in situ outputs (Atera, Xenium)
+
+`bruegel.tenx_insitu` reads an outs folder's zarr zips in place: the transcripts as batches
+for the transcript index (genes and negative control codewords, the quality as the
+certainty, the depth in whole µm as the plane), 10x's outlines as GeoParquet with its cell
+ids (`aaaabcde-1`), the matrix's clusters and labels as tables of types and its UMAP as a
+table of positions:
+
+```python
+from bruegel import tenx_insitu as tx
+from bruegel.transcript_index import build_transcript_index_from
+
+batches, blanks = tx.transcript_batches("outs/transcripts.zarr.zip")
+build_transcript_index_from(batches, "index/transcripts", transform_xy=(4.706, 4.706, 0, 0),
+                            has_z=True, has_score=True, blank=lambda n: n in blanks)
+tx.write_cells("outs/cells.zarr.zip", "cells.parquet")
+tx.write_cell_tables("outs/cell_feature_matrix.zarr.zip", "tables")
+```
+
+Transcript indexes are built a band of tile rows at a time, so a section of a billion
+transcripts needs the memory of a band, not of the section. A cell layer may name
+`embeddings` (a table of cell ids and `x`, `y`: a UMAP of all cells, or a zoom of some);
+the viewer shows one beside the map, linked to it.
+
 ### QuPath GeoJSON
 
 ```python

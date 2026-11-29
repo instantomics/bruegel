@@ -5,12 +5,20 @@ import json
 import os
 import secrets
 import shutil
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
 
+from ._zarr import create_array, open_group_v2
+
 _CACHE_SCHEMA_VERSION = 2
+#: what a cache's values are, by ``normalization``
+NORMALIZATIONS = {
+    "library_size": "log1p(count / library_size * target_sum)",
+    "none": "log1p(count)",
+}
 
 
 def build_expression_cache(
@@ -23,9 +31,14 @@ def build_expression_cache(
     feature_id_column: str | None = None,
     feature_symbol_column: str | None = None,
     target_sum: float = 10_000,
+    normalization: Literal["library_size", "none"] = "library_size",
     force: bool = False,
 ) -> Path:
-    """Build an immutable, runtime-safe sparse expression cache from an H5AD file."""
+    """Build an immutable, runtime-safe sparse expression cache from an H5AD file.
+
+    ``normalization``: ``library_size`` stores log1p(count / library_size * target_sum), for
+    bins of many counts (Visium HD's 8 and 16 um); ``none`` stores log1p(count), for bins of a
+    few counts (2 um), where one count over a tiny library would look like a peak."""
 
     source = Path(source_h5ad).resolve(strict=True)
     destination = Path(destination).resolve(strict=False)
@@ -39,6 +52,8 @@ def build_expression_cache(
         raise ValueError("coordinate_order must be 'x_y' or 'y_x'")
     if not np.isfinite(target_sum) or target_sum <= 0:
         raise ValueError("target_sum must be finite and positive")
+    if normalization not in NORMALIZATIONS:
+        raise ValueError(f"normalization must be one of {', '.join(NORMALIZATIONS)}")
 
     parameters = {
         "layer": layer,
@@ -47,7 +62,7 @@ def build_expression_cache(
         "feature_id_column": feature_id_column,
         "feature_symbol_column": feature_symbol_column,
         "target_sum": float(target_sum),
-        "normalization": "log1p(count / library_size * target_sum)",
+        "normalization": NORMALIZATIONS[normalization],
     }
     source_sha256 = _sha256_file(source)
     existing = _read_completion(destination)
@@ -74,7 +89,7 @@ def build_expression_cache(
         coordinate_order=coordinate_order,
         feature_id_column=feature_id_column,
         feature_symbol_column=feature_symbol_column,
-        target_sum=float(target_sum),
+        target_sum=float(target_sum) if normalization == "library_size" else None,
     )
     if _sha256_file(source) != source_sha256:
         raise RuntimeError(f"source_h5ad changed while the cache was being built: {source}")
@@ -85,6 +100,7 @@ def build_expression_cache(
         "ordered_observation_hash": _ordered_string_hash(obs_names),
         "ordered_feature_hash": _ordered_string_hash(var_names),
         "parameters": parameters,
+        **({"capture_area_xy": area} if (area := _capture_area(source)) else {}),
         "dimensions": {
             "observations": int(matrix.shape[0]),
             "features": int(matrix.shape[1]),
@@ -141,6 +157,25 @@ def build_expression_cache(
     return destination
 
 
+def _capture_area(source: Path) -> list[list[float]] | None:
+    """The capture area's corners the source names (Visium HD: ``uns['capture_area_xy']``,
+    image pixels, (x, y)), kept with the cache for the viewer's outline of the slide."""
+    import anndata
+
+    adata = anndata.read_h5ad(source, backed="r")
+    try:
+        area = adata.uns.get("capture_area_xy")
+        if area is None:
+            return None
+        area = np.asarray(area, dtype=np.float64)
+        if area.shape != (4, 2) or not np.isfinite(area).all():
+            return None
+        return [[round(float(x), 2), round(float(y), 2)] for x, y in area]
+    finally:
+        if getattr(adata, "file", None) is not None:
+            adata.file.close()
+
+
 def _read_h5ad(
     source: Path,
     *,
@@ -149,7 +184,7 @@ def _read_h5ad(
     coordinate_order: str,
     feature_id_column: str | None,
     feature_symbol_column: str | None,
-    target_sum: float,
+    target_sum: float | None,
 ) -> tuple[Any, np.ndarray, list[str], list[str] | None, list[str], list[str]]:
     import anndata
     from scipy import sparse
@@ -168,14 +203,15 @@ def _read_h5ad(
             raise ValueError("expression layer dimensions do not match the H5AD dimensions")
         if matrix.data.size and (not np.all(np.isfinite(matrix.data)) or np.any(matrix.data < 0)):
             raise ValueError("expression counts must be finite and non-negative")
-        library_sizes = np.asarray(matrix.sum(axis=1)).reshape(-1)
-        factors = np.divide(
-            target_sum,
-            library_sizes,
-            out=np.zeros_like(library_sizes, dtype=np.float64),
-            where=library_sizes > 0,
-        )
-        matrix = matrix.multiply(factors[:, None]).tocsr()
+        if target_sum is not None:  # per library_size: else the count itself
+            library_sizes = np.asarray(matrix.sum(axis=1)).reshape(-1)
+            factors = np.divide(
+                target_sum,
+                library_sizes,
+                out=np.zeros_like(library_sizes, dtype=np.float64),
+                where=library_sizes > 0,
+            )
+            matrix = matrix.multiply(factors[:, None]).tocsr()
         np.log1p(matrix.data, out=matrix.data)
         matrix = matrix.astype(np.float32).tocsc()
         matrix.sort_indices()
@@ -221,15 +257,12 @@ def _write_cache(
 ) -> None:
     import pyarrow as pa
     import pyarrow.parquet as pq
-    import zarr
 
-    root = zarr.open_group(str(path), mode="w", zarr_version=2)
-    root.create_dataset(
+    root = open_group_v2(str(path))
+    create_array(root,
         "coordinates_yx",
-        data=coordinates_yx,
-        shape=coordinates_yx.shape,
+        data=np.asarray(coordinates_yx, dtype="f4"),
         chunks=(min(max(len(coordinates_yx), 1), 65_536), 2),
-        dtype="f4",
     )
     for name, values in (
         ("data", matrix.data),
@@ -237,12 +270,10 @@ def _write_cache(
         ("indptr", matrix.indptr),
     ):
         values = np.asarray(values)
-        root.create_dataset(
+        create_array(root,
             name,
             data=values,
-            shape=values.shape,
             chunks=(min(max(len(values), 1), 262_144),),
-            dtype=values.dtype,
         )
     columns: dict[str, Any] = {
         "feature_index": pa.array(np.arange(len(feature_ids), dtype=np.int64)),
@@ -322,3 +353,124 @@ def _ordered_string_hash(values: list[str]) -> str:
 
 
 __all__ = ["build_expression_cache"]
+
+
+@dataclass(frozen=True)
+class ExpressionCache:
+    """An expression cache as read: its arrays opened (zarr, read on demand), its feature
+    table in memory. What the tile server and ``bruegel.view`` draw from."""
+
+    path: Path
+    identity: str  # the sha256 of its completion
+    completion: dict[str, Any]
+    coordinates_yx: Any
+    data: Any
+    indices: Any
+    indptr: Any
+    feature_ids: list[str]
+    feature_symbols: list[str | None]
+    nonzero_counts: np.ndarray
+    positive_q99: np.ndarray
+
+    def find(self, name: str) -> int | None:
+        """A gene by its symbol or id, whatever the case (a symbol before an id; of names
+        given twice, the first)."""
+        index = self._names().get(name.strip().casefold())
+        return index
+
+    def _names(self) -> dict[str, int]:
+        names = self.__dict__.get("_by_name")
+        if names is None:
+            names = {}
+            for index in range(len(self.feature_ids)):
+                for value in (self.feature_symbols[index], self.feature_ids[index]):
+                    if value:
+                        names.setdefault(value.casefold(), index)
+            object.__setattr__(self, "_by_name", names)
+        return names
+
+    def name(self, index: int) -> str:
+        return self.feature_symbols[index] or self.feature_ids[index]
+
+    def column(self, index: int) -> tuple[np.ndarray, np.ndarray]:
+        """(bins, values) where a gene was counted."""
+        start, end = int(self.indptr[index]), int(self.indptr[index + 1])
+        return (np.asarray(self.indices[start:end], dtype=np.int64),
+                np.asarray(self.data[start:end], dtype=np.float64))
+
+
+def read_expression_cache(path: str | Path,
+                          completion_bytes: bytes | None = None) -> ExpressionCache:
+    """An expression cache made by ``build_expression_cache``, checked; ``ValueError`` when
+    it is not one."""
+    import pyarrow.parquet as pq
+
+    from . import _stores as stores
+
+    path = Path(path)
+    if completion_bytes is None:
+        completion_bytes = stores.member(path, ".complete.json")
+        if completion_bytes is None:
+            raise ValueError(f"{path} has no .complete.json")
+    completion = json.loads(completion_bytes)
+    if not isinstance(completion, dict) or completion.get("schema_version") != 2:
+        raise ValueError("unsupported completion schema")
+    parameters = completion["parameters"]
+    dimensions = completion["dimensions"]
+    observation_count = int(dimensions["observations"])
+    feature_count = int(dimensions["features"])
+    if (
+        parameters.get("normalization") not in NORMALIZATIONS.values()
+        or not isinstance(parameters.get("layer"), str)
+        or float(parameters.get("target_sum")) <= 0
+        or observation_count < 0
+        or feature_count < 0
+    ):
+        raise ValueError("invalid completion metadata")
+    root = stores.open_read(path)
+    coordinates = root["coordinates_yx"]
+    data = root["data"]
+    indices = root["indices"]
+    indptr = root["indptr"]
+    if coordinates.shape != (observation_count, 2):
+        raise ValueError("coordinate dimensions do not match completion metadata")
+    if data.shape[0] != indices.shape[0] or indptr.shape[0] != feature_count + 1:
+        raise ValueError("CSC array dimensions do not match completion metadata")
+    features = stores.member(path, "features.parquet")
+    if features is None:
+        raise ValueError("no feature table (features.parquet)")
+    import pyarrow as pa
+
+    table = pq.read_table(pa.BufferReader(features))
+    required = {"feature_index", "feature_id", "nonzero_count", "positive_q99", "maximum"}
+    if not required.issubset(table.column_names) or table.num_rows != feature_count:
+        raise ValueError("feature table does not match completion metadata")
+    feature_indices = table["feature_index"].to_numpy(zero_copy_only=False)
+    if not np.array_equal(feature_indices, np.arange(feature_count)):
+        raise ValueError("feature indices must be ordered and contiguous")
+    feature_ids = table["feature_id"].to_pylist()
+    feature_symbols = (
+        table["feature_symbol"].to_pylist()
+        if "feature_symbol" in table.column_names
+        else [None] * feature_count
+    )
+    nonzero_counts = table["nonzero_count"].to_numpy(zero_copy_only=False)
+    positive_q99 = table["positive_q99"].to_numpy(zero_copy_only=False)
+    maxima = table["maximum"].to_numpy(zero_copy_only=False)
+    if any(not isinstance(value, str) or not value for value in feature_ids):
+        raise ValueError("feature IDs must be non-empty strings")
+    if any(value is not None and not isinstance(value, str) for value in feature_symbols):
+        raise ValueError("feature symbols must be strings or null")
+    if (
+        np.any(nonzero_counts < 0)
+        or not np.isfinite(positive_q99).all()
+        or np.any(positive_q99 <= 0)
+        or not np.isfinite(maxima).all()
+        or np.any(maxima < 0)
+    ):
+        raise ValueError("feature display statistics are invalid")
+    return ExpressionCache(
+        path=path, identity=hashlib.sha256(completion_bytes).hexdigest(),
+        completion=completion, coordinates_yx=coordinates, data=data, indices=indices,
+        indptr=indptr, feature_ids=feature_ids, feature_symbols=feature_symbols,
+        nonzero_counts=nonzero_counts, positive_q99=positive_q99)

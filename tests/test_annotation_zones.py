@@ -13,6 +13,7 @@ from PIL import Image
 
 from bruegel.annotation_projects import discover_annotation_projects
 from bruegel.annotation_server import create_annotation_app
+from bruegel._zarr import create_array, open_group_v2
 
 CSRF = {"X-Bruegel-CSRF": ""}
 TILES = "/api/v1/annotations/zoned/overlays/transcripts/categories/0/0/0.png"
@@ -38,8 +39,8 @@ def _zones(*zones: tuple[str, dict]) -> dict:
 
 
 def _write_project(root: Path) -> Path:
-    raster = zarr.open_group(str(root / "image.ome.zarr"), mode="w", zarr_version=2)
-    raster.create_dataset("0", data=np.zeros((1, 64, 64), dtype=np.uint8))
+    raster = open_group_v2(str(root / "image.ome.zarr"))
+    create_array(raster, "0", data=np.zeros((1, 64, 64), dtype=np.uint8))
     raster.attrs["multiscales"] = [
         {
             "version": "0.4",

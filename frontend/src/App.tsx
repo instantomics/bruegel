@@ -1,4 +1,4 @@
-import { useEffect,useLayoutEffect,useMemo,useRef,useState } from "react";
+import { useEffect,useLayoutEffect,useMemo,useRef,useState,type ReactNode } from "react";
 import type { FeatureCollection } from "geojson";
 import {
 ApiError,
@@ -52,6 +52,14 @@ import { applyGroupChanges,groupChanges,ServerCopies } from "./groupChanges";
 import { robustDensityMaximum } from "./cellViewSemantics";
 import {
 loadProfileViewPreferences,
+loadExpressionViewStates,
+loadRasterChannelStates,
+saveRasterChannelStates,
+loadTranscriptViewStates,
+saveTranscriptViewStates,
+loadCellViewStates,
+saveCellViewStates,
+saveExpressionViewStates,
 loadOverlayViewStates,
 mergeRestoredOverlayCategories,
 refreshRestoredOverlayCategories,
@@ -73,6 +81,10 @@ AnnotationValue,
 AnnotationRegion,CellTranscriptDensityResponse,
 CellViewColorBy,ExpressionViewState,
 ExpressionViewStates,
+RasterChannelStates,
+TranscriptViewStates,
+CellViewStates,
+CellTypesData,
 GeometryKind,LayerSettings,OverlayCategory,OverlayViewState,
 OverlayViewStates,
 PolygonOperation,
@@ -85,9 +97,23 @@ ComparisonView,
 TypeAreaComparisonResult,
 TypingComparisonResult
 } from "./types";
-import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,initialExpressionViewStates,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
-import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,LayerSection } from "./workbenchWidgets";
-import { ProfileInspector,BulkInspector,FeatureInspector } from "./inspectors";
+import { AnnotationMode,GroupDocument,GroupHistory,GroupLoadState,HISTORY_LIMIT,DIRECT_TYPE_KEYS,routeProjectId,routePanels,routeDirectDescriptor,messageFrom,proposalSkipSummary,apiErrorGroupId,initialLayerSettings,cellTypeShortcut,incompleteFeatureIds,parseReviewRegions,untypedCellIds } from "./workbenchModel";
+import { RestartButton,ToolButton,ToolIcon,MessageWithIds,ToolHelpItem,ToolHelp,SaveIndicator,ErrorNotice,FullScreenButton,MenuButton,ToolChoice,type ToolChoiceItem } from "./workbenchWidgets";
+import { readFoldedPanels,writeFoldedPanels,type FoldablePanel,type FoldedPanels } from "./panelPreferences";
+import {
+  addExpressionLayer,automaticBackdrop,expressionLayers,layerZ,loadBackdrop,loadLayerStack,moveLayer,removeLayer,saveBackdrop,saveLayerStack,
+  type Backdrop,type ExpressionLayerInstance,type LayerStack
+} from "./layerStack";
+import { AddLayerMenu,LayerList } from "./layerList";
+import { RasterChannels } from "./RasterChannels";
+import { TranscriptsControl } from "./TranscriptsControl";
+import { CellsControl, NO_TYPE_COLOR, typeColors } from "./CellsControl";
+import { readCellTypes } from "./CellsLayer";
+import { fetchCellGene, fetchCellPoints, paintCells } from "./cellLinks";
+import { EmbeddingPanel } from "./EmbeddingPanel";
+import type { CellGeneData, CellPoints, CellSelection } from "./types";
+import type { PunctaStatus } from "./PunctaLayer";
+import { ProfileInspector,BulkInspector,FeatureInspector,DrawingCleanup,ProfileDrawingOptions } from "./inspectors";
 import { OverlayControl,ExpressionControl,LayerControl,CellViewControls,ProfileClassLegend,type ProfileClassRow } from "./layerControls";
 import {
 DEFAULT_PROFILE_CLASS_VIEW,EMPTY_CLASS,NUCLEUS_CLASS,UNTYPED_CLASS,cellTypeClass,profileClass,type ProfileClassView
@@ -131,6 +157,30 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   const [layerSettings, setLayerSettings] = useState<LayerSettings>({});
   const [rasterPlane, setRasterPlane] = useState<number | null>(null);
   const [expressionViewStates, setExpressionViewStates] = useState<ExpressionViewStates>({});
+  const [rasterChannelStates, setRasterChannelStates] = useState<RasterChannelStates>({});
+  const [transcriptViewStates, setTranscriptViewStates] = useState<TranscriptViewStates>({});
+  const [punctaStatus, setPunctaStatus] = useState<Record<string, PunctaStatus>>({});
+  const [cellViewStates, setCellViewStates] = useState<CellViewStates>({});
+  // the tables of types read, by "<layer>/<types>" (null: being read or not readable)
+  const [cellTypes, setCellTypes] = useState<Record<string, CellTypesData | null>>({});
+  // cells chosen on the map or in an embedding, the cell pointed at, the embedding open beside
+  // the map; the cells' centres and embeddings' positions as read (by layer, by layer/id)
+  const [cellSelection, setCellSelection] = useState<CellSelection | null>(null);
+  const [hoverCell, setHoverCell] = useState<{ layerId: string; n: number } | null>(null);
+  const [embeddingOpen, setEmbeddingOpen] = useState<{ layerId: string; embeddingId: string } | null>(null);
+  const [cellPoints, setCellPoints] = useState<Record<string, CellPoints | null>>({});
+  // one tool to draw around cells, on the map and in the embedding beside it
+  const [cellLassoMode, setCellLassoMode] = useState(false);
+  // each segmentation's centres, the same object while they are (the map's lasso and
+  // pointing follow it: a new one each render rebuilt them, and lost a lasso being drawn)
+  const cellCentres = useMemo(
+    () => Object.fromEntries((project?.cells ?? []).map((c) => [c.layer_id, cellPoints[c.layer_id] ?? null])),
+    [project, cellPoints]
+  );
+  // a gene's count in each cell, as read (by layer/gene)
+  const [cellGenes, setCellGenes] = useState<Record<string, CellGeneData | null>>({});
+  const [layerStack, setLayerStack] = useState<LayerStack>({ order: [], added: [] });
+  const [backdrop, setBackdrop] = useState<Backdrop | null>(null);
   const [workingMode, setWorkingMode] = useState<WorkingMode>("annotation");
   const [comparisonGroupId, setComparisonGroupId] = useState<string | null>(null);
   const [comparisonResult, setComparisonResult] = useState<TypingComparisonResult | null>(null);
@@ -215,6 +265,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
   }>({ pending: false, message: null, error: false });
   const [selections, setSelections] = useState<SelectedAnnotation[]>([]);
   const [tableOpen, setTableOpen] = useState(false);
+  const [foldedPanels, setFoldedPanels] = useState<FoldedPanels>(readFoldedPanels);
+  const foldPanel = (panel: FoldablePanel) => setFoldedPanels((current) => {
+    const next = { ...current, [panel]: !current[panel] };
+    writeFoldedPanels(next);
+    return next;
+  });
   const [loadError, setLoadError] = useState<string | null>(null);
   const [exportState, setExportState] = useState<{ groupId: string; message: string; error: boolean } | null>(null);
   const [importState, setImportState] = useState<{ groupId: string; message: string; error: boolean; pending: boolean } | null>(null);
@@ -325,7 +381,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setFillEmptyRegionType(null);
         setExpandToGapMode(false);
         setCombineWithMode(null);
-        setExpressionViewStates(initialExpressionViewStates(detail));
+        setExpressionViewStates(loadExpressionViewStates(detail));
+        setRasterChannelStates(loadRasterChannelStates(detail));
+        setTranscriptViewStates(loadTranscriptViewStates(detail));
+        setCellViewStates(loadCellViewStates(detail));
+        setCellTypes({});
+        setLayerStack(loadLayerStack(detail));
+        setBackdrop(loadBackdrop(detail.project_id));
         setAnnotationOverlayStates(restoredOverlayStates);
         setExplorationOverlayStates(restoredExplorationStates);
         setPendingOverlayScaling(new Set(
@@ -537,6 +599,108 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
 
   useEffect(() => {
     if (!project || !overlayPreferencesReady) return;
+    saveExpressionViewStates(project.project_id, expressionViewStates);
+  }, [project, overlayPreferencesReady, expressionViewStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveRasterChannelStates(project.project_id, rasterChannelStates);
+  }, [project, overlayPreferencesReady, rasterChannelStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveTranscriptViewStates(project.project_id, transcriptViewStates);
+  }, [project, overlayPreferencesReady, transcriptViewStates]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveCellViewStates(project.project_id, cellViewStates);
+  }, [project, overlayPreferencesReady, cellViewStates]);
+
+  // a table of types is read when it first colours its cells
+  useEffect(() => {
+    if (!project) return;
+    for (const spec of project.cells ?? []) {
+      const by = cellViewStates[spec.layer_id]?.color_by;
+      const types = spec.types.find((t) => t.types_id === by);
+      const key = `${spec.layer_id}/${by}`;
+      if (!types || key in cellTypes) continue;
+      setCellTypes((all) => ({ ...all, [key]: null }));
+      void fetch(new URL(types.url, window.location.href), { headers: { Accept: "application/octet-stream" } })
+        .then((response) => {
+          if (!response.ok) throw new Error(`types ${response.status}`);
+          return response.arrayBuffer();
+        })
+        .then((buffer) => setCellTypes((all) => ({ ...all, [key]: readCellTypes(buffer) })))
+        .catch(() => undefined);
+    }
+  }, [project, cellViewStates, cellTypes]);
+
+  // the cells' centres (to choose cells on the map) and the open embedding's positions, read
+  // once each
+  useEffect(() => {
+    if (!project) return;
+    const wanted: Array<[string, string]> = [];
+    for (const spec of project.cells ?? []) {
+      if (spec.available && spec.centres_url) wanted.push([spec.layer_id, spec.centres_url]);
+    }
+    if (embeddingOpen) {
+      const spec = (project.cells ?? []).find((c) => c.layer_id === embeddingOpen.layerId);
+      const e = spec?.embeddings.find((x) => x.embedding_id === embeddingOpen.embeddingId);
+      if (e) wanted.push([`${embeddingOpen.layerId}/${e.embedding_id}`, e.url]);
+    }
+    for (const [key, url] of wanted) {
+      if (key in cellPoints) continue;
+      setCellPoints((all) => ({ ...all, [key]: null }));
+      void fetchCellPoints(url)
+        .then((points) => setCellPoints((all) => ({ ...all, [key]: points })))
+        .catch(() => undefined);
+    }
+  }, [project, embeddingOpen, cellPoints]);
+
+  // the gene colouring a segmentation's cells, read once
+  useEffect(() => {
+    if (!project) return;
+    for (const spec of project.cells ?? []) {
+      const name = cellViewStates[spec.layer_id]?.gene;
+      const key = `${spec.layer_id}/${name}`;
+      if (!name || !spec.gene_url || key in cellGenes) continue;
+      setCellGenes((all) => ({ ...all, [key]: null }));
+      void fetchCellGene(spec.gene_url, name)
+        .then((data) => setCellGenes((all) => ({ ...all, [key]: data })))
+        .catch(() => undefined);
+    }
+  }, [project, cellViewStates, cellGenes]);
+
+  // the open embedding's colours: the map's, kept while nothing they follow changes (the
+  // pointed cell changes often)
+  const embeddingColors = useMemo(
+    () => (embeddingOpen ? cellColors(embeddingOpen.layerId) : null),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [embeddingOpen?.layerId, project, cellViewStates, cellTypes, cellSelection, cellGenes]
+  );
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveLayerStack(project.project_id, layerStack);
+  }, [project, overlayPreferencesReady, layerStack]);
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
+    saveBackdrop(project.project_id, backdrop);
+  }, [project, overlayPreferencesReady, backdrop]);
+
+  const expressionInstances = useMemo(
+    () => (project ? expressionLayers(project, layerStack) : []),
+    [project, layerStack]
+  );
+  const mapLayerZ = useMemo(
+    () => (project ? layerZ(project, layerStack.order) : {}),
+    [project, layerStack]
+  );
+
+  useEffect(() => {
+    if (!project || !overlayPreferencesReady) return;
     const timer = window.setTimeout(
       () => saveProfileViewPreferences(project.project_id, {
         colorMode: profileDisplayMode,
@@ -694,25 +858,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ? documents?.find((document) => document.spec.group_id === project.annotation_profile?.group_id)
     : undefined;
   const isProfile = Boolean(project?.annotation_profile && profileDocument);
-  // The tool groups wrap onto a second row; when even two rows cannot hold them, they show icons only.
-  const profileToolsRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const tools = profileToolsRef.current;
-    const toolbar = tools?.parentElement;
-    if (!tools || !toolbar) return;
-    const fit = () => {
-      tools.classList.remove("icons-only");
-      const rows = new Set(
-        [...tools.querySelectorAll<HTMLElement>(":scope > .profile-tool-cluster")].map((cluster) => cluster.offsetTop)
-      ).size;
-      tools.classList.toggle("icons-only", rows > 2);
-    };
-    fit();
-    // Fitting changes the toolbar's height and so reports again, but it always lands on the same result.
-    const observer = new ResizeObserver(fit);
-    observer.observe(toolbar);
-    return () => observer.disconnect();
-  }, [isProfile, workingMode]);
   const profileClassRows = useMemo((): ProfileClassRow[] => {
     if (!profileDocument) return [];
     const spec = profileDocument.spec;
@@ -871,6 +1016,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )
     : undefined;
   const selectedCellViewOverlay = project?.overlays.find((overlay) => overlay.cell_density_url) ?? null;
+  // The segmentation view colours shapes by their cell type or by gene density: worth offering
+  // only where a polygon group has cell types or an overlay gives densities.
+  const cellViewUseful = Boolean(selectedCellViewOverlay) || Boolean(project?.groups.some(
+    (group) => group.geometry_types.includes("polygon") && cellTypeChoices(group).length > 0
+  ));
   const cellViewOverlay = selectedCellViewOverlay && densityAllDepths
     ? { ...selectedCellViewOverlay, cell_density_url: depthUrl(selectedCellViewOverlay.cell_density_url ?? undefined, null) }
     : selectedCellViewOverlay;
@@ -1116,6 +1266,14 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           cancelActiveTool();
           return;
         }
+        if (cellLassoMode) {
+          setCellLassoMode(false);
+          return;
+        }
+        if (cellSelection) {
+          setCellSelection(null);
+          return;
+        }
         mapEditorRef.current?.clearSelection();
         return;
       }
@@ -1151,6 +1309,10 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         if (key === "l" && !event.ctrlKey && !event.metaKey && !event.altKey) {
           event.preventDefault();
           mapEditorRef.current?.zoomToSelected();
+        }
+        if (key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey && workingMode === "exploration" && (project?.cells ?? []).some((c) => c.available)) {
+          event.preventDefault();
+          setCellLassoMode(!cellLassoMode);
         }
         return;
       }
@@ -1250,7 +1412,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         mapEditorRef.current?.removeFocusedOverlaps();
         return;
       }
-      if (isProfile && key === "h" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (key === "h" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }));
         return;
@@ -1260,19 +1422,18 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }));
         return;
       }
-      if (isProfile && key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
+      if (key === "r" && !event.ctrlKey && !event.metaKey && !event.altKey) {
         event.preventDefault();
         cancelActiveTool();
         setLassoMode(true);
         return;
       }
       if (
-        isProfile &&
         key === "s" &&
         !event.ctrlKey &&
         !event.metaKey &&
         !event.altKey &&
-        ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind))
+        selectedSplittableBoundary
       ) {
         event.preventDefault();
         cancelActiveTool();
@@ -1375,7 +1536,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     }
     window.addEventListener("keydown", handleShortcut);
     return () => window.removeEventListener("keydown", handleShortcut);
-  }, [workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, combineWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
+  }, [cellLassoMode, cellSelection, workingMode, activeGroupId, annotationMode, bulkSelectMode, documents, project, drawMode, emptyRegionType, expandToGapMode, fillEmptyRegionType, isProfile, lassoMode, combineWithMode, selections, annotationDocument, defaultCellType, historyRevision, polygonOperation, profileDocument, selection, splitNucleusMode, suggestedCellType, suggestionOptions.length, typeCommand, vertexMode]);
 
   function updateGeojson(groupId: string, geojson: FeatureCollection, diagnostics?: AnnotationDiagnostic[]): void {
     const existing = documentsRef.current;
@@ -1511,8 +1672,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       setExpandToGapMode(false);
     }
     if (next.length > 0) {
-      setActiveGroupId(next[next.length - 1].groupId);
-      if (!annotationMode) setDrawMode(null);
+      const groupId = next[next.length - 1].groupId;
+      setActiveGroupId(groupId);
+      // Drawing goes on after each new shape (which is selected when it is finished), as it
+      // does for cells; it ends where the selection moves to a group that cannot take it.
+      const spec = project?.groups.find((group) => group.group_id === groupId);
+      if (!annotationMode && drawMode && !(spec?.editable && spec.geometry_types.includes(drawMode))) setDrawMode(null);
     }
   }
 
@@ -1804,6 +1969,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     activeDocument.payload.origin !== "generated_initial"
   );
   const showingGeneratedInitial = activeDocument?.payload.origin === "generated_initial";
+  // Studio shows the inspector only for a selection (and a comparison); the profile layout
+  // keeps it in Annotate, where it holds the cell types.
+  const inspectorIdle = workingMode === "exploration"
+    ? !selection
+    : workingMode === "annotation" && !isProfile && selections.length === 0;
   const selectedEditablePolygon = Boolean(
     selection &&
     selectedDocument?.spec.editable &&
@@ -1811,8 +1981,11 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     ["Polygon", "MultiPolygon"].includes(selection.geometryType)
   );
   const selectedEditableNucleus = selectedEditablePolygon && selection?.properties.annotation_kind === "Nucleus";
-  const selectedSplittableBoundary = selectedEditablePolygon &&
-    ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind));
+  // In the profile's group cells and nuclei split; in any other group every polygon does.
+  const selectedSplittableBoundary = Boolean(selectedEditablePolygon && (
+    !isProfile || selection?.groupId !== profileDocument?.spec.group_id ||
+    ["Cell", "Nucleus"].includes(String(selection?.properties.annotation_kind))
+  ));
   const canCreateCellFromNucleus = Boolean(
     selectedEditableNucleus &&
     selection?.groupId === profileDocument?.spec.group_id &&
@@ -1937,13 +2110,13 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           }
       : {};
   const activeToolHint = splitNucleusMode
-    ? "Draw cut paths across the focused cell or nucleus; click for bends and double-click to finish each path, then apply the split with ✓."
+    ? `Draw cut paths across the focused ${isProfile ? "cell or nucleus" : "shape"}; click for bends and double-click to finish each path, then apply the split with ✓.`
     : expandToGapMode
       ? "Click an enclosed gap touching the focused cell to expand the cell into it."
     : combineWithMode
       ? `Click cells or standalone nuclei to ${combineWithMode === "union" ? "merge each into" : "cut each out of"} the focused cell; Esc when done.`
     : polygonOperation
-      ? isProfile && drawingPreferences.freehand
+      ? drawingPreferences.freehand
         ? `Press and trace the area to ${polygonOperation === "union" ? "add to" : polygonOperation === "difference" ? "cut out of" : "keep of"} the focused annotation; release to finish${polygonOperation === "union" ? ", holding Shift to eat into the shapes underneath" : ""}. Hold Space to pan.`
         : `Draw the polygon to ${polygonOperation === "difference" ? "subtract from" : polygonOperation} the focused annotation; double-click to finish${polygonOperation === "union" ? ", holding Shift to eat into the shapes underneath" : ""}.`
       : fillEmptyRegionType
@@ -1953,18 +2126,65 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
         : vertexMode
           ? "Click a shape to show its vertices; drag a vertex to move it with its neighbours inside the circle, drag an edge to add one, Alt-click a vertex to remove it."
           : lassoMode
-            ? "Draw around complete cells to select them together."
+            ? `Draw around complete ${isProfile ? "cells" : "shapes"} to select them together.`
             : bulkSelectMode
               ? "Click annotations or Cellpose proposals to build a multi-selection."
               : isProfile && drawMode && annotationMode
                 ? drawingPreferences.freehand
                   ? `Press and trace around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; release to finish, holding Shift to eat into the shapes underneath. Hold Space to pan.`
                   : `Click around the ${annotationMode === "empty" ? "empty region" : annotationMode === "type_region" ? "region" : annotationMode}; double-click the final point to finish, holding Shift to eat into the shapes underneath.`
-                : null;
+                : !isProfile && drawMode === "polygon" && drawingPreferences.freehand
+                  ? "Press and trace the outline; release to finish, holding Shift to cut into the shapes underneath. Hold Space to pan."
+                  : null;
   const touchScreen = window.matchMedia("(pointer: coarse)").matches;
   const toolHint = touchScreen && activeToolHint
     ? activeToolHint.replaceAll("double-click", "double-tap").replace(/\bClick\b/g, "Tap").replace(/\bclick\b/g, "tap")
     : activeToolHint;
+
+  /** Cells of a segmentation chosen on the map or in its embedding: in place of those chosen,
+   * added to them or taken out of them (none: no cells chosen). */
+  function chooseCells(layerId: string, cells: number[], how: "replace" | "add" | "remove"): void {
+    const spec = (project?.cells ?? []).find((c) => c.layer_id === layerId);
+    if (!spec) return;
+    setCellSelection((current) => {
+      const keep = how !== "replace" && current?.layerId === layerId;
+      const flags = keep ? current!.cells.slice() : new Uint8Array(spec.cells);
+      for (const n of cells) flags[n] = how === "remove" ? 0 : 1;
+      let count = 0;
+      for (let i = 0; i < flags.length; i++) count += flags[i];
+      return count ? { layerId, cells: flags, count } : null;
+    });
+  }
+
+  /** The cells' colours as the map gives them (by their types, faded when not chosen). */
+  function cellColors(layerId: string): Uint8Array | null {
+    const spec = (project?.cells ?? []).find((c) => c.layer_id === layerId);
+    const state = cellViewStates[layerId];
+    if (!spec || !state) return null;
+    const by = state.color_by;
+    const data = by ? cellTypes[`${layerId}/${by}`] ?? null : null;
+    const hidden = new Set(by ? state.hidden[by] ?? [] : []);
+    return paintCells(spec.cells, {
+      gene: state.gene ? cellGenes[`${layerId}/${state.gene}`] ?? null : null,
+      color: state.color,
+      types: by && data ? { data, colors: typeColors(spec, by, data, state), hidden: data.categories.map((c) => hidden.has(c)), noneColor: NO_TYPE_COLOR, noneHidden: hidden.has("") } : null,
+      selected: cellSelection?.layerId === layerId ? cellSelection.cells : null
+    });
+  }
+
+  /** Shows cells on the map: these, or those chosen. */
+  function locateCells(layerId: string, cells: number[] | null): void {
+    const centres = cellPoints[layerId];
+    if (!centres) return;
+    const list = cells ?? (cellSelection?.layerId === layerId ? [...cellSelection.cells.keys()].filter((i) => cellSelection.cells[i]) : []);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of list) {
+      const x = centres.x[n], y = centres.y[n];
+      if (Number.isNaN(x)) continue;
+      x0 = Math.min(x0, x); x1 = Math.max(x1, x); y0 = Math.min(y0, y); y1 = Math.max(y1, y);
+    }
+    if (x0 <= x1) mapEditorRef.current?.fitBox([x0, y0, x1, y1]);
+  }
 
   function cancelActiveTool(): void {
     setDrawMode(null);
@@ -2024,10 +2244,420 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
     setVertexMode(vertexMode === mode ? (mode === "delete" ? "edit" : null) : mode);
   }
 
+  // white behind a colour picture (H&E) that is the lowest layer shown, else dark; or as chosen
+  const shownBackdrop: Backdrop = backdrop ?? automaticBackdrop(project, layerStack.order, layerSettings);
+
+  // the layers panel: one list, top first, each layer drawn as its kind's control
+  const renderRasterStack = (stack: RasterStack): ReactNode => {
+              const activePlane = stack.planes.find((item) => item.z === rasterPlane);
+              const setting = activePlane
+                ? layerSettings[`raster:${activePlane.raster.raster_id}`]
+                : undefined;
+              return (
+                <LayerControl
+                  key={stack.id}
+                  label={stack.label}
+                  detail={activePlane?.raster.available ? `${activePlane.raster.level_count} pyramid levels` : "Unavailable"}
+                  color="#d49145"
+                  disabled={!activePlane?.raster.available}
+                  setting={{
+                    visible: stack.planes.some(
+                      (item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible
+                    ),
+                    opacity: setting?.opacity ?? stack.planes[0].raster.opacity
+                  }}
+                  onChange={(change) => updateRasterStack(stack, change)}
+                />
+              );
+  }
+
+  const layerLabel = (key: string): string => {
+    const [kind, ...rest] = key.split(":");
+    const id = rest.join(":");
+    if (kind === "rasterstack") return rasterPresentation.stacks.find((stack) => stack.id === id)?.label ?? id;
+    if (kind === "raster") {
+      const raster = project!.rasters.find((item) => item.raster_id === id);
+      return raster ? rasterDisplayLabel(raster) : id;
+    }
+    if (kind === "overlay") return project!.overlays.find((item) => item.overlay_id === id)?.label ?? id;
+    if (kind === "group") return project!.groups.find((item) => item.group_id === id)?.label ?? id;
+    if (kind === "transcripts") return (project!.transcripts ?? []).find((item) => item.layer_id === id)?.label ?? id;
+    if (kind === "cells") return (project!.cells ?? []).find((item) => item.layer_id === id)?.label ?? id;
+    const instance = expressionInstances.find((item) => item.layerId === id);
+    return instance ? expressionLayerLabel(instance) : id;
+  }
+
+  const expressionLayerLabel = (instance: ExpressionLayerInstance): string => {
+    if (!instance.added) return instance.expression.label;
+    return `${instance.expression.label} (${instance.layerId.split("~")[1]})`;
+  }
+
+  const addLayerOf = (expressionId: string): void => {
+    const { stack, layerId } = addExpressionLayer(layerStack, expressionId);
+    setLayerStack(stack);
+    updateLayer(`expression:${layerId}`, { visible: true });
+  }
+
+  const renderLayer = (key: string): ReactNode => {
+    const [kind, ...rest] = key.split(":");
+    const id = rest.join(":");
+    if (kind === "rasterstack") {
+      const stack = rasterPresentation.stacks.find((item) => item.id === id);
+      if (!stack) return null;
+      return (
+        <>
+          {renderRasterStack(stack)}
+          {rasterPresentation.planes.length > 0 && (
+              <div className="raster-plane-control">
+                <span>Z plane</span>
+                <button
+                  type="button"
+                  aria-label="Previous z plane"
+                  title="Previous z plane"
+                  onClick={() => {
+                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
+                    selectRasterPlane(
+                      rasterPresentation.planes[(index - 1 + rasterPresentation.planes.length) % rasterPresentation.planes.length],
+                      rasterPresentation.stacks
+                    );
+                  }}
+                >-</button>
+                <select
+                  className="pt-input"
+                  value={rasterPlane ?? rasterPresentation.planes[0]}
+                  aria-label="Raster z plane"
+                  onChange={(event) => selectRasterPlane(Number(event.target.value), rasterPresentation.stacks)}
+                >
+                  {rasterPresentation.planes.map((plane) => <option value={plane} key={plane}>z{plane}</option>)}
+                </select>
+                <button
+                  type="button"
+                  aria-label="Next z plane"
+                  title="Next z plane"
+                  onClick={() => {
+                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
+                    selectRasterPlane(
+                      rasterPresentation.planes[(index + 1) % rasterPresentation.planes.length],
+                      rasterPresentation.stacks
+                    );
+                  }}
+                >+</button>
+              </div>
+          )}
+        </>
+      );
+    }
+    if (kind === "raster") {
+      const layer = rasterPresentation.ordinary.find((item) => item.raster_id === id);
+      if (!layer) return null;
+      return (
+              <div key={layer.raster_id}>
+              <LayerControl
+                label={rasterDisplayLabel(layer)}
+                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : layer.channel_display?.length ? `${layer.channel_display.length} channels` : `${layer.level_count} pyramid levels` : "Unavailable"}
+                color="#d49145"
+                disabled={!layer.available}
+                setting={layerSettings[`raster:${layer.raster_id}`]}
+                onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
+              />
+              {layer.available && (layer.channel_display?.length ?? 0) > 0 && (
+                <RasterChannels
+                  raster={layer}
+                  state={rasterChannelStates[layer.raster_id]}
+                  onChange={(state) => setRasterChannelStates((states) => ({ ...states, [layer.raster_id]: state }))}
+                />
+              )}
+              {layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`raster:${layer.raster_id}`]} label={layer.label} onChange={range => setLayerDepth(`raster:${layer.raster_id}`, range)} />}
+              </div>
+      );
+    }
+    if (kind === "overlay") {
+      const layer = project!.overlays.find((item) => item.overlay_id === id);
+      if (!layer) return null;
+      return <div key={layer.overlay_id}>{workingMode !== "annotation" ? (
+              <ExploreTranscriptControl
+                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
+                key={layer.overlay_id}
+                overlay={layer}
+                setting={layerSettings[`overlay:${layer.overlay_id}`]}
+                viewState={overlayViewStates[layer.overlay_id]}
+                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+              />
+            ) : (
+              <OverlayControl
+                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
+                key={layer.overlay_id}
+                overlay={layer}
+                setting={layerSettings[`overlay:${layer.overlay_id}`]}
+                viewState={overlayViewStates[layer.overlay_id]}
+                annotationColorSpec={annotationColorSpec}
+                csrfToken={project.csrf_token}
+                pulsingGroupIds={new Set(
+                  pulsingTranscriptGroups
+                    .filter((item) => item.overlayId === layer.overlay_id)
+                    .map((item) => item.groupId)
+                )}
+                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
+                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
+                panelControl={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
+                  ? <PanelPicker sync={panelSync} />
+                  : undefined}
+                panelSummary={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
+                  ? <PanelSelect sync={panelSync} />
+                  : undefined}
+                storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
+                  ? `panel “${panelSync.activePanel.name}”`
+                  : undefined}
+                onPulse={(groupId) => {
+                  updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
+                  setPulsingTranscriptGroups((current) => current.some((item) =>
+                    item.overlayId === layer.overlay_id && item.groupId === groupId
+                  )
+                    ? current.filter((item) =>
+                        item.overlayId !== layer.overlay_id || item.groupId !== groupId
+                      )
+                    : [...current, { overlayId: layer.overlay_id, groupId }]
+                  );
+                }}
+              />
+            )}
+            </div>;
+    }
+    if (kind === "cells") {
+      const spec = (project!.cells ?? []).find((item) => item.layer_id === id);
+      const state = cellViewStates[id];
+      if (!spec || !state) return null;
+      return (
+        <CellsControl
+          key={spec.layer_id}
+          spec={spec}
+          setting={layerSettings[`cells:${spec.layer_id}`]}
+          viewState={state}
+          types={state.color_by ? cellTypes[`${spec.layer_id}/${state.color_by}`] ?? null : null}
+          onLayerChange={(change) => updateLayer(`cells:${spec.layer_id}`, change)}
+          onViewStateChange={(next) => setCellViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
+          embeddingOpen={embeddingOpen?.layerId === spec.layer_id}
+          chosen={cellSelection?.layerId === spec.layer_id ? cellSelection.count : 0}
+          onClearChosen={() => setCellSelection(null)}
+          gene={state.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] ?? null : null}
+          onEmbedding={spec.embeddings.length ? () => setEmbeddingOpen(embeddingOpen?.layerId === spec.layer_id ? null : { layerId: spec.layer_id, embeddingId: spec.embeddings[0].embedding_id }) : undefined}
+        />
+      );
+    }
+    if (kind === "transcripts") {
+      const spec = (project!.transcripts ?? []).find((item) => item.layer_id === id);
+      const state = transcriptViewStates[id];
+      if (!spec || !state) return null;
+      return (
+        <TranscriptsControl
+          key={spec.layer_id}
+          spec={spec}
+          setting={layerSettings[`transcripts:${spec.layer_id}`]}
+          viewState={state}
+          status={punctaStatus[spec.layer_id]}
+          onLayerChange={(change) => updateLayer(`transcripts:${spec.layer_id}`, change)}
+          onViewStateChange={(next) => setTranscriptViewStates((states) => ({ ...states, [spec.layer_id]: next }))}
+        />
+      );
+    }
+    if (kind === "expression") {
+      const instance = expressionInstances.find((item) => item.layerId === id);
+      if (!instance) return null;
+      return (
+        <ExpressionControl
+          key={instance.layerId}
+          expression={instance.expression}
+          label={expressionLayerLabel(instance)}
+          setting={layerSettings[`expression:${instance.layerId}`]}
+          viewState={expressionViewStates[instance.layerId]}
+          onLayerChange={(change) => updateLayer(`expression:${instance.layerId}`, change)}
+          onViewStateChange={(change) => updateExpression(instance.layerId, change)}
+          foldWhenHidden
+          otherColors={expressionInstances
+            .filter((item) => item.layerId !== instance.layerId)
+            .flatMap((item) => (expressionViewStates[item.layerId]?.genes ?? []).map((gene) => gene.color))}
+          onRemove={instance.added ? () => {
+            setLayerStack((stack) => removeLayer(stack, key));
+            setExpressionViewStates((states) => {
+              const next = { ...states };
+              delete next[instance.layerId];
+              return next;
+            });
+          } : undefined}
+        />
+      );
+    }
+    if (kind === "group") {
+      const spec = project!.groups.find((item) => item.group_id === id);
+      if (!spec || !(workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
+              ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
+              ? spec.group_id === comparisonReferenceId : spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId))) return null;
+              const document = documents.find((item) => item.spec.group_id === spec.group_id);
+              const loadState = groupLoads[spec.group_id];
+              const choices = cellTypeChoices(spec);
+              const active = spec.group_id === activeGroupId;
+              const incompleteIds = document ? incompleteFeatureIds(document) : [];
+              return (
+                <div className="vector-layer-entry" key={spec.group_id}>
+                  <LayerControl
+                    label={spec.label}
+                    detail={document
+                      ? `${document.payload.geojson.features.length} features · ${project.depth_axis ? "2D · " : ""}${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
+                      : loadState?.status === "loading" ? "Loading reference…"
+                        : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
+                    color={spec.color}
+                    active={active}
+                    setting={layerSettings[`group:${spec.group_id}`]}
+                    onActivate={() => {
+                      if (spec.group_id !== activeGroupId) {
+                        mapEditorRef.current?.clearSelection();
+                      }
+                      cancelActiveTool();
+                      setActiveGroupId(spec.group_id);
+                      void loadReferenceGroup(spec);
+                    }}
+                    onChange={(change) => updateLayer(`group:${spec.group_id}`, change)}
+                  />
+                  {spec.group_id === profileDocument?.spec.group_id && workingMode !== "comparison" && (
+                    <ProfileClassLegend rows={profileClassRows} view={profileClassView} onChange={setProfileClassView} />
+                  )}
+                  {loadState?.status === "error" && (
+                    <div className="operation-error" role="alert">
+                      <span>{loadState.error}</span>
+                      <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
+                    </div>
+                  )}
+                  {spec.group_id === zoneGroupId && (
+                    <div className="cell-type-legend zone-legend" aria-label="Zone colours and panels">
+                      {zoneVocabulary.map((zone) => (
+                        <span key={zone}>
+                          <i style={{ backgroundColor: zoneColor(zoneVocabulary, zone) }} />
+                          {zone} · {panelSync.zonePanels[zone]?.name ?? "panel outside zones"}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                  {active && choices.length > 0 && !isProfile && (
+                    <div className="cell-type-legend" aria-label="Cell type colours">
+                      {choices.map((choice, index) => (
+                        <span key={choice}>
+                          <i style={{ backgroundColor: cellTypeColor(spec, choice) }} />
+                          {cellTypeShortcut(index) && <kbd>{cellTypeShortcut(index)}</kbd>}
+                          {choice}
+                        </span>
+                      ))}
+                      <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
+                      {emptyRegionTypes.length > 0 && <span><i style={{ backgroundColor: "#6f6f6f" }} />Empty</span>}
+                      <span><i style={{ backgroundColor: spec.color }} />Not assigned</span>
+                      {document && incompleteIds.length > 0 && (
+                        <button
+                          type="button"
+                          className="next-incomplete"
+                          onClick={() => selectNextIncomplete(document)}
+                        >
+                          Next incomplete ({incompleteIds.length})
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+    }
+    return null;
+  }
+
+
+  // The cell and nucleus profile's tools, as Studio's dock shows them: a kind of tool a button
+  // (the one in use, or the one chosen last; its arrow lists them all), and the tool help.
+  const allIdle = !drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode &&
+    !fillEmptyRegionType && !expandToGapMode && !combineWithMode && !vertexMode;
+  const focusedShape = Boolean(selection?.feature.geometry && ["Polygon", "MultiPolygon"].includes(selection.feature.geometry.type));
+  const profileTools: Record<"select" | "draw" | "cells" | "combine" | "shape" | "edit", ToolChoiceItem[]> = !isProfile ? {
+    select: [], draw: [], cells: [], combine: [], shape: [], edit: []
+  } : {
+    select: [
+      { key: "single", icon: "select", label: "Single", shortcut: "V", help: "Select and edit one biological unit", active: allIdle, onClick: cancelActiveTool },
+      { key: "multiple", icon: "bulk", label: "Multiple", help: "Select multiple cells, nuclei, empty regions, or Cellpose proposals", active: bulkSelectMode,
+        onClick: () => { const on = !bulkSelectMode; cancelActiveTool(); setBulkSelectMode(on); } },
+      { key: "lasso", icon: "lasso", label: "Lasso", shortcut: "R", help: "Freehand-select fully contained cells", active: lassoMode,
+        onClick: () => { const on = !lassoMode; cancelActiveTool(); setLassoMode(on); } }
+    ],
+    draw: [
+      { key: "cell", icon: "cell", label: "Cell", shortcut: "C", help: "Draw a new cell polygon", active: annotationMode === "cell", disabled: !canEditProfile,
+        onClick: () => activateAnnotationMode("cell", false) },
+      { key: "nucleus", icon: "nucleus", label: "Nucleus", shortcut: "N", help: "Draw a new nucleus polygon", active: annotationMode === "nucleus", disabled: !canEditProfile,
+        onClick: () => activateAnnotationMode("nucleus", false) },
+      ...(emptyRegionTypes.length > 0 ? [{ key: "empty", icon: "empty" as const, label: "Empty", shortcut: "E", help: "Draw a new empty-region polygon",
+        active: annotationMode === "empty", disabled: !canEditProfile, onClick: () => activateAnnotationMode("empty", false) }] : []),
+      ...(zoneDocument ? [{ key: "zone", icon: "zone" as const, label: "Zone", help: "Draw a histological zone, then choose which zone it is in the inspector",
+        active: Boolean(drawMode === "polygon" && !annotationMode && activeGroupId === zoneGroupId),
+        disabled: !zoneDocument.spec.editable || zoneDocument.status === "conflict",
+        onClick: () => {
+          cancelActiveTool();
+          mapEditorRef.current?.clearSelection();
+          setActiveGroupId(zoneDocument.spec.group_id);
+          setDrawMode("polygon");
+          updateLayer(`group:${zoneDocument.spec.group_id}`, { visible: true });
+        } }] : []),
+      ...(supportsTypeRegions ? [{ key: "region", icon: "region" as const, label: "Region", help: "Draw a typed area without asserting individual cell boundaries",
+        active: annotationMode === "type_region", disabled: !canEditProfile, onClick: () => activateAnnotationMode("type_region", false) }] : [])
+    ],
+    cells: [
+      { key: "from-nucleus", icon: "from-nucleus", label: "From nucleus", help: "Select one standalone nucleus to create and pair a cell with the same boundary",
+        disabled: !canCreateCellFromNucleus, onClick: () => { cancelActiveTool(); mapEditorRef.current?.createCellFromFocusedNucleus(); } },
+      { key: "include", icon: "include", label: "Include", help: "Expand one selected cell to include its linked or separately selected nuclei",
+        disabled: !canIncludeSelectedNuclei, onClick: () => { cancelActiveTool(); mapEditorRef.current?.includeSelectedNuclei(); } },
+      { key: "grow", icon: "expand", label: "Grow", help: "Select one cell to grow it outward by 5 pixels without crossing cells or empty regions",
+        disabled: !canExpandFocusedCell, onClick: () => { cancelActiveTool(); mapEditorRef.current?.expandFocusedCell(); } },
+      { key: "fill", icon: "grow-to", label: "Fill", help: "Select one cell, activate this tool, then click an enclosed gap touching it",
+        active: expandToGapMode, disabled: !canExpandFocusedCell, onClick: () => { const on = !expandToGapMode; cancelActiveTool(); setExpandToGapMode(on); } }
+    ],
+    combine: [
+      { key: "union", icon: "union", label: "Union", shortcut: "U", help: "With several cells or standalone nuclei selected, merge them into the focused (or first selected) cell; with one cell selected, click others to merge each into it. The cell keeps its identity and type and takes over their nuclei",
+        active: combineWithMode === "union", disabled: !combineWithMode && !canCombineSelectedCells && !canCombineWith, onClick: () => combineCells("union") },
+      { key: "subtract", icon: "subtract", label: "Subtract", shortcut: "Shift+U", help: "With several cells or standalone nuclei selected, cut them out of the focused (or first selected) cell; with one cell selected, click others to cut each out of it",
+        active: combineWithMode === "difference", disabled: !combineWithMode && !canCombineSelectedCells && !canCombineWith, onClick: () => combineCells("difference") },
+      { key: "add", icon: "add", label: "Add", shortcut: "D", help: "Select one editable polygon, then draw an area to add to it",
+        active: polygonOperation === "union", disabled: !selectedEditablePolygon, onClick: () => toggleProfilePolygonOperation("union") },
+      { key: "cut", icon: "cut", label: "Cut", shortcut: "Shift+D", help: "Select one editable polygon, then draw an area to cut out of it",
+        active: polygonOperation === "difference", disabled: !selectedEditablePolygon, onClick: () => toggleProfilePolygonOperation("difference") },
+      { key: "intersect", icon: "intersect", label: "Intersect", shortcut: "I", help: "Select one editable polygon, then draw an area whose overlap should be kept",
+        active: polygonOperation === "intersection", disabled: !selectedEditablePolygon, onClick: () => toggleProfilePolygonOperation("intersection") }
+    ],
+    shape: [
+      ...(emptyRegionTypes.length > 0 ? [{ key: "fill-gap", icon: "fill" as const, label: "Fill gap", shortcut: "F", help: "Click a completely enclosed gap to create an empty region",
+        active: Boolean(fillEmptyRegionType), disabled: !canEditProfile || !emptyRegionType,
+        onClick: () => { cancelActiveTool(); setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType); } }] : []),
+      { key: "trim", icon: "trim", label: "Trim", shortcut: "X", help: "Select one cell, nucleus, empty region, or type region to trim overlaps with other editable boundaries (an empty or type region also gives way to type regions); a nucleus, or a cell's own nuclei, is also cut back to lie inside its cell",
+        disabled: !canRemoveFocusedOverlaps, onClick: () => { cancelActiveTool(); mapEditorRef.current?.removeFocusedOverlaps(); } },
+      { key: "split", icon: "split", label: "Split", shortcut: "S", help: "Select one cell or nucleus, then draw staged cut paths",
+        active: splitNucleusMode, disabled: !selectedSplittableBoundary, onClick: () => { const on = !splitNucleusMode; cancelActiveTool(); setSplitNucleusMode(on); } },
+      { key: "by-cells", icon: "by-cells", label: "By cells", help: "Select one nucleus that lies across several cells; cut it along the cell boundaries so each cell gets its own piece as its nucleus",
+        disabled: !(canEditProfile && selectedEditableNucleus && selection?.groupId === profileDocument?.spec.group_id),
+        onClick: () => { cancelActiveTool(); mapEditorRef.current?.splitFocusedNucleusByCells(); } },
+      { key: "vertices", icon: "vertices", label: "Vertices", shortcut: "M", help: "Move, add, or remove the vertices of the selected shape",
+        active: vertexMode === "edit", onClick: () => toggleVertexMode("edit") },
+      { key: "delete-vertex", icon: "vertex", label: "Delete vertex", help: "Select one editable polygon, then click a vertex to remove it",
+        active: vertexMode === "delete", disabled: !selectedEditablePolygon, onClick: () => toggleVertexMode("delete") }
+    ],
+    edit: [
+      { key: "undo", icon: "undo", label: "Undo", shortcut: "Ctrl+Z", help: "Undo the last edit (Command+Z on a Mac)", disabled: !canUndo, onClick: () => moveThroughHistory("undo") },
+      { key: "redo", icon: "redo", label: "Redo", shortcut: "Ctrl+Shift+Z", help: "Redo the last undone edit (Command+Shift+Z on a Mac)", disabled: !canRedo, onClick: () => moveThroughHistory("redo") },
+      { key: "locate", icon: "focus", label: "Locate", shortcut: "L", help: "Zoom to the selection", disabled: selections.length === 0, onClick: () => mapEditorRef.current?.zoomToSelected() },
+      { key: "genes", icon: "genes", label: "Top genes", shortcut: "G", help: "List the genes most enriched in the selected shape",
+        disabled: !(focusedShape && transcriptOverlay?.transcript_enrichment_url), onClick: () => setCellGenesOpen(true) },
+      { key: "delete", icon: "delete", label: `Delete${editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}`, shortcut: "Delete",
+        help: "Delete the selected biological units or empty regions (Backspace also works)", tone: "danger", disabled: editableSelectionCount === 0,
+        onClick: () => { cancelActiveTool(); mapEditorRef.current?.deleteSelected(); } }
+    ]
+  };
+
   return (
-    <main className={`workbench ${isProfile ? "profile-workbench" : ""} ${workingMode}-workbench`}>
+    <main className={`workbench studio${isProfile ? " cell-nucleus" : ""} ${workingMode}-workbench${shownBackdrop === "light" ? " light-backdrop" : ""}${embeddingOpen ? " embedding-open" : ""}`}>
       <header className={`workbench-header${headerOpen ? " is-open" : ""}`}>
         <a className="compact-brand" href={`${basePath}/annotations/`} aria-label="Back to Bruegel projects">
+          <i className="bi bi-hexagon-half" aria-hidden="true" />
           <span>Bruegel</span>
         </a>
         <div className="project-title">
@@ -2038,16 +2668,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           {returnHref && <a href={returnHref}>Back to result</a>}
           {workingMode !== "comparison" && comparisonGroupId && (
             <Button onClick={() => changeWorkingMode("comparison")}>Compare candidate</Button>
-          )}
-          {workingMode === "annotation" && profileDocument && (
-            <Button onClick={() => setAssistanceOpen(true)}>Check annotations</Button>
-          )}
-          {transcriptOverlay && (
-            <Button
-              disabled={!canAnalyzeTranscripts}
-              title="Compare transcripts in the focused annotation with another spatial reference"
-              onClick={() => setEnrichmentOpen(true)}
-            >DE / enrichment</Button>
           )}
           <SaveIndicator documents={documents} />
           <RestartButton
@@ -2064,14 +2684,25 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           onClick={() => setHeaderOpen(!headerOpen)}
         >{headerOpen ? "✕" : "⋯"}</button>
         <div className="workbench-mode-controls">
-          <label>Mode
-            <select aria-label="Working mode" value={workingMode} onChange={(event) => changeWorkingMode(event.target.value as WorkingMode)}>
-              <option value="annotation">Annotation</option>
-              <option value="exploration">Exploration</option>
-              <option value="comparison">Comparison</option>
-            </select>
-          </label>
-          {workingMode !== "comparison" && <label>View
+          <div className="mode-switch" role="group" aria-label="Working mode">
+            {([
+              ["exploration", "Explore", "eye", "Look around: read-only, search genes and inspect features"],
+              ["annotation", "Annotate", "vector-pen", "Draw and edit annotations"],
+              ["comparison", "Compare", "layout-split", "Compare an imported candidate with the reference"]
+            ] as Array<[WorkingMode, string, string, string]>)
+              .filter(([mode]) => mode !== "comparison" || workingMode === "comparison" || project.groups.some((group) => group.comparison_url))
+              .map(([mode, label, icon, help]) => (
+                <button
+                  key={mode}
+                  type="button"
+                  title={help}
+                  aria-pressed={workingMode === mode}
+                  className={workingMode === mode ? "active" : ""}
+                  onClick={() => changeWorkingMode(mode)}
+                ><i className={`bi bi-${icon}`} aria-hidden="true" />{label}</button>
+              ))}
+          </div>
+          {workingMode !== "comparison" && segmentationGroupId && (cellViewUseful || displayView === "segmentation") && <label>View
             <select aria-label="Display view" value={displayView} onChange={(event) => changeDisplayView(event.target.value as DisplayView)}>
               <option value="standard">Standard</option>
               <option value="segmentation" disabled={!segmentationGroupId}>Segmentation</option>
@@ -2168,348 +2799,48 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
       )}
 
       <div className={`workbench-grid ${tableOpen ? "table-open" : "table-closed"} mobile-panel-${mobilePanel ?? "none"}`}>
-        <aside className="layers-panel panel">
+        <aside className={`layers-panel panel${foldedPanels.layers ? " is-collapsed" : ""}`}>
           <PanelHeader
             title="Layers"
-            meta={
-              <Badge>
-                {rasterPresentation.ordinary.length + rasterPresentation.stacks.length +
-                  project.overlays.length + project.expressions.length + project.groups.length}
-              </Badge>
-            }
+            meta={<AddLayerMenu expressions={project.expressions} onAdd={addLayerOf} />}
+            collapse={{ collapsed: Boolean(foldedPanels.layers), onToggle: () => foldPanel("layers") }}
           />
-          <LayerSection
-            title="Raster evidence"
-            meta={`${rasterPresentation.stacks.filter((stack) => stack.planes.some((item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible)).length +
-              rasterPresentation.ordinary.filter((layer) => layerSettings[`raster:${layer.raster_id}`]?.visible).length} of ${rasterPresentation.stacks.length + rasterPresentation.ordinary.length} shown`}
-          >
-            {rasterPresentation.stacks.map((stack) => {
-              const activePlane = stack.planes.find((item) => item.z === rasterPlane);
-              const setting = activePlane
-                ? layerSettings[`raster:${activePlane.raster.raster_id}`]
-                : undefined;
-              return (
-                <LayerControl
-                  key={stack.id}
-                  label={stack.label}
-                  detail={activePlane?.raster.available ? `${activePlane.raster.level_count} pyramid levels` : "Unavailable"}
-                  color="#d49145"
-                  disabled={!activePlane?.raster.available}
-                  setting={{
-                    visible: stack.planes.some(
-                      (item) => layerSettings[`raster:${item.raster.raster_id}`]?.visible
-                    ),
-                    opacity: setting?.opacity ?? stack.planes[0].raster.opacity
-                  }}
-                  onChange={(change) => updateRasterStack(stack, change)}
-                />
-              );
-            })}
-            {rasterPresentation.stacks.length > 0 && rasterPresentation.planes.length > 0 && (
-              <div className="raster-plane-control">
-                <span>Z plane</span>
-                <button
-                  type="button"
-                  aria-label="Previous z plane"
-                  title="Previous z plane"
-                  onClick={() => {
-                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
-                    selectRasterPlane(
-                      rasterPresentation.planes[(index - 1 + rasterPresentation.planes.length) % rasterPresentation.planes.length],
-                      rasterPresentation.stacks
-                    );
-                  }}
-                >-</button>
-                <select
-                  className="pt-input"
-                  value={rasterPlane ?? rasterPresentation.planes[0]}
-                  aria-label="Raster z plane"
-                  onChange={(event) => selectRasterPlane(Number(event.target.value), rasterPresentation.stacks)}
-                >
-                  {rasterPresentation.planes.map((plane) => <option value={plane} key={plane}>z{plane}</option>)}
-                </select>
-                <button
-                  type="button"
-                  aria-label="Next z plane"
-                  title="Next z plane"
-                  onClick={() => {
-                    const index = rasterPresentation.planes.indexOf(rasterPlane ?? rasterPresentation.planes[0]);
-                    selectRasterPlane(
-                      rasterPresentation.planes[(index + 1) % rasterPresentation.planes.length],
-                      rasterPresentation.stacks
-                    );
-                  }}
-                >+</button>
-              </div>
-            )}
-            {rasterPresentation.ordinary.map((layer) => (
-              <div key={layer.raster_id}>
-              <LayerControl
-                label={rasterDisplayLabel(layer)}
-                detail={layer.available ? layer.depth ? "Mean projection" : project.depth_axis ? "2D · all depths" : `${layer.level_count} pyramid levels` : "Unavailable"}
-                color="#d49145"
-                disabled={!layer.available}
-                setting={layerSettings[`raster:${layer.raster_id}`]}
-                onChange={(change) => updateLayer(`raster:${layer.raster_id}`, change)}
-              />
-              {layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`raster:${layer.raster_id}`]} label={layer.label} onChange={range => setLayerDepth(`raster:${layer.raster_id}`, range)} />}
-              </div>
-            ))}
-          </LayerSection>
-          <LayerSection title="Point overlays">
-            {project.overlays.map((layer) => <div key={layer.overlay_id}>{workingMode !== "annotation" ? (
-              <ExploreTranscriptControl
-                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
-                key={layer.overlay_id}
-                overlay={layer}
-                setting={layerSettings[`overlay:${layer.overlay_id}`]}
-                viewState={overlayViewStates[layer.overlay_id]}
-                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
-                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
-              />
-            ) : (
-              <OverlayControl
-                depthControl={layer.depth && project.depth_axis && depthPreferences && <LayerDepthControl axis={project.depth_axis} shared={depthPreferences.shared} override={depthPreferences.overrides[`overlay:${layer.overlay_id}`]} label={layer.label} onChange={range => setLayerDepth(`overlay:${layer.overlay_id}`, range)} />}
-                key={layer.overlay_id}
-                overlay={layer}
-                setting={layerSettings[`overlay:${layer.overlay_id}`]}
-                viewState={overlayViewStates[layer.overlay_id]}
-                annotationColorSpec={annotationColorSpec}
-                csrfToken={project.csrf_token}
-                pulsingGroupIds={new Set(
-                  pulsingTranscriptGroups
-                    .filter((item) => item.overlayId === layer.overlay_id)
-                    .map((item) => item.groupId)
-                )}
-                onLayerChange={(change) => updateLayer(`overlay:${layer.overlay_id}`, change)}
-                onViewStateChange={(change) => updateOverlay(layer.overlay_id, change)}
-                panelControl={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
-                  ? <PanelPicker sync={panelSync} />
-                  : undefined}
-                panelSummary={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id
-                  ? <PanelSelect sync={panelSync} />
-                  : undefined}
-                storageLabel={workingMode === "annotation" && layer.overlay_id === panelOverlay?.overlay_id && panelSync.activePanel
-                  ? `panel “${panelSync.activePanel.name}”`
-                  : undefined}
-                onPulse={(groupId) => {
-                  updateLayer(`overlay:${layer.overlay_id}`, { visible: true });
-                  setPulsingTranscriptGroups((current) => current.some((item) =>
-                    item.overlayId === layer.overlay_id && item.groupId === groupId
-                  )
-                    ? current.filter((item) =>
-                        item.overlayId !== layer.overlay_id || item.groupId !== groupId
-                      )
-                    : [...current, { overlayId: layer.overlay_id, groupId }]
-                  );
-                }}
-              />
-            )}
-            </div>)}
-          </LayerSection>
-          {project.expressions.length > 0 && <LayerSection title="Gene expression">
-            {project.expressions.map((expression) => (
-              <ExpressionControl
-                key={expression.expression_id}
-                expression={expression}
-                setting={layerSettings[`expression:${expression.expression_id}`]}
-                viewState={expressionViewStates[expression.expression_id]}
-                onLayerChange={(change) => updateLayer(`expression:${expression.expression_id}`, change)}
-                onViewStateChange={(change) => updateExpression(expression.expression_id, change)}
-              />
-            ))}
-          </LayerSection>}
-          <LayerSection title="Vector groups">
-            {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
-            {project.groups.filter((spec) => workingMode !== "comparison" || (comparisonView === "type_agreement" ? false : comparisonView === "predicted_types"
-              ? spec.group_id === comparisonGroupId : comparisonView === "manual_types"
-              ? spec.group_id === comparisonReferenceId : spec.group_id === comparisonGroupId || spec.group_id === comparisonReferenceId)).map((spec) => {
-              const document = documents.find((item) => item.spec.group_id === spec.group_id);
-              const loadState = groupLoads[spec.group_id];
-              const choices = cellTypeChoices(spec);
-              const active = spec.group_id === activeGroupId;
-              const incompleteIds = document ? incompleteFeatureIds(document) : [];
-              return (
-                <div className="vector-layer-entry" key={spec.group_id}>
-                  <LayerControl
-                    label={spec.label}
-                    detail={document
-                      ? `${document.payload.geojson.features.length} features · ${project.depth_axis ? "2D · " : ""}${workingMode === "comparison" ? "read-only comparison" : spec.editable ? "editable" : "reference"}${incompleteIds.length > 0 ? ` · ${incompleteIds.length} incomplete` : ""}`
-                      : loadState?.status === "loading" ? "Loading reference…"
-                        : loadState?.status === "error" ? "Could not load reference" : "Reference · loads on demand"}
-                    color={spec.color}
-                    active={active}
-                    setting={layerSettings[`group:${spec.group_id}`]}
-                    onActivate={() => {
-                      if (spec.group_id !== activeGroupId) {
-                        mapEditorRef.current?.clearSelection();
-                      }
-                      cancelActiveTool();
-                      setActiveGroupId(spec.group_id);
-                      void loadReferenceGroup(spec);
-                    }}
-                    onChange={(change) => updateLayer(`group:${spec.group_id}`, change)}
-                  />
-                  {spec.group_id === profileDocument?.spec.group_id && workingMode !== "comparison" && (
-                    <ProfileClassLegend rows={profileClassRows} view={profileClassView} onChange={setProfileClassView} />
-                  )}
-                  {loadState?.status === "error" && (
-                    <div className="operation-error" role="alert">
-                      <span>{loadState.error}</span>
-                      <Button onClick={() => void loadReferenceGroup(spec)}>Retry loading {spec.label}</Button>
-                    </div>
-                  )}
-                  {spec.group_id === zoneGroupId && (
-                    <div className="cell-type-legend zone-legend" aria-label="Zone colours and panels">
-                      {zoneVocabulary.map((zone) => (
-                        <span key={zone}>
-                          <i style={{ backgroundColor: zoneColor(zoneVocabulary, zone) }} />
-                          {zone} · {panelSync.zonePanels[zone]?.name ?? "panel outside zones"}
-                        </span>
-                      ))}
-                    </div>
-                  )}
-                  {active && choices.length > 0 && !isProfile && (
-                    <div className="cell-type-legend" aria-label="Cell type colours">
-                      {choices.map((choice, index) => (
-                        <span key={choice}>
-                          <i style={{ backgroundColor: cellTypeColor(spec, choice) }} />
-                          {cellTypeShortcut(index) && <kbd>{cellTypeShortcut(index)}</kbd>}
-                          {choice}
-                        </span>
-                      ))}
-                      <span><i style={{ backgroundColor: "#f7e35f" }} />Nucleus</span>
-                      {emptyRegionTypes.length > 0 && <span><i style={{ backgroundColor: "#6f6f6f" }} />Empty</span>}
-                      <span><i style={{ backgroundColor: spec.color }} />Not assigned</span>
-                      {document && incompleteIds.length > 0 && (
-                        <button
-                          type="button"
-                          className="next-incomplete"
-                          onClick={() => selectNextIncomplete(document)}
-                        >
-                          Next incomplete ({incompleteIds.length})
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              );
-            })}
-          </LayerSection>
-          <details className="project-note">
-            <summary>Coordinate contract</summary>
-            <p>{project.coordinate_system}</p>
-            <code>{project.width.toLocaleString()} × {project.height.toLocaleString()} px</code>
-          </details>
+          {comparisonView === "type_agreement" && workingMode === "comparison" && <p>Showing derived type-agreement regions. Use Show to return to individual polygons.</p>}
+          <LayerList
+            order={layerStack.order}
+            labelOf={layerLabel}
+            render={renderLayer}
+            onMove={(key, to) => setLayerStack((stack) => moveLayer(stack, key, to))}
+          />
         </aside>
 
         <section className="map-column">
           <div className="map-toolbar" aria-label={workingMode === "annotation" ? "Drawing tools" : "Exploration tools"}>
             {workingMode !== "annotation" ? (
               <div className="tool-group">
-                <span className="mode-description">Inspect and navigate</span>
-                <Button active={!bulkSelectMode} onClick={() => setBulkSelectMode(false)}>Single</Button>
-                <Button active={bulkSelectMode} onClick={() => setBulkSelectMode(!bulkSelectMode)}>Multiple</Button>
-                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate</Button>
+                <ToolChoice label="Select" tools={[
+                  { key: "single", icon: "select", label: "Single", help: "Select one feature at a time", active: !bulkSelectMode, onClick: () => setBulkSelectMode(false) },
+                  { key: "multiple", icon: "bulk", label: "Multiple", help: "Select several features by tapping them", active: bulkSelectMode, onClick: () => setBulkSelectMode(!bulkSelectMode) }
+                ]} />
+                <ToolButton icon="focus" label="Locate" shortcut="L" help="Zoom to the selection" disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()} />
+                {(project.cells ?? []).some((c) => c.available) && (
+                  <ToolButton
+                    icon="lasso"
+                    label="Choose cells"
+                    shortcut="R"
+                    help="Draw around cells to choose them, here and in their embedding (Shift: add to those chosen; Alt: take them out); a click chooses one"
+                    active={cellLassoMode}
+                    aria-pressed={cellLassoMode}
+                    onClick={() => setCellLassoMode(!cellLassoMode)}
+                  />
+                )}
               </div>
             ) : isProfile ? (
-              <div className="tool-group profile-tools" ref={profileToolsRef}>
-                <div className="profile-tool-cluster" aria-label="Selection tools">
-                  <span className="profile-tool-label">Select</span>
-                  <div className="profile-tool-actions">
-                    <ToolButton
-                      icon="select"
-                      label="Single"
-                      shortcut="V"
-                      help="Select and edit one biological unit"
-                      active={!drawMode && !lassoMode && !bulkSelectMode && !polygonOperation && !splitNucleusMode && !fillEmptyRegionType && !expandToGapMode && !combineWithMode && !vertexMode}
-                      onClick={() => {
-                        cancelActiveTool();
-                      }}
-                    />
-                    <ToolButton
-                      icon="bulk"
-                      label="Multiple"
-                      help="Select multiple cells, nuclei, empty regions, or Cellpose proposals"
-                      active={bulkSelectMode}
-                      aria-pressed={bulkSelectMode}
-                      onClick={() => {
-                        cancelActiveTool();
-                        setBulkSelectMode(!bulkSelectMode);
-                      }}
-                    />
-                    <ToolButton
-                      icon="lasso"
-                      label="Lasso"
-                      shortcut="R"
-                      help="Freehand-select fully contained cells"
-                      active={lassoMode}
-                      onClick={() => {
-                        cancelActiveTool();
-                        setLassoMode(!lassoMode);
-                      }}
-                    />
-                  </div>
-                </div>
-
-                <div className="profile-tool-cluster" aria-label="Drawing tools">
-                  <span className="profile-tool-label">Draw</span>
-                  <div className="profile-tool-actions">
-                    <ToolButton
-                      icon="cell"
-                      label="Cell"
-                      shortcut="C"
-                      help="Draw a new cell polygon"
-                      active={annotationMode === "cell"}
-                      disabled={!canEditProfile}
-                      onClick={() => activateAnnotationMode("cell", false)}
-                    />
-                    <ToolButton
-                      icon="nucleus"
-                      label="Nucleus"
-                      shortcut="N"
-                      help="Draw a new nucleus polygon"
-                      active={annotationMode === "nucleus"}
-                      disabled={!canEditProfile}
-                      onClick={() => activateAnnotationMode("nucleus", false)}
-                    />
-                    {emptyRegionTypes.length > 0 && (
-                      <ToolButton
-                        icon="empty"
-                        label="Empty"
-                        shortcut="E"
-                        help="Draw a new empty-region polygon"
-                        active={annotationMode === "empty"}
-                        disabled={!canEditProfile}
-                        onClick={() => activateAnnotationMode("empty", false)}
-                      />
-                    )}
-                    {zoneDocument && (
-                      <ToolButton
-                        icon="zone"
-                        label="Zone"
-                        help="Draw a histological zone, then choose which zone it is in the inspector"
-                        active={Boolean(drawMode === "polygon" && !annotationMode && activeGroupId === zoneGroupId)}
-                        disabled={!zoneDocument.spec.editable || zoneDocument.status === "conflict"}
-                        onClick={() => {
-                          cancelActiveTool();
-                          mapEditorRef.current?.clearSelection();
-                          setActiveGroupId(zoneDocument.spec.group_id);
-                          setDrawMode("polygon");
-                          updateLayer(`group:${zoneDocument.spec.group_id}`, { visible: true });
-                        }}
-                      />
-                    )}
-                    {supportsTypeRegions && (
-                      <ToolButton
-                        icon="region"
-                        label="Region"
-                        help="Draw a typed area without asserting individual cell boundaries"
-                        active={annotationMode === "type_region"}
-                        disabled={!canEditProfile}
-                        onClick={() => activateAnnotationMode("type_region", false)}
-                      />
-                    )}
+              <>
+                <div className="tool-group">
+                  <ToolChoice label="Select" tools={profileTools.select} />
+                  <ToolChoice label="Draw" tools={profileTools.draw} />
+                  <span className="tool-choice">
                     <ToolButton
                       icon="freehand"
                       label="Freehand"
@@ -2519,427 +2850,220 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                       aria-pressed={drawingPreferences.freehand}
                       onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
                     />
-                    <ToolButton
-                      icon="autoinclude"
-                      label="Auto-include"
-                      help={`Grow each new or grown cell over nuclei lying at least ${Math.round(drawingPreferences.includeShare * 100)}% inside it, and grow a cell over a new nucleus lying that far inside it`}
-                      active={drawingPreferences.autoInclude}
-                      aria-pressed={drawingPreferences.autoInclude}
-                      onClick={() => setDrawingPreferences((current) => ({ ...current, autoInclude: !current.autoInclude }))}
-                    />
-                    <ToolButton
-                      icon="autotrim"
-                      label="Auto-trim"
-                      shortcut="A"
-                      help="Cut each new outline back where it overlaps existing cells, nuclei or empty regions; hold Shift as you finish an outline to have it eat into them instead"
-                      active={drawingPreferences.autoTrim}
-                      aria-pressed={drawingPreferences.autoTrim}
-                      onClick={() => setDrawingPreferences((current) => ({ ...current, autoTrim: !current.autoTrim }))}
-                    />
-                  </div>
+                    <MenuButton
+                      className="tool-choice-more"
+                      label="Drawing: what a new outline does to the others, and how traced outlines are cleaned up"
+                      panel={<ProfileDrawingOptions drawing={drawingPreferences} onDrawing={setDrawingPreferences} />}
+                    ><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 5.5 4 3l2.5 2.5" /></svg></MenuButton>
+                  </span>
                 </div>
-
-                <div className="profile-tool-cluster" aria-label="Cell tools">
-                  <span className="profile-tool-label">Cells</span>
-                  <div className="profile-tool-actions">
-                    <ToolButton
-                      icon="from-nucleus"
-                      label="From nucleus"
-                      help="Select one standalone nucleus to create and pair a cell with the same boundary"
-                      disabled={!canCreateCellFromNucleus}
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.createCellFromFocusedNucleus();
-                      }}
-                    />
-                    <ToolButton
-                      icon="include"
-                      label="Include"
-                      help="Expand one selected cell to include its linked or separately selected nuclei"
-                      disabled={!canIncludeSelectedNuclei}
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.includeSelectedNuclei();
-                      }}
-                    />
-                    <ToolButton
-                      icon="expand"
-                      label="Grow"
-                      help="Select one cell to grow it outward by 5 pixels without crossing cells or empty regions"
-                      disabled={!canExpandFocusedCell}
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.expandFocusedCell();
-                      }}
-                    />
-                    <ToolButton
-                      icon="grow-to"
-                      label="Fill"
-                      help="Select one cell, activate this tool, then click an enclosed gap touching it"
-                      active={expandToGapMode}
-                      disabled={!canExpandFocusedCell}
-                      onClick={() => {
-                        cancelActiveTool();
-                        setExpandToGapMode(!expandToGapMode);
-                      }}
-                    />
-                  </div>
+                <div className="tool-group">
+                  <ToolChoice label="Cells" tools={profileTools.cells} />
+                  <ToolChoice label="Combine" tools={profileTools.combine} />
+                  <ToolChoice label="Shape" tools={profileTools.shape} />
                 </div>
-
-                <div className="profile-tool-cluster" aria-label="Combine tools">
-                  <span className="profile-tool-label">Combine</span>
-                  <div className="profile-tool-actions">
-                    <ToolButton
-                      icon="union"
-                      label="Union"
-                      shortcut="U"
-                      help="With several cells or standalone nuclei selected, merge them into the focused (or first selected) cell; with one cell selected, click others to merge each into it. The cell keeps its identity and type and takes over their nuclei"
-                      active={combineWithMode === "union"}
-                      disabled={!combineWithMode && !canCombineSelectedCells && !canCombineWith}
-                      onClick={() => combineCells("union")}
-                    />
-                    <ToolButton
-                      icon="subtract"
-                      label="Subtract"
-                      shortcut="Shift+U"
-                      help="With several cells or standalone nuclei selected, cut them out of the focused (or first selected) cell; with one cell selected, click others to cut each out of it"
-                      active={combineWithMode === "difference"}
-                      disabled={!combineWithMode && !canCombineSelectedCells && !canCombineWith}
-                      onClick={() => combineCells("difference")}
-                    />
-                    <ToolButton
-                      icon="add"
-                      label="Add"
-                      shortcut="D"
-                      help="Select one editable polygon, then draw an area to add to it"
-                      active={polygonOperation === "union"}
-                      disabled={!selectedEditablePolygon}
-                      onClick={() => toggleProfilePolygonOperation("union")}
-                    />
-                    <ToolButton
-                      icon="cut"
-                      label="Cut"
-                      shortcut="Shift+D"
-                      help="Select one editable polygon, then draw an area to cut out of it"
-                      active={polygonOperation === "difference"}
-                      disabled={!selectedEditablePolygon}
-                      onClick={() => toggleProfilePolygonOperation("difference")}
-                    />
-                    <ToolButton
-                      icon="intersect"
-                      label="Intersect"
-                      shortcut="I"
-                      help="Select one editable polygon, then draw an area whose overlap should be kept"
-                      active={polygonOperation === "intersection"}
-                      disabled={!selectedEditablePolygon}
-                      onClick={() => toggleProfilePolygonOperation("intersection")}
-                    />
-                  </div>
-                </div>
-
-                <div className="profile-tool-cluster" aria-label="Polygon tools">
-                  <span className="profile-tool-label">Shape</span>
-                  <div className="profile-tool-actions">
-                    {emptyRegionTypes.length > 0 && (
-                      <ToolButton
-                        icon="fill"
-                        label="Fill gap"
-                        shortcut="F"
-                        help="Click a completely enclosed gap to create an empty region"
-                        active={Boolean(fillEmptyRegionType)}
-                        disabled={!canEditProfile || !emptyRegionType}
-                        onClick={() => {
-                          cancelActiveTool();
-                          setFillEmptyRegionType(fillEmptyRegionType ? null : emptyRegionType);
-                        }}
-                      />
-                    )}
-                    <ToolButton
-                      icon="trim"
-                      label="Trim"
-                      shortcut="X"
-                      help="Select one cell, nucleus, empty region, or type region to trim overlaps with other editable boundaries (an empty or type region also gives way to type regions); a nucleus, or a cell's own nuclei, is also cut back to lie inside its cell"
-                      disabled={!canRemoveFocusedOverlaps}
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.removeFocusedOverlaps();
-                      }}
-                    />
-                    <ToolButton
-                      icon="split"
-                      label="Split"
-                      shortcut="S"
-                      help="Select one cell or nucleus, then draw staged cut paths"
-                      active={splitNucleusMode}
-                      disabled={!selectedSplittableBoundary}
-                      onClick={() => {
-                        cancelActiveTool();
-                        setSplitNucleusMode(!splitNucleusMode);
-                      }}
-                    />
-                    <ToolButton
-                      icon="by-cells"
-                      label="By cells"
-                      help="Select one nucleus that lies across several cells; cut it along the cell boundaries so each cell gets its own piece as its nucleus"
-                      disabled={!(canEditProfile && selectedEditableNucleus && selection?.groupId === profileDocument?.spec.group_id)}
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.splitFocusedNucleusByCells();
-                      }}
-                    />
-                    <ToolButton
-                      icon="vertices"
-                      label="Vertices"
-                      shortcut="M"
-                      help="Move, add, or remove the vertices of the selected shape"
-                      active={vertexMode === "edit"}
-                      onClick={() => toggleVertexMode("edit")}
-                    />
-                    <ToolButton
-                      icon="vertex"
-                      label="Delete vertex"
-                      help="Select one editable polygon, then click a vertex to remove it"
-                      active={vertexMode === "delete"}
-                      disabled={!selectedEditablePolygon}
-                      onClick={() => toggleVertexMode("delete")}
-                    />
-                  </div>
-                </div>
-
-                <div className="profile-tool-cluster" aria-label="History and deletion tools">
-                  <span className="profile-tool-label">Edit</span>
-                  <div className="profile-tool-actions">
-                    <ToolButton
-                      icon="delete"
-                      label="Delete"
-                      shortcut="Delete"
-                      help="Delete the selected biological units or empty regions (Backspace also works)"
-                      tone="danger"
-                      disabled={editableSelectionCount === 0}
-                      onClick={() => {
-                        cancelActiveTool();
-                        mapEditorRef.current?.deleteSelected();
-                      }}
-                    />
-                    <ToolButton
-                      icon="undo"
-                      label="Undo"
-                      shortcut="Ctrl+Z"
-                      help="Undo the last edit (Command+Z on a Mac)"
-                      disabled={!canUndo}
-                      onClick={() => moveThroughHistory("undo")}
-                    />
-                    <ToolButton
-                      icon="redo"
-                      label="Redo"
-                      shortcut="Ctrl+Shift+Z"
-                      help="Redo the last undone edit (Command+Shift+Z on a Mac)"
-                      disabled={!canRedo}
-                      onClick={() => moveThroughHistory("redo")}
-                    />
-                  </div>
-                </div>
-
-                <div className="profile-tool-cluster" aria-label="Information tools">
-                  <span className="profile-tool-label">Info</span>
-                  <div className="profile-tool-actions">
-                    <ToolButton
-                      icon="genes"
-                      label="Top genes"
-                      shortcut="G"
-                      help="List the genes most enriched in the selected shape"
-                      disabled={!(
-                        selection?.feature.geometry &&
-                        ["Polygon", "MultiPolygon"].includes(selection.feature.geometry.type) &&
-                        transcriptOverlay?.transcript_enrichment_url
-                      )}
-                      onClick={() => setCellGenesOpen(true)}
-                    />
-                    <Button
-                      className="tool-help-button"
-                      title="What each tool does"
-                      onClick={(event) => {
-                        // The help lists the toolbar's own buttons, so it cannot drift from them.
-                        const toolbar = event.currentTarget.closest(".profile-tools");
-                        setToolHelp([...toolbar?.querySelectorAll<HTMLButtonElement>(".pt-button:not(.tool-help-button)") ?? []].map((button) => ({
-                          icon: button.querySelector("svg")?.outerHTML ?? "",
-                          name: button.textContent?.trim() ?? "",
-                          description: button.dataset.help ?? button.title,
-                          shortcut: button.getAttribute("aria-keyshortcuts") ?? undefined
-                        })));
-                      }}
-                    ><ToolIcon name="help" />Help</Button>
-                  </div>
+                <div className="tool-group secondary-tools">
+                  {profileTools.edit.map((tool) => (
+                    <ToolButton key={tool.key} icon={tool.icon} label={tool.label} shortcut={tool.shortcut} help={tool.help}
+                      active={tool.active} disabled={tool.disabled} tone={tool.tone} onClick={tool.onClick} />
+                  ))}
+                  <ToolButton
+                    icon="help"
+                    label="Help"
+                    help="What each tool does, and the keyboard"
+                    onClick={() => setToolHelp(Object.values(profileTools).flat().map((tool) => ({
+                      icon: tool.icon, name: tool.label, description: tool.help, shortcut: tool.shortcut
+                    })))}
+                  />
                 </div>
                 {typeCommand && (
                   <span className="type-command" role="status">
                     {typeCommand.candidate ? "Candidate" : "Primary"}: T{typeCommand.digits || "…"} Enter
                   </span>
                 )}
-              </div>
+              </>
             ) : (
               <>
             <div className="tool-group">
               {annotationDocument && (
                 <div className="annotation-mode-tools" aria-label="Annotation modes">
-                  <Button
-                    active={annotationMode === "cell"}
-                    aria-keyshortcuts="C"
-                    title="Draw cells with a visible nucleus (C); Shift+C changes the selected polygon"
-                    onClick={() => activateAnnotationMode("cell", false)}
-                  >
-                    <kbd>C</kbd> Cell
-                  </Button>
-                  <Button
-                    active={annotationMode === "nucleus"}
-                    aria-keyshortcuts="N"
-                    title="Draw nuclei (N); Shift+N changes the selected polygon"
-                    onClick={() => activateAnnotationMode("nucleus", false)}
-                  >
-                    <kbd>N</kbd> Nucleus
-                  </Button>
-                  <Button
-                    active={annotationMode === "body"}
-                    aria-keyshortcuts="B"
-                    title="Draw cells without a visible nucleus (B); Shift+B changes the selected polygon"
-                    onClick={() => activateAnnotationMode("body", false)}
-                  >
-                    <kbd>B</kbd> No nucleus
-                  </Button>
+                  <ToolChoice label="Draw a cell or nucleus" tools={[
+                    { key: "cell", icon: "cell", label: "Cell", shortcut: "C", help: "Draw cells with a visible nucleus; Shift+C changes the selected polygon", active: annotationMode === "cell", onClick: () => activateAnnotationMode("cell", false) },
+                    { key: "nucleus", icon: "nucleus", label: "Nucleus", shortcut: "N", help: "Draw nuclei; Shift+N changes the selected polygon", active: annotationMode === "nucleus", onClick: () => activateAnnotationMode("nucleus", false) },
+                    { key: "body", icon: "body", label: "No nucleus", shortcut: "B", help: "Draw cells without a visible nucleus; Shift+B changes the selected polygon", active: annotationMode === "body", onClick: () => activateAnnotationMode("body", false) }
+                  ]} />
                   {defaultCellType && <span className="next-cell-type">Next: {defaultCellType}</span>}
                 </div>
               )}
-              <Button
-                active={!drawMode && !polygonOperation && !vertexMode}
-                aria-keyshortcuts="V"
-                title="Select and edit features (V)"
-                onClick={() => {
-                  setDrawMode(null);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setVertexMode(null);
-                  setOperationError(null);
-                }}
-              >
-                Select
-              </Button>
-              <Button
-                active={bulkSelectMode}
-                aria-pressed={bulkSelectMode}
-                title="Toggle several annotations by tapping them; Shift-click works without this mode"
-                onClick={() => {
-                  setBulkSelectMode(!bulkSelectMode);
-                  setDrawMode(null);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setVertexMode(null);
-                }}
-              >
-                Bulk select
-              </Button>
-              <Button
-                active={vertexMode === "edit"}
-                aria-keyshortcuts="M"
-                title="Move, add, or remove the vertices of the selected polygon (M)"
-                onClick={() => {
-                  toggleVertexMode("edit");
-                  setDrawMode(null);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setOperationError(null);
-                }}
-              >
-                Edit vertices
-              </Button>
-              <Button
-                active={vertexMode === "delete"}
-                disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
-                title="Select a polygon, then tap or click one of its red vertex handles"
-                onClick={() => {
-                  toggleVertexMode("delete");
-                  setDrawMode(null);
-                  setAnnotationMode(null);
-                  setPolygonOperation(null);
-                  setOperationError(null);
-                }}
-              >
-                Remove vertex
-              </Button>
-              {activeDocument?.spec.geometry_types.map((kind) => (
-                <Button
-                  key={kind}
-                  disabled={!activeDocument.spec.editable || activeDocument.status === "conflict"}
-                  active={drawMode === kind}
-                  aria-keyshortcuts={kind === "polygon" ? "P" : undefined}
-                  title={kind === "polygon" ? "Draw polygon (P); Escape cancels" : `Draw ${kind}; Escape cancels`}
-                  onClick={() => {
-                    setDrawMode(drawMode === kind ? null : kind);
+              <ToolChoice label="Select" tools={[
+                {
+                  key: "select",
+                  icon: "select",
+                  label: "Select",
+                  shortcut: "V",
+                  help: "Select and edit features",
+                  active: !drawMode && !polygonOperation && !vertexMode && !bulkSelectMode && !lassoMode && !splitNucleusMode,
+                  onClick: cancelActiveTool
+                },
+                {
+                  key: "bulk",
+                  icon: "bulk",
+                  label: "Bulk select",
+                  help: "Toggle several annotations by tapping them; Shift-click works without this mode",
+                  active: bulkSelectMode,
+                  onClick: () => {
+                    const activate = !bulkSelectMode;
+                    cancelActiveTool();
+                    setBulkSelectMode(activate);
+                  }
+                },
+                {
+                  key: "lasso",
+                  icon: "lasso",
+                  label: "Lasso",
+                  shortcut: "R",
+                  help: `Draw around shapes of ${activeDocument?.spec.label ?? "the group"} to select those lying fully inside`,
+                  active: lassoMode,
+                  onClick: () => {
+                    const activate = !lassoMode;
+                    cancelActiveTool();
+                    setLassoMode(activate);
+                  }
+                }
+              ]} />
+              <ToolChoice label="Draw" tools={(activeDocument?.spec.geometry_types ?? []).map((kind) => ({
+                key: kind,
+                icon: kind === "polygon" ? "polygon" as const : kind === "path" ? "path" as const : "point" as const,
+                label: kind === "path" ? "Draw path" : `Draw ${kind}`,
+                shortcut: kind === "polygon" ? "P" : undefined,
+                help: `Draw a ${kind} in ${activeDocument!.spec.label}; Escape cancels`,
+                disabled: !activeDocument!.spec.editable || activeDocument!.status === "conflict",
+                active: drawMode === kind,
+                onClick: () => {
+                  const activate = drawMode !== kind;
+                  cancelActiveTool();
+                  setDrawMode(activate ? kind : null);
+                  updateLayer(`group:${activeDocument!.spec.group_id}`, { visible: true });
+                }
+              }))} />
+              {activeDocument?.spec.geometry_types.includes("polygon") && activeDocument.spec.editable && (
+                <span className="tool-choice">
+                  <ToolButton
+                    icon="freehand"
+                    label="Freehand"
+                    shortcut="H"
+                    help="Trace new outlines, and areas to add, cut or intersect, by dragging instead of clicking each point"
+                    active={drawingPreferences.freehand}
+                    aria-pressed={drawingPreferences.freehand}
+                    onClick={() => setDrawingPreferences((current) => ({ ...current, freehand: !current.freehand }))}
+                  />
+                  <MenuButton
+                    className="tool-choice-more"
+                    label="How traced outlines are cleaned up"
+                    panel={<DrawingCleanup drawing={drawingPreferences} onDrawing={setDrawingPreferences} />}
+                  ><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 5.5 4 3l2.5 2.5" /></svg></MenuButton>
+                </span>
+              )}
+              <ToolChoice label="Vertices" tools={[
+                {
+                  key: "edit",
+                  icon: "vertices",
+                  label: "Edit vertices",
+                  shortcut: "M",
+                  help: "Move, add, or remove the vertices of the selected polygon",
+                  active: vertexMode === "edit",
+                  onClick: () => {
+                    toggleVertexMode("edit");
+                    setDrawMode(null);
                     setAnnotationMode(null);
                     setPolygonOperation(null);
-                    setVertexMode(null);
                     setOperationError(null);
-                    updateLayer(`group:${activeDocument.spec.group_id}`, { visible: true });
-                  }}
-                >
-                  {kind === "path" ? "Draw path" : `Draw ${kind}`}
-                </Button>
-              ))}
-              {(["union", "intersection", "difference"] as PolygonOperation[]).map((operation) => (
-                <Button
-                  key={operation}
-                  disabled={!selectedEditablePolygon || selectedDocument?.status === "conflict"}
-                  active={polygonOperation === operation}
-                  title="Select a polygon, then draw the polygon operand"
-                  onClick={() => {
-                    setPolygonOperation(polygonOperation === operation ? null : operation);
+                    setLassoMode(false);
+                    setSplitNucleusMode(false);
+                  }
+                },
+                {
+                  key: "delete",
+                  icon: "vertex",
+                  label: "Remove vertex",
+                  help: "Select a polygon, then tap or click one of its red vertex handles",
+                  active: vertexMode === "delete",
+                  disabled: !selectedEditablePolygon || selectedDocument?.status === "conflict",
+                  onClick: () => {
+                    toggleVertexMode("delete");
                     setDrawMode(null);
-                    setVertexMode(null);
+                    setAnnotationMode(null);
+                    setPolygonOperation(null);
                     setOperationError(null);
-                  }}
-                >
-                  {operation === "intersection"
-                    ? "Intersect"
-                    : operation === "difference"
-                      ? "Subtract"
-                      : "Union"}
-                </Button>
-              ))}
+                    setLassoMode(false);
+                    setSplitNucleusMode(false);
+                  }
+                }
+              ]} />
+            </div>
+            <div className="tool-group">
+              <ToolChoice label="Combine" tools={[...(["union", "difference", "intersection"] as PolygonOperation[]).map((operation) => ({
+                key: operation,
+                icon: operation === "intersection" ? "intersect" as const : operation === "difference" ? "subtract" as const : "union" as const,
+                label: operation === "intersection" ? "Intersect" : operation === "difference" ? "Subtract" : "Union",
+                help: operation === "intersection"
+                  ? "Select a polygon, then draw an area whose overlap should be kept"
+                  : operation === "difference"
+                    ? "Select a polygon, then draw an area to cut out of it"
+                    : "Select a polygon, then draw an area to add to it",
+                disabled: !selectedEditablePolygon || selectedDocument?.status === "conflict",
+                active: polygonOperation === operation,
+                onClick: () => {
+                  const activate = polygonOperation !== operation;
+                  cancelActiveTool();
+                  setPolygonOperation(activate ? operation : null);
+                }
+              })), {
+                key: "split",
+                icon: "split",
+                label: "Split",
+                shortcut: "S",
+                help: "Select one polygon, then draw lines across it to cut it into pieces; ✓ or Enter applies them",
+                active: splitNucleusMode,
+                disabled: !selectedSplittableBoundary || selectedDocument?.status === "conflict",
+                onClick: () => {
+                  const activate = !splitNucleusMode;
+                  cancelActiveTool();
+                  setSplitNucleusMode(activate);
+                }
+              }]} />
             </div>
             <div className="tool-group secondary-tools">
-              <span className="shortcut-hint"><kbd>V</kbd> select <kbd>P</kbd> polygon <kbd>G</kbd> top genes <kbd>Esc</kbd> cancel</span>
-              <Button
+              <ToolButton
+                icon="undo"
+                label="Undo"
+                help="Undo the last geometry or field change (Ctrl/Command+Z)"
                 disabled={!canUndo}
-                aria-keyshortcuts="Control+Z Meta+Z"
-                title="Undo the last geometry or field change (Ctrl/Command+Z)"
                 onClick={() => moveThroughHistory("undo")}
-              >
-                Undo
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="redo"
+                label="Redo"
+                help="Redo the last undone change (Ctrl/Command+Shift+Z)"
                 disabled={!canRedo}
-                aria-keyshortcuts="Control+Shift+Z Meta+Shift+Z Control+Y"
-                title="Redo the last undone change"
                 onClick={() => moveThroughHistory("redo")}
-              >
-                Redo
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="focus"
+                label="Locate"
+                shortcut="L"
+                help="Zoom to the selection"
                 disabled={selections.length === 0}
-                aria-keyshortcuts="L"
-                title="Locate selected feature (L)"
                 onClick={() => mapEditorRef.current?.zoomToSelected()}
-              >
-                Locate
-              </Button>
-              <Button
+              />
+              <ToolButton
+                icon="delete"
+                label={`Delete${editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}`}
+                help="Delete the selected annotations (Delete or Backspace)"
                 tone="danger"
                 disabled={editableSelectionCount === 0}
-                aria-keyshortcuts="Delete Backspace"
-                title="Delete selected annotations (Delete or Backspace)"
                 onClick={() => mapEditorRef.current?.deleteSelected()}
-              >
-                Delete{editableSelectionCount > 1 ? ` ${editableSelectionCount}` : ""}
-              </Button>
+              />
             </div>
               </>
             )}
@@ -2955,6 +3079,21 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               comparisonStyles={comparisonStyles}
               typeAgreementOverlay={typeAgreementOverlay}
               expressionViewStates={expressionViewStates}
+              rasterChannelStates={rasterChannelStates}
+              transcriptViewStates={transcriptViewStates}
+              onTranscriptStatus={(layerId, status) => setPunctaStatus((all) => ({ ...all, [layerId]: status }))}
+              cellViewStates={cellViewStates}
+              cellTypes={cellTypes}
+              cellSelection={cellSelection}
+              cellGenes={cellGenes}
+              hoverCell={hoverCell}
+              cellCentres={cellCentres}
+              cellPicking={workingMode === "exploration"}
+              cellLasso={cellLassoMode && workingMode === "exploration"}
+              onCellHover={(layerId, n) => setHoverCell((current) => n === null ? (current?.layerId === layerId ? null : current) : { layerId, n })}
+              onCellChoose={chooseCells}
+              expressionLayers={expressionInstances}
+              layerZ={mapLayerZ}
               overlayViewStates={mapOverlayViewStates}
               activeGroupId={activeGroupId}
               drawMode={drawMode}
@@ -3040,7 +3179,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
               onChange={shared => setDepthPreferences(current => current && ({ ...current, shared }))}
               loading={depthLoading || appliedDepth !== depthPreferences}
             />}
-            {((drawMode === "polygon" && !(isProfile && drawingPreferences.freehand)) || polygonOperation) && !splitNucleusMode && (
+            {((drawMode === "polygon" && !drawingPreferences.freehand) || polygonOperation) && !splitNucleusMode && (
               <div className="map-fab-group touch-only">
                 <button
                   type="button"
@@ -3130,14 +3269,27 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 </div>
               </div>
             )}
+            <div className="map-navigation" role="group" aria-label="View">
+              <button type="button" title="Zoom in" aria-label="Zoom in" onClick={() => mapEditorRef.current?.zoomBy(2)}><i className="bi bi-plus-lg" aria-hidden="true" /></button>
+              <button type="button" title="Zoom out" aria-label="Zoom out" onClick={() => mapEditorRef.current?.zoomBy(0.5)}><i className="bi bi-dash-lg" aria-hidden="true" /></button>
+              <button type="button" title="Whole section" aria-label="Show everything" onClick={() => mapEditorRef.current?.fitAll()}><i className="bi bi-bullseye" aria-hidden="true" /></button>
+              <button
+                type="button"
+                title={shownBackdrop === "light" ? "Dark background" : "White background"}
+                aria-label={shownBackdrop === "light" ? "Dark background" : "White background"}
+                onClick={() => setBackdrop(shownBackdrop === "light" ? "dark" : "light")}
+              ><i className="bi bi-circle-half" aria-hidden="true" /></button>
+              {window.document.fullscreenEnabled && <FullScreenButton />}
+            </div>
             <div className="coordinate-readout" ref={coordinateRef}>x --  y --</div>
             <div className="map-scale-label">full-resolution x/y</div>
           </div>
         </section>
 
-        <aside className="inspector-panel panel">
+        <aside className={`inspector-panel panel${inspectorIdle ? " is-idle" : ""}${foldedPanels.inspector ? " is-collapsed" : ""}`}>
           <PanelHeader
             title="Inspector"
+            collapse={{ collapsed: Boolean(foldedPanels.inspector), onToggle: () => foldPanel("inspector") }}
             meta={
               isProfile && selections.length > 0
                 ? selectedProfileUnitCount > 0
@@ -3184,10 +3336,6 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   </dl>
                 </section>
               ) : <div className="inspector-empty"><strong>Explore the data</strong><p>Search for genes in the layers panel, or select a feature to inspect its properties.</p></div>}
-              <div className="inspector-footer">
-                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.zoomToSelected()}>Locate selection</Button>
-                <Button disabled={selections.length === 0} onClick={() => mapEditorRef.current?.clearSelection()}>Clear selection</Button>
-              </div>
             </>
           ) : isProfile && zoneDocument && selection?.groupId === zoneDocument.spec.group_id && selections.length === 1 ? (
             <FeatureInspector
@@ -3349,7 +3497,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                   disabled={activeDocument.status !== "clean"}
                   onClick={() => void runExport(activeDocument)}
                 >
-                  Export reviewed
+                  {project.export_label ?? "Export reviewed"}
                 </Button>
                 {activeDocument.status !== "clean" && (
                   <small>Export is available after the current draft is saved.</small>
@@ -3364,6 +3512,109 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
           )}
         </aside>
 
+        {workingMode === "annotation" && activeDocument?.spec.editable && (activeDocument.spec.export_url || activeDocument.spec.normalize_polygons_url || canImportInitial) && (
+          <div className="studio-save">
+            {[exportState, normalizationState, importState].map((state, index) => state?.groupId === activeDocument.spec.group_id && (
+              <div key={index} className={state.error ? "export-message error-text" : "export-message"} role="status">
+                <MessageWithIds text={state.message} onShow={showAnnotation} isKnown={(id) => Boolean(documentContaining(id))} />
+              </div>
+            ))}
+            {showingGeneratedInitial && <div className="export-message">Generated starting shapes</div>}
+            <div className="studio-save-row">
+              {(activeDocument.spec.normalize_polygons_url || canImportInitial || profileDocument || transcriptOverlay) && (
+                <MenuButton
+                  className="studio-save-more"
+                  label={`More for ${activeDocument.spec.label}`}
+                  items={[
+                    ...(profileDocument ? [{
+                      key: "check",
+                      label: "Check annotations",
+                      help: "Geometry, types and marker evidence of every cell, with suggestions",
+                      onClick: () => setAssistanceOpen(true)
+                    }] : []),
+                    ...(transcriptOverlay ? [{
+                      key: "enrichment",
+                      label: "DE / enrichment",
+                      help: canAnalyzeTranscripts
+                        ? "Compare transcripts in the focused annotation with another spatial reference"
+                        : "Select a shape first",
+                      disabled: !canAnalyzeTranscripts,
+                      onClick: () => setEnrichmentOpen(true)
+                    }] : []),
+                    ...(canImportInitial ? [{
+                      key: "import",
+                      label: activeDocument.payload.draft_exists ? "Reset to latest H&E proposals" : "Import H&E proposals",
+                      help: activeDocument.status !== "clean"
+                        ? "Available once the current changes are resolved"
+                        : "Replace the working geometry with the latest full-resolution H&E proposals",
+                      disabled: activeDocument.status !== "clean" || importState?.pending === true,
+                      onClick: () => void runInitialImport(activeDocument)
+                    }] : []),
+                    ...(activeDocument.spec.normalize_polygons_url ? [{
+                      key: "normalize",
+                      label: normalizationState?.pending ? "Normalizing..." : "Normalize draft",
+                      help: activeDocument.status !== "clean"
+                        ? "Available once the current draft is saved"
+                        : "Clip to project bounds, retain largest components, and remove same-kind overlaps from smaller polygons",
+                      disabled: activeDocument.status !== "clean" || normalizationState?.pending === true,
+                      onClick: () => void runPolygonNormalization(activeDocument)
+                    }] : [])
+                  ]}
+                ><i className="bi bi-three-dots" aria-hidden="true" /></MenuButton>
+              )}
+              {activeDocument.spec.export_url && (
+                <Button
+                  tone="primary"
+                  disabled={activeDocument.status !== "clean"}
+                  title={activeDocument.status !== "clean"
+                    ? "Available once the current changes are kept as a draft"
+                    : `Validate ${activeDocument.spec.label} and keep it as the reviewed version`}
+                  onClick={() => void runExport(activeDocument)}
+                >
+                  <i className="bi bi-cloud-arrow-up" aria-hidden="true" />
+                  {project.export_label ?? "Export reviewed"}
+                </Button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {embeddingOpen && (() => {
+          const spec = (project.cells ?? []).find((c) => c.layer_id === embeddingOpen.layerId);
+          if (!spec) return null;
+          const by = cellViewStates[spec.layer_id]?.color_by;
+          const types = by ? cellTypes[`${spec.layer_id}/${by}`] ?? null : null;
+          const byLabel = spec.types.find((t) => t.types_id === by)?.label;
+          return (
+            <EmbeddingPanel
+              label={spec.label}
+              embeddings={spec.embeddings}
+              embeddingId={embeddingOpen.embeddingId}
+              points={cellPoints[`${spec.layer_id}/${embeddingOpen.embeddingId}`] ?? null}
+              colors={embeddingColors}
+              chosen={cellSelection?.layerId === spec.layer_id ? cellSelection.cells : null}
+              chosenCount={cellSelection?.layerId === spec.layer_id ? cellSelection.count : 0}
+              hover={hoverCell?.layerId === spec.layer_id ? hoverCell.n : null}
+              describe={(n) => {
+                const state = cellViewStates[spec.layer_id];
+                const geneData = state?.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] : null;
+                if (geneData) return `${geneData.gene}: ${geneData.values[n]}`;
+                const code = types?.codes[n];
+                const name = types && code !== undefined && code !== types.none ? types.categories[code] : null;
+                return byLabel ? `${byLabel}: ${name ?? "no type"}` : `Cell ${n + 1}`;
+              }}
+              onEmbedding={(id) => setEmbeddingOpen({ layerId: spec.layer_id, embeddingId: id })}
+              onHover={(n) => setHoverCell(n === null ? null : { layerId: spec.layer_id, n })}
+              onChoose={(cells, how) => chooseCells(spec.layer_id, cells, how)}
+              onClear={() => setCellSelection(null)}
+              onLocate={(cells) => locateCells(spec.layer_id, cells)}
+              lasso={cellLassoMode}
+              onLasso={setCellLassoMode}
+              onClose={() => setEmbeddingOpen(null)}
+            />
+          );
+        })()}
+
         {activeGroupSpec && (
           <AnnotationTable
             key={activeGroupSpec.group_id}
@@ -3375,6 +3626,7 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
             onRetry={() => void loadReferenceGroup(activeGroupSpec)}
             selections={selections}
             open={tableOpen}
+            compactWhenClosed
             bulkSelectMode={bulkSelectMode}
             onToggleOpen={() => setTableOpen(!tableOpen)}
             onActivate={(groupId) => {

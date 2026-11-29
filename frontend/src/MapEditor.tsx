@@ -49,6 +49,11 @@ import { comparisonFill } from "./comparisonAppearance";
 import { createViewerTileLayer,ViewerTileSource,type ViewerTileLayer } from "./tileRendering";
 import { zoneChoices,zoneColor } from "./zones";
 import type { DrawingPreferences } from "./viewPreferences";
+import { loadMapPlace, saveMapPlace, startRasterChannels } from "./viewPreferences";
+import { rasterChannelQuery } from "./RasterChannels";
+import { PunctaLayer, type PunctaStatus } from "./PunctaLayer";
+import { CellsLayer } from "./CellsLayer";
+import { NO_TYPE_COLOR, typeColors } from "./CellsControl";
 import { profileClass,type ProfileClassView } from "./profileClasses";
 import type {
 AnnotationDiagnostic,
@@ -69,9 +74,21 @@ ProfileDisplayMode,
 ProfileAnnotationKind,
 ProfileLineWeight,
 ProjectDetail,
+RasterChannelsState,
+RasterChannelStates,
+RasterLayerSpec,
+TranscriptViewStates,
+CellViewStates,
+CellTypesData,
+CellLayerSpec,
+CellPoints,
+CellSelection,
+CellGeneData,
 SelectedAnnotation,
 VectorGroupSpec
 } from "./types";
+import { PointGrid } from "./cellLinks";
+import { channelIndices, type ExpressionLayerInstance } from "./layerStack";
 
 export interface LoadedGroup {
   spec: VectorGroupSpec;
@@ -86,6 +103,31 @@ interface MapEditorProps {
   comparisonStyles?: Record<string, Record<string, ComparisonFeatureStyle>>;
   typeAgreementOverlay?: FeatureCollection;
   expressionViewStates: ExpressionViewStates;
+  /** Each fluorescence raster's channels as shown now: the tiles ask for them. */
+  rasterChannelStates?: RasterChannelStates;
+  /** Each puncta layer's genes, all transcripts and planes as shown now. */
+  transcriptViewStates?: TranscriptViewStates;
+  /** What a puncta layer shows now: of each gene how many of how many, its level. */
+  onTranscriptStatus?: (layerId: string, status: PunctaStatus) => void;
+  /** Each cell layer as shown now, and the table of types colouring it (once read). */
+  cellViewStates?: CellViewStates;
+  cellTypes?: Record<string, CellTypesData | null>;
+  /** Cells chosen (on the map or in an embedding), the cell pointed at, and the cells'
+   * centres by layer (once read): to find the cell under a point and to mark one. */
+  cellSelection?: CellSelection | null;
+  /** a gene's count in each cell, by layer/gene (once read) */
+  cellGenes?: Record<string, CellGeneData | null>;
+  hoverCell?: { layerId: string; n: number } | null;
+  cellCentres?: Record<string, CellPoints | null>;
+  /** Choosing cells on the map: a click on one (Explore), drawing around them (``cellLasso``). */
+  cellPicking?: boolean;
+  cellLasso?: boolean;
+  onCellHover?: (layerId: string, n: number | null) => void;
+  onCellChoose?: (layerId: string, cells: number[], how: "replace" | "add" | "remove") => void;
+  /** The expression layers, the project's and those added: their view states are by layer id. */
+  expressionLayers: ExpressionLayerInstance[];
+  /** Each layer's place in the drawing order (the map's layer keys). */
+  layerZ: Record<string, number>;
   overlayViewStates: OverlayViewStates;
   activeGroupId: string | null;
   drawMode: GeometryKind | null;
@@ -174,6 +216,12 @@ export interface MapEditorHandle {
   clearSelection: () => void;
   zoomToSelected: () => void;
   getVisibleExtent: () => [number, number, number, number] | null;
+  /** Zooms in (factor > 1) or out around the middle of the map. */
+  zoomBy: (factor: number) => void;
+  /** Shows the whole project. */
+  fitAll: () => void;
+  /** Shows a box of the project (x0, y0, x1, y1, its units). */
+  fitBox: (box: [number, number, number, number]) => void;
 }
 
 type VectorFeature = OlFeature<Geometry>;
@@ -237,32 +285,37 @@ function tileUrl(template: string, levelCount: number, tileCoordinate: number[] 
     .replaceAll("{y}", String(y));
 }
 
+/** A raster tile's address; of a fluorescence raster with the channels shown (none: no tile). */
+function rasterTileUrl(
+  raster: RasterLayerSpec,
+  state: RasterChannelsState | undefined,
+  tileCoordinate: number[] | null
+): string | undefined {
+  const path = tileUrl(raster.tile_url, raster.level_count, tileCoordinate);
+  if (!path || !(raster.channel_display ?? []).length) return path;
+  const query = rasterChannelQuery(state ?? startRasterChannels(raster));
+  return query ? `${path}${path.includes("?") ? "&" : "?"}${query}` : undefined;
+}
+
 function expressionTileUrl(
   expression: ExpressionLayerSpec,
   state: ExpressionViewState | undefined,
   levelCount: number,
   tileCoordinate: number[] | null
 ): string | undefined {
-  const vmin = Number(state?.vmin);
-  const vmax = Number(state?.vmax);
-  if (
-    !expression.available ||
-    !state?.feature ||
-    state.vmin.trim() === "" ||
-    state.vmax.trim() === "" ||
-    !Number.isFinite(vmin) ||
-    !Number.isFinite(vmax) ||
-    vmax <= vmin
-  ) {
-    return undefined;
-  }
-  const path = tileUrl(expression.tile_url, levelCount, tileCoordinate)?.replaceAll(
-    "{feature_index}",
-    String(state.feature.feature_index)
-  );
+  // the genes whose range can be read: each in its colour and size, the first on top, in one tile
+  const genes = (state?.genes ?? []).filter((gene) => {
+    const low = Number(gene.vmin);
+    const high = Number(gene.vmax);
+    return gene.vmin.trim() !== "" && gene.vmax.trim() !== "" && Number.isFinite(low) && Number.isFinite(high) && high > low;
+  });
+  if (!expression.available || genes.length === 0 || !expression.genes_tile_url) return undefined;
+  const path = tileUrl(expression.genes_tile_url, levelCount, tileCoordinate);
   if (!path) return undefined;
-  const separator = path.includes("?") ? "&" : "?";
-  return `${path}${separator}vmin=${encodeURIComponent(state.vmin)}&vmax=${encodeURIComponent(state.vmax)}`;
+  const query = genes
+    .map((gene) => `gene=${encodeURIComponent(`${channelIndices(gene)}:${gene.color.replace("#", "")}:${gene.vmin}:${gene.vmax}${gene.size && gene.size !== 1 ? `:${gene.size}` : ""}`)}`)
+    .join("&");
+  return `${path}${path.includes("?") ? "&" : "?"}${query}`;
 }
 
 function overlayTileUrl(
@@ -454,6 +507,48 @@ function holdSpaceToPan(target: HTMLElement): { held: () => boolean; dispose: ()
  * Whether Shift is held, read from keys and from every pointer event before the map sees it, so it
  * is right at the moment an outline is finished. While held, the target is marked for the eat cursor.
  */
+/** Whether Shift and Alt are held, while a tool needs to know (the cell lasso: add, take out);
+ * ``target`` says it in ``data-keys`` ("add", "remove"), for its cursor. */
+function trackModifiers(target: HTMLElement): { shift: () => boolean; alt: () => boolean; dispose: () => void } {
+  let shift = false;
+  let alt = false;
+  const show = () => {
+    const keys = alt ? "remove" : shift ? "add" : "";
+    if ((target.dataset.keys ?? "") !== keys) {
+      if (keys) target.dataset.keys = keys;
+      else delete target.dataset.keys;
+    }
+  };
+  const update = (event: KeyboardEvent | PointerEvent) => {
+    shift = event.shiftKey;
+    alt = event.altKey;
+    show();
+  };
+  const release = () => {
+    shift = false;
+    alt = false;
+    show();
+  };
+  const events = ["keydown", "keyup", "pointerdown", "pointermove", "pointerup"] as const;
+  for (const type of events) window.addEventListener(type, update, true);
+  window.addEventListener("blur", release);
+  return {
+    shift: () => shift,
+    alt: () => alt,
+    dispose: () => {
+      for (const type of events) window.removeEventListener(type, update, true);
+      window.removeEventListener("blur", release);
+      release();
+    }
+  };
+}
+
+/** The outline being drawn around cells: as the embedding's lasso, dashed light blue. */
+const LASSO_STYLE = new Style({
+  stroke: new Stroke({ color: "#8ab4ff", width: 1.5, lineDash: [5, 4] }),
+  fill: new Fill({ color: "rgba(138, 180, 255, 0.12)" })
+});
+
 function trackShift(target: HTMLElement): { held: () => boolean; dispose: () => void } {
   let held = false;
   const update = (event: KeyboardEvent | PointerEvent) => {
@@ -494,7 +589,9 @@ function freehandTracing(freehand: boolean, space: { held: () => boolean }, sket
     },
     drawStarted: () => {
       tracing = last;
-    }
+    },
+    /** Whether the outline drawn last was traced (Freehand, or a Shift-drag), not clicked. */
+    traced: () => tracing
   };
 }
 
@@ -573,6 +670,21 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     comparisonStyles,
     typeAgreementOverlay,
     expressionViewStates,
+    rasterChannelStates = {},
+    transcriptViewStates = {},
+    onTranscriptStatus,
+    cellViewStates = {},
+    cellTypes = {},
+    cellSelection = null,
+    cellGenes = {},
+    hoverCell = null,
+    cellCentres = {},
+    cellPicking = false,
+    cellLasso = false,
+    onCellHover,
+    onCellChoose,
+    expressionLayers,
+    layerZ,
     overlayViewStates,
     activeGroupId,
     drawMode,
@@ -619,8 +731,16 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   const mapRef = useRef<OlMap | null>(null);
   const mapProjectionRef = useRef<Projection | null>(null);
   const canonicalProjectionRef = useRef<Projection | null>(null);
-  const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer>());
+  const layersRef = useRef(new globalThis.Map<string, ViewerTileLayer | BruegelVectorLayer | PunctaLayer | CellsLayer>());
+  const onTranscriptStatusRef = useRef(onTranscriptStatus);
+  onTranscriptStatusRef.current = onTranscriptStatus;
+  const rasterChannelsRef = useRef<RasterChannelStates>(rasterChannelStates);
   const expressionSourcesRef = useRef(new globalThis.Map<string, ViewerTileSource>());
+  // the latest drawing order and settings, for layers made later than the map
+  const layerZRef = useRef(layerZ);
+  layerZRef.current = layerZ;
+  const layerSettingsRef = useRef(layerSettings);
+  layerSettingsRef.current = layerSettings;
   const sourcesRef = useRef(new globalThis.Map<string, VectorSource<VectorFeature>>());
   const groupSpecsRef = useRef(new globalThis.Map(groups.map((group) => [group.spec.group_id, group.spec])));
   const lockedGroupIdsRef = useRef(new Set(lockedGroupIds));
@@ -953,6 +1073,47 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         // A shape the clipping library cannot cut keeps its outline; Trim (X) reports why.
       }
     }
+  }
+
+  /**
+   * A group without a profile keeps its polygons apart, as its saved file has them: a new or
+   * grown polygon is cut back where it overlaps the group's others, or with ``eat`` cuts them back
+   * instead (those it covers entirely go). False when nothing of the new polygon would be left.
+   */
+  function settleInGroup(source: VectorSource, feature: VectorFeature, eat: boolean): boolean {
+    const geometry = feature.getGeometry();
+    const coordinates = geometry ? polygonCoordinates(geometry) : null;
+    if (!geometry || !coordinates) return true;
+    const others = (source.getFeaturesInExtent(geometry.getExtent()) as VectorFeature[]).flatMap((other) => {
+      const otherGeometry = other.getGeometry();
+      const otherCoordinates = other !== feature && otherGeometry ? polygonCoordinates(otherGeometry) : null;
+      if (!otherGeometry || !otherCoordinates || !intersects(otherGeometry.getExtent(), geometry.getExtent())) return [];
+      try {
+        return clipPolygons("intersection", otherCoordinates, coordinates).length > 0 ? [{ other, otherCoordinates }] : [];
+      } catch {
+        return [];
+      }
+    });
+    if (others.length === 0) return true;
+    try {
+      if (eat) {
+        for (const { other, otherCoordinates } of others) {
+          const rest = clipPolygons("difference", otherCoordinates, coordinates);
+          if (rest.length === 0) source.removeFeature(other);
+          else {
+            const largest = largestPolygon(rest);
+            if (largest) other.setGeometry(new OlPolygon(largest));
+          }
+        }
+        return true;
+      }
+      const largest = largestPolygon(combinePolygonCoordinates(coordinates, others.map((item) => item.otherCoordinates), "difference"));
+      if (!largest) return false;
+      feature.setGeometry(new OlPolygon(largest));
+    } catch {
+      // A shape the clipping library cannot cut keeps its outline; saving keeps the group apart.
+    }
+    return true;
   }
 
   /**
@@ -1877,6 +2038,20 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       ];
       return visible[0] < visible[2] && visible[1] < visible[3] ? visible : null;
     },
+    zoomBy(factor) {
+      const view = mapRef.current?.getView();
+      const resolution = view?.getResolution();
+      if (!view || !resolution) return;
+      view.animate({ resolution: view.getConstrainedResolution(resolution / factor), duration: 180 });
+    },
+    fitAll() {
+      const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+      mapRef.current?.getView().fit([xmin, -ymax, xmax, -ymin], { padding: [24, 24, 24, 24], duration: 220 });
+    },
+    fitBox([x0, y0, x1, y1]) {
+      const pad = Math.max(x1 - x0, y1 - y0, 60) * 0.15;
+      mapRef.current?.getView().fit([x0 - pad, -(y1 + pad), x1 + pad, -(y0 - pad)], { padding: [24, 24, 24, 24], duration: 260 });
+    },
   }));
 
   useEffect(() => {
@@ -1928,7 +2103,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         source: new ViewerTileSource({
           projection: mapProjection,
           tileGrid,
-          tileUrlFunction: (coordinate) => tileUrl(raster.tile_url, raster.level_count, coordinate),
+          tileUrlFunction: (coordinate) =>
+            rasterTileUrl(raster, rasterChannelsRef.current[raster.raster_id], coordinate),
           interpolate: true,
           wrapX: false,
           transition: 0
@@ -1936,7 +2112,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         preload: 1,
         visible: raster.visible,
         opacity: raster.opacity,
-        zIndex: 0
+        zIndex: layerZRef.current[rasterKey(raster.raster_id)] ?? 0
       });
       layersRef.current.set(rasterKey(raster.raster_id), layer);
       allLayers.push(layer);
@@ -1972,38 +2148,9 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         preload: 1,
         visible: overlay.visible,
         opacity: overlay.opacity,
-        zIndex: 30
+        zIndex: layerZRef.current[overlayKey(overlay.overlay_id)] ?? 18
       });
       layersRef.current.set(overlayKey(overlay.overlay_id), layer);
-      allLayers.push(layer);
-    }
-
-    for (const expression of project.expressions) {
-      const tileGrid = new TileGrid({
-        extent,
-        origin: [xmin, -ymin],
-        resolutions: viewResolutions(overlayLevels),
-        tileSize: defaultTileSize
-      });
-      const source = new ViewerTileSource({
-        projection: mapProjection,
-        tileGrid,
-        tileUrlFunction: (coordinate) => expressionTileUrl(
-          expression,
-          expressionViewStates[expression.expression_id],
-          overlayLevels,
-          coordinate
-        ),
-        wrapX: false
-      });
-      const layer = createViewerTileLayer({
-        source,
-        visible: expression.available && expression.visible,
-        opacity: expression.opacity,
-        zIndex: 10
-      });
-      expressionSourcesRef.current.set(expression.expression_id, source);
-      layersRef.current.set(expressionKey(expression.expression_id), layer);
       allLayers.push(layer);
     }
 
@@ -2024,6 +2171,13 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       })
     });
     map.getView().fit(extent, { padding: [24, 24, 24, 24] });
+    // where this browser last was in this project (a region a link names wins: it is fitted
+    // after this)
+    const place = loadMapPlace(project.project_id);
+    if (place) {
+      map.getView().setCenter(place.center);
+      map.getView().setResolution(place.resolution);
+    }
 
     const coarsePointer = window.matchMedia("(pointer: coarse)").matches;
     const hover = new Select({
@@ -2376,9 +2530,18 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     map.getViewport().addEventListener("webglcontextrestored", restoreRendering, true);
 
     mapRef.current = map;
+    let placeTimer: number | undefined;
     map.on("moveend", () => {
       const center = map.getView().getCenter();
       if (center) onViewCenterChangeRef.current?.([center[0], -center[1]]);
+      const resolution = map.getView().getResolution();
+      window.clearTimeout(placeTimer);
+      if (center && resolution) {
+        placeTimer = window.setTimeout(
+          () => saveMapPlace(project.project_id, { center: [center[0], center[1]], resolution }),
+          400
+        );
+      }
     });
     map.on("loadstart", () => onDepthLoadingChange?.(true));
     map.on("loadend", () => onDepthLoadingChange?.(false));
@@ -2415,6 +2578,22 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     };
   }, [project.project_id]);
 
+  // a fluorescence raster's channels changed: its tiles are asked for again with them
+  useEffect(() => {
+    rasterChannelsRef.current = rasterChannelStates;
+    for (const raster of project.rasters) {
+      if (!(raster.channel_display ?? []).length) continue;
+      const source = layersRef.current.get(rasterKey(raster.raster_id))?.getSource();
+      if (source instanceof ViewerTileSource) {
+        const state = rasterChannelStates[raster.raster_id];
+        source.setTileUrlFunction(
+          (coordinate) => rasterTileUrl(raster, state, coordinate),
+          `${raster.tile_url}#${rasterChannelQuery(state) ?? "none"}`
+        );
+      }
+    }
+  }, [rasterChannelStates, project]);
+
   useEffect(() => {
     for (const raster of project.rasters) {
       if (!raster.depth) continue;
@@ -2447,7 +2626,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       source,
       visible: setting?.visible ?? group.spec.visible,
       opacity: (setting?.opacity ?? group.spec.opacity) * focusOpacity,
-      zIndex: groupId === zoneGroupIdRef.current ? 19 : group.spec.editable ? 21 : 20,
+      zIndex: layerZRef.current[groupKey(groupId)] ?? (group.spec.editable ? 17 : 16),
       properties: { bruegelGroupId: groupId }
     });
     layersRef.current.set(groupKey(groupId), layer);
@@ -2509,6 +2688,34 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
   useEffect(() => {
     if (profileGroupId) selectedFeatures().forEach((feature) => feature.changed());
   }, [cellViewDensityRevision, emphasizedGroupId, profileDisplayMode, profileGroupId, profileLineWeight, comparisonStyles]);
+
+  // The slide's capture area (Visium HD): where the bins can be, a faint dashed line, so the
+  // straight edges of the data read as the slide's and not as missing tissue.
+  const outlineKey = JSON.stringify(project.expressions.map((expression) => expression.outline ?? null));
+  useEffect(() => {
+    const map = mapRef.current;
+    const outlines = project.expressions.flatMap((expression) => (expression.outline ? [expression.outline] : []));
+    if (!map || outlines.length === 0) return;
+    const features = outlines.map((corners) => {
+      const ring = [...corners, corners[0]].map(([x, y]) => [x, -y]);
+      return new OlFeature(new OlPolygon([ring]));
+    });
+    const source = new VectorSource({ features, wrapX: false });
+    const layer = new VectorLayer({
+      source,
+      zIndex: 35,
+      style: [
+        new Style({ stroke: new Stroke({ color: "rgba(255, 255, 255, 0.55)", width: 3 }) }),
+        new Style({ stroke: new Stroke({ color: "rgba(40, 44, 52, 0.55)", width: 1, lineDash: [8, 6] }) })
+      ]
+    });
+    map.addLayer(layer);
+    return () => {
+      map.removeLayer(layer);
+      layer.dispose();
+      source.dispose();
+    };
+  }, [outlineKey]);
 
   const reviewKey = JSON.stringify(reviewRegions ?? []);
   useEffect(() => {
@@ -2777,17 +2984,349 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     }
   }, [overlayViewStates, project, pulsingOverlayGroupsKey]);
 
+  // segmentations: one WebGL layer each, outlines zoomed in and dots zoomed out
   useEffect(() => {
-    for (const expression of project.expressions) {
-      const source = expressionSourcesRef.current.get(expression.expression_id);
+    const map = mapRef.current;
+    if (!map) return;
+    const made: CellsLayer[] = [];
+    for (const spec of project.cells ?? []) {
+      if (!spec.available) continue;
+      const key = `cells:${spec.layer_id}`;
+      if (layersRef.current.has(key)) continue;
+      const setting = layerSettingsRef.current[key];
+      const layer = new CellsLayer({ spec, zIndex: layerZRef.current[key] ?? 11, visible: setting?.visible ?? spec.visible, opacity: setting?.opacity ?? spec.opacity });
+      layersRef.current.set(key, layer);
+      map.addLayer(layer);
+      made.push(layer);
+    }
+    // the cell pointed at, once the pointer rests: its id and its type in each table
+    const tip = document.createElement("div");
+    tip.className = "puncta-tip cells-tip";
+    tip.hidden = true;
+    map.getViewport().appendChild(tip);
+    let timer = 0;
+    let asked = 0;
+    const key = map.on("pointermove", (event) => {
+      window.clearTimeout(timer);
+      tip.hidden = true;
+      const specs = (project.cells ?? []).filter((spec) => {
+        const layer = layersRef.current.get(`cells:${spec.layer_id}`);
+        return spec.available && layer instanceof CellsLayer && layer.getVisible();
+      });
+      if (!specs.length || event.dragging) return;
+      const [x, y] = [event.coordinate[0], -event.coordinate[1]];
+      const pixel = event.pixel;
+      timer = window.setTimeout(async () => {
+        const mine = ++asked;
+        const lines: string[] = [];
+        for (const spec of specs) {
+          const url = new URL(spec.at_url, window.location.href);
+          url.searchParams.set("x", x.toFixed(1));
+          url.searchParams.set("y", y.toFixed(1));
+          try {
+            const got = (await (await fetch(url)).json()) as { cell: string | null; types?: Record<string, string | null> };
+            if (!got.cell) continue;
+            const types = Object.entries(got.types ?? {}).map(([id, v]) => `${spec.types.find((t) => t.types_id === id)?.label ?? id}: ${v ?? "none"}`);
+            lines.push([`${spec.label} · cell ${got.cell}`, ...types].join(" · "));
+          } catch {
+            // no cell under the pointer that could be read
+          }
+        }
+        if (mine !== asked || !lines.length) return;
+        tip.textContent = lines.join("\n");
+        // below a dot's tip, when one is shown
+        tip.style.left = `${pixel[0] + 12}px`;
+        tip.style.top = `${pixel[1] + 36}px`;
+        tip.hidden = false;
+      }, 180);
+    });
+    return () => {
+      window.clearTimeout(timer);
+      unByKey(key);
+      tip.remove();
+      for (const layer of made) {
+        map.removeLayer(layer);
+        layer.dispose();
+        for (const [k, l] of layersRef.current) if (l === layer) layersRef.current.delete(k);
+      }
+    };
+  }, [project]);
+
+  useEffect(() => {
+    for (const spec of project.cells ?? []) {
+      const layer = layersRef.current.get(`cells:${spec.layer_id}`);
+      const state = cellViewStates[spec.layer_id];
+      if (!(layer instanceof CellsLayer) || !state) continue;
+      const by = state.color_by;
+      const data = by ? cellTypes[`${spec.layer_id}/${by}`] ?? null : null;
+      const hidden = new Set(by ? state.hidden[by] ?? [] : []);
+      layer.setStyle({
+        color: state.color,
+        fill: state.fill,
+        dotSize: 3,
+        selected: cellSelection?.layerId === spec.layer_id ? cellSelection.cells : null,
+        gene: state.gene ? cellGenes[`${spec.layer_id}/${state.gene}`] ?? null : null,
+        types: by && data ? { data, colors: typeColors(spec, by, data, state), hidden: data.categories.map((c) => hidden.has(c)), noneColor: NO_TYPE_COLOR, noneHidden: hidden.has("") } : null
+      });
+    }
+  }, [cellViewStates, cellTypes, project, cellSelection, cellGenes]);
+
+  // the cell pointed at (here or in an embedding): a ring at its centre
+  const hoverLayerRef = useRef<VectorLayer<VectorSource<VectorFeature>> | null>(null);
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const source = new VectorSource<VectorFeature>({ wrapX: false });
+    const layer = new VectorLayer({
+      source,
+      zIndex: 60,
+      style: new Style({ image: new CircleStyle({ radius: 9, stroke: new Stroke({ color: "#ffffff", width: 2.5 }) }) })
+    });
+    map.addLayer(layer);
+    hoverLayerRef.current = layer;
+    return () => {
+      map.removeLayer(layer);
+      hoverLayerRef.current = null;
+    };
+  }, [project]);
+  useEffect(() => {
+    const source = hoverLayerRef.current?.getSource();
+    if (!source) return;
+    source.clear();
+    const centres = hoverCell ? cellCentres[hoverCell.layerId] : null;
+    if (!hoverCell || !centres) return;
+    const x = centres.x[hoverCell.n];
+    const y = centres.y[hoverCell.n];
+    if (!Number.isNaN(x)) source.addFeature(new OlFeature(new OlPoint([x, -y])));
+  }, [hoverCell, cellCentres]);
+
+  // choosing cells on the map: the cell nearest a click (Explore, off any shape), the cells
+  // whose centre is inside an outline drawn around them; the cell pointed at
+  const gridsRef = useRef(new globalThis.Map<CellPoints, PointGrid>());
+  const gridOf = (points: CellPoints): PointGrid => {
+    let grid = gridsRef.current.get(points);
+    if (!grid) {
+      grid = new PointGrid(points, 512);
+      gridsRef.current.set(points, grid);
+    }
+    return grid;
+  };
+  const shownCellLayers = (): CellLayerSpec[] => (project.cells ?? []).filter((spec) => {
+    const layer = layersRef.current.get(`cells:${spec.layer_id}`);
+    return spec.available && layer instanceof CellsLayer && layer.getVisible() && cellCentres[spec.layer_id];
+  });
+  const cellHandlersRef = useRef({ onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking, cellCentres });
+  cellHandlersRef.current = { onCellHover, onCellChoose, shownCellLayers, gridOf, cellPicking, cellCentres };
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const nearest = (coordinate: number[], pixels: number) => {
+      const resolution = map.getView().getResolution() ?? 1;
+      for (const spec of cellHandlersRef.current.shownCellLayers()) {
+        const grid = cellHandlersRef.current.gridOf(cellCentres[spec.layer_id]!);
+        const n = grid.nearest(coordinate[0], -coordinate[1], pixels * resolution);
+        if (n !== null) return { layerId: spec.layer_id, n };
+      }
+      return null;
+    };
+    let last: string | null = null;
+    const move = map.on("pointermove", (event) => {
+      const h = cellHandlersRef.current;
+      if (event.dragging || !h.onCellHover) return;
+      const resolution = map.getView().getResolution() ?? 1;
+      // the cell at the pointer: its centre within about a cell's reach
+      const found = nearest(event.coordinate, Math.max(8, 6 / resolution));
+      const key = found ? `${found.layerId}/${found.n}` : null;
+      if (key === last) return;
+      last = key;
+      for (const spec of h.shownCellLayers()) if (spec.layer_id !== found?.layerId) h.onCellHover(spec.layer_id, null);
+      if (found) h.onCellHover(found.layerId, found.n);
+    });
+    const click = map.on("singleclick", (event) => {
+      const h = cellHandlersRef.current;
+      if (!h.cellPicking || !h.onCellChoose) return;
+      const onShape = map.forEachFeatureAtPixel(event.pixel, () => true, { layerFilter: (l) => l instanceof VectorLayer && l !== hoverLayerRef.current, hitTolerance: 3 });
+      if (onShape) return;
+      const resolution = map.getView().getResolution() ?? 1;
+      const found = nearest(event.coordinate, Math.max(8, 6 / resolution));
+      const add = event.originalEvent.shiftKey || event.originalEvent.ctrlKey || event.originalEvent.metaKey;
+      if (found) h.onCellChoose(found.layerId, [found.n], add ? "add" : "replace");
+      else if (!add) for (const spec of h.shownCellLayers()) h.onCellChoose(spec.layer_id, [], "replace");
+    });
+    return () => {
+      unByKey(move);
+      unByKey(click);
+    };
+  }, [project, cellCentres]);
+  // the lasso stays while it is on: made again mid-drag (each render, when it followed the
+  // centres), it lost the outline being drawn and only clicks chose cells
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !cellLasso) return;
+    const draw = new Draw({ type: "Polygon", freehand: true, style: LASSO_STYLE });
+    const keys = trackModifiers(map.getTargetElement());
+    draw.on("drawend", (event) => {
+      const geometry = event.feature.getGeometry();
+      if (!(geometry instanceof OlPolygon)) return;
+      const outline = geometry.getCoordinates()[0].map(([x, y]) => [x, -y] as [number, number]);
+      const h = cellHandlersRef.current;
+      const how = keys.alt() ? "remove" : keys.shift() ? "add" : "replace";
+      for (const spec of h.shownCellLayers()) {
+        const inside = h.gridOf(h.cellCentres[spec.layer_id]!).inside(outline);
+        h.onCellChoose?.(spec.layer_id, inside, how);
+      }
+    });
+    map.addInteraction(draw);
+    return () => {
+      map.removeInteraction(draw);
+      keys.dispose();
+    };
+  }, [cellLasso]);
+
+  // the map follows its frame's size (an embedding opened beside it takes room)
+  useEffect(() => {
+    const target = targetRef.current;
+    if (!target) return;
+    const observer = new ResizeObserver(() => mapRef.current?.updateSize());
+    observer.observe(target);
+    return () => observer.disconnect();
+  }, []);
+
+  // transcripts as puncta: one WebGL layer each, drawn in the browser from the transcripts
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const made: PunctaLayer[] = [];
+    for (const spec of project.transcripts ?? []) {
+      if (!spec.available) continue;
+      const key = `transcripts:${spec.layer_id}`;
+      if (layersRef.current.has(key)) continue;
+      const setting = layerSettingsRef.current[key];
+      const layer = new PunctaLayer({
+        spec,
+        zIndex: layerZRef.current[key] ?? 12,
+        visible: setting?.visible ?? spec.visible,
+        opacity: setting?.opacity ?? spec.opacity,
+        onStatus: (status) => onTranscriptStatusRef.current?.(spec.layer_id, status)
+      });
+      layersRef.current.set(key, layer);
+      map.addLayer(layer);
+      made.push(layer);
+    }
+    // a dot pointed at: its gene, plane and place
+    const tip = document.createElement("div");
+    tip.className = "puncta-tip";
+    tip.hidden = true;
+    map.getViewport().appendChild(tip);
+    const names = new globalThis.Map<string, string[]>();
+    for (const spec of project.transcripts ?? []) {
+      if (!spec.available || !spec.names_url) continue;
+      void fetch(new URL(spec.names_url, window.location.href))
+        .then((r) => r.json())
+        .then((n: string[]) => names.set(spec.layer_id, n))
+        .catch(() => undefined);
+    }
+    const key = map.on("pointermove", (event) => {
+      let shown = false;
+      for (const spec of project.transcripts ?? []) {
+        const layer = layersRef.current.get(`transcripts:${spec.layer_id}`);
+        if (!(layer instanceof PunctaLayer) || !layer.getVisible()) continue;
+        const resolution = map.getView().getResolution() ?? 1;
+        const hit = layer.pick(event.coordinate, 6 * resolution);
+        if (!hit) continue;
+        const name = names.get(spec.layer_id)?.[hit.gene] ?? `gene ${hit.gene}`;
+        tip.textContent = `${name} · plane ${hit.z} · x ${hit.x.toFixed(0)}, y ${hit.y.toFixed(0)}`;
+        tip.style.left = `${event.pixel[0] + 12}px`;
+        tip.style.top = `${event.pixel[1] + 12}px`;
+        shown = true;
+        break;
+      }
+      tip.hidden = !shown;
+    });
+    return () => {
+      unByKey(key);
+      tip.remove();
+      for (const layer of made) {
+        map.removeLayer(layer);
+        layer.dispose();
+        for (const [k, l] of layersRef.current) if (l === layer) layersRef.current.delete(k);
+      }
+    };
+  }, [project]);
+
+  useEffect(() => {
+    for (const spec of project.transcripts ?? []) {
+      const layer = layersRef.current.get(`transcripts:${spec.layer_id}`);
+      const state = transcriptViewStates[spec.layer_id];
+      if (!(layer instanceof PunctaLayer) || !state) continue;
+      layer.setStyle({
+        genes: state.genes.filter((g) => !g.hidden).map((g) => ({ index: g.gene.index, color: g.color, size: g.size })),
+        all: state.all,
+        planes: state.planes,
+        scoreMin: state.score_min ?? null
+      });
+    }
+  }, [transcriptViewStates, project]);
+
+  // the expression layers: made when added, removed when taken out, each its own genes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+    const [xmin, ymin, xmax, ymax] = project.coordinate_extent;
+    const levels = overlayLevelCount(project);
+    const tileSize = project.rasters.find((raster) => raster.available)?.tile_size ?? 256;
+    const wanted = new Set(expressionLayers.map((item) => item.layerId));
+    for (const [layerId] of expressionSourcesRef.current) {
+      if (wanted.has(layerId)) continue;
+      const layer = layersRef.current.get(expressionKey(layerId));
+      if (layer) {
+        map.removeLayer(layer);
+        layer.dispose();
+      }
+      layersRef.current.delete(expressionKey(layerId));
+      expressionSourcesRef.current.delete(layerId);
+    }
+    for (const { layerId, expression } of expressionLayers) {
+      if (expressionSourcesRef.current.has(layerId)) continue;
+      const source = new ViewerTileSource({
+        projection: mapProjectionRef.current!,
+        tileGrid: new TileGrid({
+          extent: [xmin, -ymax, xmax, -ymin],
+          origin: [xmin, -ymin],
+          resolutions: viewResolutions(levels),
+          tileSize
+        }),
+        tileUrlFunction: () => undefined,
+        wrapX: false
+      });
+      const setting = layerSettingsRef.current[expressionKey(layerId)];
+      const layer = createViewerTileLayer({
+        source,
+        visible: expression.available && (setting?.visible ?? expression.visible),
+        opacity: setting?.opacity ?? expression.opacity,
+        zIndex: layerZRef.current[expressionKey(layerId)] ?? 10
+      });
+      expressionSourcesRef.current.set(layerId, source);
+      layersRef.current.set(expressionKey(layerId), layer);
+      map.addLayer(layer);
+    }
+  }, [expressionLayers, project]);
+
+  useEffect(() => {
+    for (const { layerId, expression } of expressionLayers) {
+      const source = expressionSourcesRef.current.get(layerId);
       if (!source) continue;
-      const state = expressionViewStates[expression.expression_id];
+      const state = expressionViewStates[layerId];
       source.setTileUrlFunction((coordinate) =>
         expressionTileUrl(expression, state, overlayLevelCount(project), coordinate)
       );
       source.refresh();
     }
-  }, [expressionViewStates, project]);
+  }, [expressionViewStates, expressionLayers, project]);
+
+  useEffect(() => {
+    for (const [key, z] of Object.entries(layerZ)) layersRef.current.get(key)?.setZIndex(z);
+  }, [layerZ]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2798,7 +3337,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!spec || !groupIsEditable(groupId) || !source || !spec.geometry_types.includes(drawMode)) return;
     const olType = drawMode === "polygon" ? "Polygon" : drawMode === "point" ? "Point" : "LineString";
     const profileOutline = groupId === profileGroupId && olType === "Polygon";
-    const freehand = profileOutline && profileDrawing.freehand;
+    // Freehand traces the outlines of every polygon group, not only a profile's cells.
+    const freehand = olType === "Polygon" && profileDrawing.freehand;
     const space = holdSpaceToPan(map.getTargetElement());
     const shift = trackShift(map.getTargetElement());
     const tracing = freehandTracing(freehand, space, sketchingRef);
@@ -2815,7 +3355,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     draw.on("drawend", (event) => {
       const geometry = event.feature.getGeometry();
       const resolution = map.getView().getResolution();
-      if (profileOutline && geometry instanceof OlPolygon && resolution) {
+      // A profile's outlines are always cleaned up; another group's when they were traced.
+      if ((profileOutline || tracing.traced()) && geometry instanceof OlPolygon && resolution) {
         const { trimWidth, smoothing } = profileDrawingRef.current;
         try {
           const cleaned = cleanDrawnOutline(geometry.getCoordinates()[0], trimWidth * resolution, smoothing * resolution);
@@ -2837,6 +3378,11 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       event.feature.setId(identifier);
       event.feature.set("_bruegel_group", groupId, true);
       if (profileOutline) finishBoundary(source, event.feature, [], shift.held());
+      else if (olType === "Polygon" && !settleInGroup(source, event.feature, shift.held())) {
+        onOperationErrorRef.current(`The new outline lies inside other shapes of ${spec.label}; hold Shift while finishing it to cut it out of them instead.`);
+        queueMicrotask(() => source.removeFeature(event.feature));
+        return;
+      }
       queueMicrotask(() => {
         setSelectedFeatures([event.feature], event.feature);
         emitGroup(groupId);
@@ -2860,8 +3406,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   useEffect(() => {
     const map = mapRef.current;
-    const source = profileGroupId ? sourcesRef.current.get(profileGroupId) : null;
-    if (!map || !source || !profileGroupId || !lassoMode) return;
+    // The profile's cells; without a profile, the shapes of the group being edited.
+    const lassoGroupId = profileGroupId ?? activeGroupId;
+    const source = lassoGroupId ? sourcesRef.current.get(lassoGroupId) : null;
+    if (!map || !source || !lassoGroupId || !lassoMode) return;
     const draw = new Draw({ type: "Polygon", freehand: true });
     draw.on("drawend", (event) => {
       const lasso = event.feature.getGeometry();
@@ -2869,8 +3417,10 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       const lassoCoordinates = polygonCoordinates(lasso);
       if (!lassoCoordinates) return;
       const cells = source.getFeatures().filter((feature) => {
-        if (feature.get("annotation_kind") !== "Cell") return false;
+        if (profileGroupId && feature.get("annotation_kind") !== "Cell") return false;
         const geometry = feature.getGeometry();
+        if (geometry instanceof OlPoint) return lasso.intersectsCoordinate(geometry.getCoordinates());
+        if (geometry instanceof OlLineString) return geometry.getCoordinates().every((point) => lasso.intersectsCoordinate(point));
         const coordinates = geometry ? polygonCoordinates(geometry) : null;
         if (!coordinates) return false;
         try {
@@ -2885,7 +3435,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     return () => {
       map.removeInteraction(draw);
     };
-  }, [lassoMode, profileGroupId]);
+  }, [lassoMode, profileGroupId, activeGroupId]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -2900,7 +3450,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
     if (!polygonCoordinates(subject)) return;
 
     // Areas are traced like new outlines: freehand when that is on, and cleaned up the same way.
-    const freehand = Boolean(profileGroupId) && profileDrawing.freehand;
+    const freehand = profileDrawing.freehand;
     const space = holdSpaceToPan(map.getTargetElement());
     const shift = trackShift(map.getTargetElement());
     const tracing = freehandTracing(freehand, space, sketchingRef);
@@ -2940,6 +3490,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
         );
         // A shape grown by an added area is cleaned up as a new outline is.
         if (polygonOperation === "union" && groupId === profileGroupId) finishBoundary(source, selected, [], shift.held());
+        else if (polygonOperation === "union") settleInGroup(source, selected, shift.held());
         emitGroup(groupId, true);
       } catch (error) {
         onOperationErrorRef.current(
@@ -2965,7 +3516,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
 
   useEffect(() => {
     const map = mapRef.current;
-    const selected = focusedFeatureRef.current;
+    const selected = focusedFeatureRef.current ?? (selectedFeatures().length === 1 ? selectedFeatures()[0] : null);
     const groupId = String(selected?.get("_bruegel_group") ?? "");
     const source = sourcesRef.current.get(groupId);
     const subject = selected?.getGeometry();
@@ -2973,7 +3524,8 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       !map ||
       !splitNucleusMode ||
       !selected ||
-      !["Cell", "Nucleus"].includes(String(selected.get("annotation_kind"))) ||
+      // in the profile's group only cells and nuclei split; in any other group every polygon does
+      (groupId === profileGroupId && !["Cell", "Nucleus"].includes(String(selected.get("annotation_kind")))) ||
       !source ||
       !groupIsEditable(groupId) ||
       !subject ||
@@ -3231,7 +3783,7 @@ export const MapEditor = forwardRef<MapEditorHandle, MapEditorProps>(function Ma
       ? "fill"
       : drawMode || lassoMode || polygonOperation || splitNucleusMode
         ? "draw"
-        : vertexMode ? `vertex-${vertexMode}` : undefined;
+        : vertexMode ? `vertex-${vertexMode}` : cellLasso ? "cell-lasso" : undefined;
 
   return (
     <>

@@ -1,5 +1,6 @@
 import { searchExpression,searchGenes,useDebouncedSearch } from "./debouncedSearch";
 import { useEffect,useId,useRef,useState } from "react";
+import { createPortal } from "react-dom";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
 ANNOTATION_PALETTE,cellTypeChoices
@@ -10,11 +11,15 @@ CellTranscriptDensityResponse,
 CellViewColorBy,
 ExpressionFeature,
 ExpressionLayerSpec,
-ExpressionViewState,OverlayCategory,
+ExpressionGene,ExpressionViewState,OverlayCategory,
 OverlayLayerSpec,
 OverlayViewState,VectorGroupSpec
 } from "./types";
 import { Caret,ToolIcon,EyeIcon } from "./workbenchWidgets";
+import { ExpressionRange, useHistogram } from "./ExpressionRange";
+import { channelIndices } from "./layerStack";
+import { GeneCombobox } from "./geneInput";
+import { LayerList } from "./layerList";
 import { DEFAULT_PROFILE_CLASS_VIEW,type ProfileClassView } from "./profileClasses";
 
 export function CellViewControls({
@@ -399,7 +404,7 @@ export function OverlayControl({
           ) : (
             <p className="expression-prompt">Configure colours and genes to render transcripts.</p>
           )}
-          {configureOpen && (
+          {configureOpen && createPortal(
             <div className="overlay-drawer-dock">
               <section
                 ref={configureModalRef}
@@ -590,7 +595,8 @@ export function OverlayControl({
                   </div>
                 </div>
               </section>
-            </div>
+            </div>,
+            configureButtonRef.current?.closest(".workbench") ?? document.body
           )}
         </div>
       )}
@@ -598,124 +604,270 @@ export function OverlayControl({
   );
 }
 
+/** Colours for genes shown together: bright enough on H&E, told apart from each other. */
+export const GENE_COLORS = ["#00e676", "#2979ff", "#ffea00", "#ff1744", "#00e5ff", "#ff9100", "#d500f9", "#ffffff", "#76ff03", "#f50057"];
+
 export function ExpressionControl({
   expression,
+  label,
   setting,
   viewState,
   onLayerChange,
-  onViewStateChange
+  onViewStateChange,
+  onRemove,
+  otherColors = [],
+  foldWhenHidden = false
 }: {
   expression: ExpressionLayerSpec;
+  /** the layer's name, when it is not the expression's own (an added layer) */
+  label?: string;
   setting?: { visible: boolean; opacity: number };
   viewState?: ExpressionViewState;
   onLayerChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
   onViewStateChange: (change: Partial<ExpressionViewState>) => void;
+  /** takes an added layer out */
+  onRemove?: () => void;
+  /** colours the other expression layers use: a new gene takes another */
+  otherColors?: string[];
+  /** the genes and the gene box only while the layer is shown (Studio) */
+  foldWhenHidden?: boolean;
 }) {
-  const [query, setQuery] = useState("");
-  const selected = viewState?.feature ?? null;
-  const search = useDebouncedSearch(expression.available ? expression.search_url : null, query, searchExpression);
+  const [setFormOpen, setSetFormOpen] = useState(false);
+  const [setNote, setSetNote] = useState<string | null>(null);
+  const genes = viewState?.genes ?? [];
+  const canSet = Boolean(expression.resolve_url && expression.set_histogram_url);
 
-  function selectFeature(feature: ExpressionFeature): void {
+  function nextColor(): string {
+    const own = new Set(genes.map((gene) => gene.color));
+    const used = new Set([...own, ...otherColors]);
+    return GENE_COLORS.find((candidate) => !used.has(candidate))
+      ?? GENE_COLORS.find((candidate) => !own.has(candidate))
+      ?? GENE_COLORS[genes.length % GENE_COLORS.length];
+  }
+
+  // a new gene or set goes on top
+  function addFeature(feature: ExpressionFeature): void {
     onLayerChange({ visible: true });
+    if (genes.some((gene) => !gene.set && gene.feature.feature_index === feature.feature_index)) return;
     onViewStateChange({
-      feature,
-      vmin: String(feature.default_vmin),
-      vmax: String(feature.default_vmax)
-    });
-    search.dismiss();
-  }
-
-  function resetRange(): void {
-    if (!selected) return;
-    onViewStateChange({
-      vmin: String(selected.default_vmin),
-      vmax: String(selected.default_vmax)
+      genes: [{ feature, color: nextColor(), vmin: shortNumber(feature.default_vmin), vmax: shortNumber(feature.default_vmax) }, ...genes]
     });
   }
 
+  function addSet(name: string, features: ExpressionFeature[], range: [number, number], missing: string[]): void {
+    onLayerChange({ visible: true });
+    setSetFormOpen(false);
+    setSetNote(missing.length ? `${name}: not in this layer, left out: ${missing.join(", ")}` : null);
+    onViewStateChange({
+      genes: [{
+        feature: features[0],
+        set: { name, features },
+        color: nextColor(),
+        vmin: shortNumber(range[0]),
+        vmax: shortNumber(range[1])
+      }, ...genes]
+    });
+  }
+
+  function updateGene(index: number, change: Partial<ExpressionGene>): void {
+    onViewStateChange({ genes: genes.map((gene, at) => (at === index ? { ...gene, ...change } : gene)) });
+  }
+
+  function removeGene(index: number): void {
+    onViewStateChange({ genes: genes.filter((_, at) => at !== index) });
+  }
+
+  const keys = genes.map(geneKey);
   return (
     <div className="expression-control">
       <LayerControl
-        label={expression.label}
+        label={label ?? expression.label}
         detail={
           expression.available && expression.normalization
-            ? `log1p ${expression.normalization.layer}, target ${expression.normalization.target_sum.toLocaleString()}`
+            ? expression.normalization.method === "log1p_count"
+              ? `log1p ${expression.normalization.layer} per bin`
+              : `log1p ${expression.normalization.layer}, target ${(expression.normalization.target_sum ?? 0).toLocaleString()}`
             : "Unavailable"
         }
         color="#ad5f74"
         disabled={!expression.available}
         setting={setting}
         onChange={onLayerChange}
+        onRemove={onRemove}
       />
-      {expression.available && (
+      {expression.available && (!foldWhenHidden || setting?.visible) && (
         <div className="expression-body">
           {expression.diagnostics.map((diagnostic) => (
             <p className="expression-diagnostic" key={diagnostic}>{diagnostic}</p>
           ))}
-          <label className="expression-search">
-            <span>Find gene by stable ID or symbol</span>
-            <input
-              className="pt-input"
-              type="search"
-              value={query}
-              autoComplete="off"
-              placeholder="Search genes"
-              onChange={(event) => setQuery(event.target.value)}
+          <div className="expression-add">
+            <GeneCombobox
+              searchUrl={expression.search_url}
+              label={`Add a gene to ${label ?? expression.label}`}
+              placeholder="Add a gene…"
+              taken={genes.filter((gene) => !gene.set).map((gene) => gene.feature.feature_index)}
+              disabled={genes.length >= 12}
+              onPick={addFeature}
+              onPasteList={canSet ? () => setSetFormOpen(true) : undefined}
             />
-          </label>
-          <div className="expression-search-status" role="status">
-            {search.phase === "searching" ? "Searching..." : search.error}
+            {canSet && !setFormOpen && (
+              <button
+                type="button"
+                className="marker-set-open"
+                title="Several genes as one colour: their mean in each bin"
+                onClick={() => setSetFormOpen(true)}
+              ><i className="bi bi-collection" aria-hidden="true" />Set</button>
+            )}
           </div>
-          {search.results.length > 0 && (
-            <div className="expression-results" aria-label={`${expression.label} gene search results`}>
-              {search.results.map((feature) => (
-                <button
-                  type="button"
-                  key={feature.feature_index}
-                  onClick={() => selectFeature(feature)}
-                >
-                  <span>{feature.feature_symbol ?? feature.feature_id}</span>
-                  <code>{feature.feature_id}</code>
-                  <small>{feature.nonzero_count.toLocaleString()} nonzero</small>
-                </button>
-              ))}
-            </div>
+          {canSet && setFormOpen && (
+            <MarkerSetForm
+              searchUrl={expression.search_url}
+              resolveUrl={expression.resolve_url!}
+              histogramUrl={expression.set_histogram_url!}
+              onAdd={addSet}
+              onCancel={() => setSetFormOpen(false)}
+            />
           )}
-          {selected ? (
-            <div className="selected-expression">
-              <div className="selected-expression-id">
-                <span>Selected gene</span>
-                <strong>{selected.feature_symbol ?? selected.feature_id}</strong>
-                <code>{selected.feature_id}</code>
-              </div>
-              <div className="expression-range">
-                <label>
-                  <span>vmin</span>
-                  <input
-                    className="pt-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={viewState?.vmin ?? ""}
-                    onChange={(event) => onViewStateChange({ vmin: event.target.value })}
-                  />
-                </label>
-                <label>
-                  <span>vmax</span>
-                  <input
-                    className="pt-input"
-                    type="text"
-                    inputMode="decimal"
-                    value={viewState?.vmax ?? ""}
-                    onChange={(event) => onViewStateChange({ vmax: event.target.value })}
-                  />
-                </label>
-                <Button onClick={resetRange}>Reset range</Button>
-              </div>
+          {setNote && <p className="expression-prompt marker-set-message">{setNote}</p>}
+          {genes.length > 0 ? (
+            <div className="expression-genes" aria-label={`${expression.label} genes shown`}>
+              <LayerList
+                order={keys}
+                label="Genes, top first"
+                labelOf={(key) => {
+                  const gene = genes[keys.indexOf(key)];
+                  return gene ? geneName(gene) : key;
+                }}
+                render={(key) => {
+                  const index = keys.indexOf(key);
+                  const gene = genes[index];
+                  return (
+                    <ExpressionGeneRow
+                      gene={gene}
+                      histogramUrl={
+                        gene.set
+                          ? expression.set_histogram_url?.replace("{features}", channelIndices(gene)) ?? null
+                          : expression.histogram_url
+                            ? expression.histogram_url.replace("{feature_index}", String(gene.feature.feature_index))
+                            : null
+                      }
+                      onChange={(change) => updateGene(index, change)}
+                      onRemove={() => removeGene(index)}
+                    />
+                  );
+                }}
+                onMove={(key, to) => {
+                  const from = keys.indexOf(key);
+                  const moved = genes.filter((_, at) => at !== from);
+                  moved.splice(Math.max(0, Math.min(genes.length - 1, to)), 0, genes[from]);
+                  onViewStateChange({ genes: moved });
+                }}
+              />
+              {genes.length > 1 && (
+                <p className="expression-prompt">The top one is drawn over the ones below it.</p>
+              )}
             </div>
           ) : (
-            <p className="expression-prompt">Select one gene to render this layer.</p>
+            <p className="expression-prompt">Add genes, or a marker set, to show them, each in its own colour.</p>
           )}
         </div>
+      )}
+    </div>
+  );
+}
+
+function geneKey(gene: ExpressionGene): string {
+  return gene.set ? `set:${gene.set.name}:${channelIndices(gene)}` : `gene:${gene.feature.feature_index}`;
+}
+
+function geneName(gene: ExpressionGene): string {
+  return gene.set ? gene.set.name : gene.feature.feature_symbol ?? gene.feature.feature_id;
+}
+
+/** A value of a gene's range, as people read it: two decimals at most. */
+function shortNumber(value: number): string {
+  return String(Number(value.toFixed(2)));
+}
+
+/** One gene of the expression layer: its colour, name and range; the range's slider, with the
+ * gene's histogram behind it, folds out. */
+function ExpressionGeneRow({
+  gene,
+  histogramUrl,
+  onChange,
+  onRemove
+}: {
+  gene: ExpressionGene;
+  histogramUrl: string | null;
+  onChange: (change: Partial<ExpressionGene>) => void;
+  onRemove: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const histogram = useHistogram(open ? histogramUrl : null);
+  const name = geneName(gene);
+  const members = gene.set?.features.map((feature) => feature.feature_symbol ?? feature.feature_id);
+  const lo = Number(gene.vmin);
+  const hi = Number(gene.vmax);
+  const valid = Number.isFinite(lo) && Number.isFinite(hi) && hi > lo;
+  const size = gene.size ?? 1;
+  return (
+    <div className={open ? "expression-gene-item open" : "expression-gene-item"}>
+      <div className="expression-gene">
+        <input
+          type="color"
+          value={gene.color}
+          aria-label={`Colour of ${name}`}
+          onChange={(event) => onChange({ color: event.target.value })}
+        />
+        <strong title={members ? `${name}: ${members.join(", ")}` : gene.feature.feature_id}>
+          {gene.set && <i className="bi bi-collection marker-set-icon" aria-hidden="true" />}
+          {name}
+          {members && <small className="marker-set-count">{members.length}</small>}
+        </strong>
+        <button
+          type="button"
+          className="expression-gene-range"
+          aria-expanded={open}
+          title={open ? "Hide the range and size" : "Set the range (faint from, full at) and the size"}
+          onClick={() => setOpen((value) => !value)}
+        >
+          <span className={valid ? undefined : "invalid"}>{valid ? `${shortNumber(lo)} – ${shortNumber(hi)}` : "range?"}</span>
+          {size !== 1 && <span className="expression-gene-size">×{shortNumber(size)}</span>}
+          <Caret open={open} />
+        </button>
+        <button
+          type="button"
+          className="expression-gene-remove"
+          aria-label={`Remove ${name}`}
+          title={`Remove ${name}`}
+          onClick={onRemove}
+        >
+          ×
+        </button>
+      </div>
+      {open && (
+        <>
+          <ExpressionRange
+            value={valid ? [lo, hi] : [0, Math.max(gene.feature.default_vmax, 1e-6)]}
+            histogram={histogram}
+            color={gene.color}
+            onChange={([low, high]) => onChange({ vmin: String(low), vmax: String(high) })}
+          />
+          <label className="expression-gene-size-control" title="The squares, as large as a bin at ×1">
+            <span>Size</span>
+            <input
+              type="range"
+              min={0.25}
+              max={3}
+              step={0.05}
+              value={size}
+              aria-label={`Size of ${name}`}
+              onChange={(event) => onChange({ size: Number(event.target.value) })}
+              onDoubleClick={() => onChange({ size: 1 })}
+            />
+            <output>×{size.toFixed(2)}</output>
+          </label>
+        </>
       )}
     </div>
   );
@@ -729,7 +881,8 @@ export function LayerControl({
   active = false,
   setting,
   onActivate,
-  onChange
+  onChange,
+  onRemove
 }: {
   label: string;
   detail: string;
@@ -739,12 +892,14 @@ export function LayerControl({
   setting?: { visible: boolean; opacity: number };
   onActivate?: () => void;
   onChange: (change: Partial<{ visible: boolean; opacity: number }>) => void;
+  /** a layer that can be taken out (one added) */
+  onRemove?: () => void;
 }) {
   const visible = setting?.visible ?? false;
   const opacity = setting?.opacity ?? 1;
   const [expanded, setExpanded] = useState(false);
   return (
-    <div className={`layer-control ${active ? "active" : ""} ${disabled ? "disabled" : ""}`}>
+    <div className={`layer-control ${active ? "active" : ""} ${disabled ? "disabled" : ""}${onRemove ? " removable" : ""}`}>
       <div className="layer-main">
         <label className="visibility-toggle" title={visible ? "Hide layer" : "Show layer"}>
           <input
@@ -769,6 +924,15 @@ export function LayerControl({
           disabled={disabled}
           onClick={() => setExpanded(!expanded)}
         ><Caret open={expanded} /></button>
+        {onRemove && (
+          <button
+            type="button"
+            className="layer-remove"
+            aria-label={`Remove the layer ${label}`}
+            title="Remove this layer"
+            onClick={onRemove}
+          ><i className="bi bi-x-lg" aria-hidden="true" /></button>
+        )}
       </div>
       {expanded && (
         <label className="opacity-control">
@@ -870,5 +1034,114 @@ export function ProfileClassLegend({ rows, view, onChange }: {
         })}
       </div>
     </div>
+  );
+}
+
+/** A marker set: a name and its genes, each typed with suggestions or a list pasted at once. */
+function MarkerSetForm({
+  searchUrl,
+  resolveUrl,
+  histogramUrl,
+  onAdd,
+  onCancel
+}: {
+  searchUrl: string;
+  resolveUrl: string;
+  histogramUrl: string;
+  onAdd: (name: string, features: ExpressionFeature[], range: [number, number], missing: string[]) => void;
+  onCancel: () => void;
+}) {
+  const [name, setName] = useState("");
+  const [features, setFeatures] = useState<ExpressionFeature[]>([]);
+  const [missing, setMissing] = useState<string[]>([]);
+  const [state, setState] = useState<{ busy: boolean; message: string | null }>({ busy: false, message: null });
+
+  function addAll(more: ExpressionFeature[]): void {
+    setFeatures((current) => [
+      ...current,
+      ...more.filter((feature, at) =>
+        !current.some((other) => other.feature_index === feature.feature_index) &&
+        more.findIndex((other) => other.feature_index === feature.feature_index) === at)
+    ]);
+  }
+
+  async function paste(text: string): Promise<void> {
+    setState({ busy: true, message: null });
+    try {
+      const url = new URL(resolveUrl, window.location.href);
+      url.searchParams.set("names", text);
+      const response = await fetch(url, { headers: { Accept: "application/json" } });
+      if (!response.ok) throw new Error((await response.json().catch(() => null))?.error?.message ?? `${response.status}`);
+      const resolved = (await response.json()) as { features: ExpressionFeature[]; missing: string[] };
+      addAll(resolved.features);
+      setMissing((current) => [...new Set([...current, ...resolved.missing])]);
+      setState({ busy: false, message: null });
+    } catch (error) {
+      setState({ busy: false, message: `Could not read the genes: ${error instanceof Error ? error.message : String(error)}` });
+    }
+  }
+
+  async function submit(): Promise<void> {
+    if (features.length === 0) return;
+    setState({ busy: true, message: null });
+    const indices = features.map((feature) => feature.feature_index).join("+");
+    const histogram = await fetch(histogramUrl.replace("{features}", indices), { headers: { Accept: "application/json" } })
+      .then((reply) => (reply.ok ? reply.json() : null))
+      .catch(() => null) as { default_vmin?: number; default_vmax?: number } | null;
+    const title = name.trim() || features.slice(0, 3).map((feature) => feature.feature_symbol ?? feature.feature_id).join(" + ");
+    onAdd(title, features, [histogram?.default_vmin ?? 0, histogram?.default_vmax ?? 1], missing);
+  }
+
+  return (
+    <form
+      className="marker-set-form"
+      onSubmit={(event) => {
+        event.preventDefault();
+        void submit();
+      }}
+    >
+      <input
+        className="pt-input"
+        value={name}
+        placeholder="Name (e.g. Kupffer cells)"
+        aria-label="Name of the marker set"
+        onChange={(event) => setName(event.target.value)}
+      />
+      {features.length > 0 && (
+        <div className="marker-set-chips" aria-label="Genes of the set">
+          {features.map((feature) => {
+            const gene = feature.feature_symbol ?? feature.feature_id;
+            return (
+              <span className="marker-set-chip" key={feature.feature_index}>
+                {gene}
+                <button
+                  type="button"
+                  aria-label={`Take ${gene} out of the set`}
+                  onClick={() => setFeatures((current) => current.filter((other) => other.feature_index !== feature.feature_index))}
+                >×</button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+      <GeneCombobox
+        searchUrl={searchUrl}
+        label="Genes of the marker set"
+        placeholder={features.length ? "Another gene…" : "A gene, or paste a list…"}
+        taken={features.map((feature) => feature.feature_index)}
+        onPick={(feature) => addAll([feature])}
+        onPasteList={(text) => void paste(text)}
+      />
+      {missing.length > 0 && (
+        <p className="marker-set-message" role="status">Not in this layer: {missing.join(", ")}</p>
+      )}
+      {state.message && <p className="marker-set-message" role="status">{state.message}</p>}
+      <div className="marker-set-actions">
+        <button type="button" className="pt-button" onClick={onCancel}>Cancel</button>
+        <button type="submit" className="pt-button pt-button-primary" disabled={state.busy || features.length === 0}>
+          {state.busy ? "Reading…" : `Add set${features.length ? ` of ${features.length}` : ""}`}
+        </button>
+      </div>
+    </form>
   );
 }

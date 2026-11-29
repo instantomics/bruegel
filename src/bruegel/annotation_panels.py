@@ -16,7 +16,7 @@ import re
 import tomllib
 from collections.abc import Iterable
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -357,14 +357,33 @@ def _if_match(value: str | None) -> str | None:
     return value.strip().strip('"') if value else None
 
 
-def register_panel_routes(app: Any, catalog: Any) -> None:
-    """Register panel routes; panel directories follow the catalog's current manifests."""
+class PanelHost(Protocol):
+    """Where a host (ALN) keeps a project's panels instead of ``bruegel_panels`` folders: the
+    panels a project follows, and a panel of it saved or deleted (by whoever its guard let
+    change that project), each checked against the revision it was read at."""
+
+    def for_project(self, project_id: str) -> list[StoredPanel]: ...
+
+    def save(self, project_id: str, panel_id: str, panel: Panel, *,
+             expected_revision: str | None) -> StoredPanel: ...
+
+    def delete(self, project_id: str, panel_id: str, *, expected_revision: str) -> None: ...
+
+
+def register_panel_routes(app: Any, catalog: Any, host: PanelHost | None = None) -> None:
+    """Register panel routes; panel directories follow the catalog's current manifests (or a
+    host keeps them: ``host``). A project's own panels are read, saved and deleted under the
+    project (``/annotations/<project>/panels``), so a host's guard knows whose they are; the
+    library (``/panels``) is the folders' only."""
 
     from fastapi import Header, Request
     from fastapi.responses import JSONResponse, Response
 
     def store() -> PanelStore:
         return PanelStore(project.root for project in catalog if project.manifest_path.is_file())
+
+    def source_of(project_id: str) -> str:
+        return catalog.get(project_id).root.name
 
     @app.exception_handler(PanelError)
     async def panel_error_handler(_request: Request, error: PanelError) -> JSONResponse:
@@ -397,7 +416,39 @@ def register_panel_routes(app: Any, catalog: Any) -> None:
 
     @app.get("/api/v1/annotations/{project_id}/panels", response_model=ProjectPanelsResponse)
     def project_panels(project_id: str) -> ProjectPanelsResponse:
+        if host is not None:
+            return ProjectPanelsResponse(panels=host.for_project(project_id))
         return ProjectPanelsResponse(panels=store().for_project(project_id))
+
+    @app.put("/api/v1/annotations/{project_id}/panels/{panel_id}", response_model=StoredPanel)
+    def put_project_panel(
+        project_id: str,
+        panel_id: str,
+        body: PanelPutRequest,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> StoredPanel:
+        if host is not None:
+            return host.save(project_id, panel_id, body.panel,
+                             expected_revision=_if_match(if_match))
+        return store().save(panel_id, body.panel, expected_revision=_if_match(if_match),
+                            source=body.source or source_of(project_id))
+
+    @app.delete("/api/v1/annotations/{project_id}/panels/{panel_id}", status_code=204,
+                response_model=None, response_class=Response)
+    def delete_project_panel(
+        project_id: str, panel_id: str,
+        if_match: str | None = Header(default=None, alias="If-Match"),
+    ) -> Response:
+        revision = _if_match(if_match)
+        if revision is None:
+            raise PanelError(
+                "panel_revision_required", "Deleting a panel requires If-Match.", status_code=428
+            )
+        if host is not None:
+            host.delete(project_id, panel_id, expected_revision=revision)
+        else:
+            store().delete(panel_id, expected_revision=revision)
+        return Response(status_code=204)
 
     @app.put("/api/v1/panels/{panel_id}", response_model=StoredPanel)
     def put_panel(

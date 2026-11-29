@@ -3,13 +3,16 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import tomllib
 from dataclasses import dataclass, replace
+from dataclasses import field as _field
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ._stores import is_zip
 from .annotations import AnnotationField
 from .depth import DepthAxis
 
@@ -27,11 +30,32 @@ class StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class RasterChannelConfig(StrictModel):
+    """A channel of a fluorescence raster (``channel_display``): which plane of the image, its
+    name, colour and range (by default from the whole slide), and whether it starts shown."""
+
+    index: int = Field(ge=0)
+    name: str = Field(min_length=1)
+    color: str | None = Field(default=None, pattern=r"^#[0-9a-fA-F]{6}$")
+    minimum: float | None = None
+    maximum: float | None = None
+    visible: bool = True
+
+    @model_validator(mode="after")
+    def validate_range(self) -> RasterChannelConfig:
+        if self.minimum is not None and self.maximum is not None and self.minimum >= self.maximum:
+            raise ValueError("a channel's minimum must be smaller than its maximum")
+        return self
+
+
 class RasterConfig(StrictModel):
     raster_id: str = Field(pattern=_ID_PATTERN)
     path: str = Field(min_length=1)
     label: str | None = None
     channels: list[int] | None = None
+    #: a fluorescence image: each channel in its colour over its range, added up on black
+    #: (raster_channels.py); people switch them on and off and set colour and range
+    channel_display: list[RasterChannelConfig] = Field(default_factory=list, max_length=8)
     visible: bool = True
     opacity: float = Field(default=1.0, ge=0.0, le=1.0)
     depth: bool = False
@@ -43,11 +67,25 @@ class RasterConfig(StrictModel):
             raise ValueError("channels must contain one to three non-negative channel indices")
         return value
 
+    @model_validator(mode="after")
+    def validate_channel_display(self) -> RasterConfig:
+        if self.channel_display and (self.channels is not None or self.depth):
+            raise ValueError("channel_display draws the channels itself: no channels, no depth")
+        indices = [c.index for c in self.channel_display]
+        if len(set(indices)) != len(indices):
+            raise ValueError("channel_display names a channel twice")
+        return self
+
 
 class OverlayConfig(StrictModel):
+    """Points over the map: a table (parquet, npz) of values or of categories (genes), or a
+    section's transcript index (``transcript_index``, its folder): every transcript as a gene
+    category, read where a tile or a shape is, never whole, for annotating a whole section as
+    a field (genes in groups by colour, a cell's top genes, marker suggestions)."""
+
     overlay_id: str = Field(pattern=_ID_PATTERN)
     path: str = Field(min_length=1)
-    format: Literal["parquet", "npz"]
+    format: Literal["parquet", "npz", "transcript_index"]
     label: str | None = None
     coordinate_columns_yx: list[str] | None = None
     coordinates_key: str | None = None
@@ -62,9 +100,24 @@ class OverlayConfig(StrictModel):
     minimum: float | None = None
     maximum: float | None = None
     coordinate_transform_xy: list[float] | None = None
+    #: a transcript index's transcripts at or above this certainty only (its scores, 0 to 1)
+    certainty: float | None = Field(default=None, ge=0.0, le=1.0)
 
     @model_validator(mode="after")
     def validate_format_fields(self) -> OverlayConfig:
+        if self.format == "transcript_index":
+            if self.semantic_type != "transcripts" or self.category_column is None:
+                raise ValueError("a transcript index overlay is transcripts by gene: "
+                                 "semantic_type transcripts and a category_column (a name)")
+            if any(v is not None for v in (
+                    self.coordinate_columns_yx, self.coordinates_key, self.value_column,
+                    self.values_key, self.depth_column, self.coordinate_transform_xy,
+                    self.category_scaling_group)):
+                raise ValueError("a transcript index overlay is in project pixels already: "
+                                 "no columns, keys, depth or transform")
+            return self
+        if self.certainty is not None:
+            raise ValueError("certainty is for transcript index overlays")
         if self.depth_column is not None and (
             self.format != "parquet" or self.semantic_type != "transcripts"
         ):
@@ -103,12 +156,122 @@ class OverlayConfig(StrictModel):
         return self
 
 
+class ExpressionGeneConfig(StrictModel):
+    """A gene an expression layer starts with (a host's file names it): its symbol or id,
+    its colour and its range (by default 0 to the gene's 99th percentile where counted)."""
+
+    name: str = Field(min_length=1)
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    minimum: float | None = None
+    maximum: float | None = None
+
+    @model_validator(mode="after")
+    def validate_range(self) -> ExpressionGeneConfig:
+        if self.minimum is not None and self.maximum is not None and self.minimum >= self.maximum:
+            raise ValueError("a gene's minimum must be smaller than its maximum")
+        return self
+
+
 class ExpressionConfig(StrictModel):
     expression_id: str = Field(pattern=_ID_PATTERN)
     label: str = Field(min_length=1)
     cache_path: str = Field(min_length=1)
     visible: bool = False
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
+    #: the genes the layer starts with, the first on top (one to twelve; none: people pick)
+    genes: list[ExpressionGeneConfig] = Field(default_factory=list, max_length=12)
+
+
+class TranscriptGeneConfig(StrictModel):
+    """A gene a puncta layer starts with: its name, colour and the dots' size (screen
+    pixels)."""
+
+    name: str = Field(min_length=1)
+    color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
+    size: float = Field(default=3.0, ge=1.0, le=16.0)
+
+
+class TranscriptLayerConfig(StrictModel):
+    """Transcripts as puncta (transcript_index.py): each transcript of the genes picked a dot
+    in its gene's colour, drawn in the browser; zoomed out, sampled per gene."""
+
+    layer_id: str = Field(pattern=_ID_PATTERN)
+    label: str = Field(min_length=1)
+    #: a folder made by build_transcript_index
+    index_path: str = Field(min_length=1)
+    visible: bool = True
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    #: the genes the layer starts with, the first on top (none: people pick)
+    genes: list[TranscriptGeneConfig] = Field(default_factory=list, max_length=24)
+
+
+class CellTypesConfig(StrictModel):
+    """A table of a segmentation's cells by type (cell_index.read_cell_types): a column of the
+    cells' ids (``id_column``, else found) and one of their types (``column``)."""
+
+    types_id: str = Field(pattern=_ID_PATTERN)
+    label: str | None = None
+    #: a CSV, TSV or parquet file
+    path: str = Field(min_length=1)
+    column: str = Field(min_length=1)
+    id_column: str | None = None
+    #: a type's colour (others: the palette's, in turn)
+    colors: dict[str, str] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_colors(self) -> CellTypesConfig:
+        for name, color in self.colors.items():
+            if not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise ValueError(f"cell type {name!r}: a colour is #rrggbb")
+        return self
+
+
+class CellEmbeddingConfig(StrictModel):
+    """An embedding of a segmentation's cells (a UMAP, of all of them or of some: a zoom): a
+    table (CSV, TSV or parquet) of the cells' ids (``id_column``, else found) and their
+    positions (``x``, ``y``), shown beside the map and linked to it."""
+
+    embedding_id: str = Field(pattern=_ID_PATTERN)
+    label: str | None = None
+    path: str = Field(min_length=1)
+    id_column: str | None = None
+    x: str = "x"
+    y: str = "y"
+
+
+class CellLayerConfig(StrictModel):
+    """A segmentation's cells (cell_index.py): their outlines zoomed in, a dot each zoomed
+    out, in the layer's colour or by a table of their types."""
+
+    layer_id: str = Field(pattern=_ID_PATTERN)
+    label: str = Field(min_length=1)
+    #: a folder made by build_cell_index
+    index_path: str = Field(min_length=1)
+    visible: bool = True
+    opacity: float = Field(default=1.0, ge=0.0, le=1.0)
+    #: the outlines' colour (when no types colour them)
+    color: str = Field(default="#ffffff", pattern=r"^#[0-9a-fA-F]{6}$")
+    #: how opaque a cell's inside is when its type colours it (0: outlines only)
+    fill_opacity: float = Field(default=0.35, ge=0.0, le=1.0)
+    types: list[CellTypesConfig] = Field(default_factory=list)
+    #: the types the layer opens coloured by (a ``types_id``; none: its colour)
+    color_by: str | None = None
+    embeddings: list[CellEmbeddingConfig] = Field(default_factory=list)
+    #: the cells' counts by gene (an AnnData, CSC, in a zarr zip: 10x's
+    #: csc_cell_feature_matrix): to colour the cells by a gene
+    matrix_path: str | None = None
+
+    @model_validator(mode="after")
+    def validate_types(self) -> CellLayerConfig:
+        ids = [t.types_id for t in self.types]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"cells {self.layer_id!r}: types named twice")
+        named = [e.embedding_id for e in self.embeddings]
+        if len(set(named)) != len(named):
+            raise ValueError(f"cells {self.layer_id!r}: embeddings named twice")
+        if self.color_by is not None and self.color_by not in ids:
+            raise ValueError(f"cells {self.layer_id!r}: color_by names no types of it")
+        return self
 
 
 class FieldConfig(StrictModel):
@@ -385,9 +548,14 @@ class ProjectConfig(StrictModel):
     rasters: list[RasterConfig] = Field(min_length=1)
     overlays: list[OverlayConfig] = Field(default_factory=list)
     expressions: list[ExpressionConfig] = Field(default_factory=list)
+    transcripts: list[TranscriptLayerConfig] = Field(default_factory=list)
+    cells: list[CellLayerConfig] = Field(default_factory=list)
     groups: list[VectorGroupConfig] = Field(default_factory=list)
     annotation_profile: AnnotationProfileConfig | None = None
     depth_axis: DepthAxis | None = None
+    #: the layers' order, top first, as keys (``raster:<id>``, ``expression:<id>``,
+    #: ``overlay:<id>``, ``group:<id>``); those not named follow in the viewer's default order
+    layer_order: list[str] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_project(self) -> ProjectConfig:
@@ -403,12 +571,26 @@ class ProjectConfig(StrictModel):
             ("raster", [item.raster_id for item in self.rasters]),
             ("overlay", [item.overlay_id for item in self.overlays]),
             ("expression", [item.expression_id for item in self.expressions]),
+            ("transcripts", [item.layer_id for item in self.transcripts]),
+            ("cells", [item.layer_id for item in self.cells]),
             ("group", [item.group_id for item in self.groups]),
         ):
             if len(set(values)) != len(values):
                 raise ValueError(f"duplicate {label} IDs in project {self.project_id!r}")
         if self.annotation_profile is not None:
             _validate_annotation_profile(self.annotation_profile, self.groups)
+        keys = {
+            *(f"raster:{item.raster_id}" for item in self.rasters),
+            *(f"overlay:{item.overlay_id}" for item in self.overlays),
+            *(f"expression:{item.expression_id}" for item in self.expressions),
+            *(f"transcripts:{item.layer_id}" for item in self.transcripts),
+            *(f"cells:{item.layer_id}" for item in self.cells),
+            *(f"group:{item.group_id}" for item in self.groups),
+        }
+        if unknown := [key for key in self.layer_order if key not in keys]:
+            raise ValueError(f"layer_order names no layer of the project: {unknown}")
+        if len(set(self.layer_order)) != len(self.layer_order):
+            raise ValueError("layer_order names a layer twice")
         return self
 
 
@@ -433,13 +615,36 @@ class ResolvedRaster:
 @dataclass(frozen=True)
 class ResolvedOverlay:
     config: OverlayConfig
+    #: the table; of a transcript index its ``index.json`` (its folder: ``index_folder``)
     path: Path
+
+    @property
+    def index_folder(self) -> Path | None:
+        return self.path.parent if self.config.format == "transcript_index" else None
 
 
 @dataclass(frozen=True)
 class ResolvedExpression:
     config: ExpressionConfig
     cache_path: Path
+
+
+@dataclass(frozen=True)
+class ResolvedTranscripts:
+    config: TranscriptLayerConfig
+    index_path: Path
+
+
+@dataclass(frozen=True)
+class ResolvedCells:
+    config: CellLayerConfig
+    index_path: Path
+    #: the tables of types, by their id
+    types: dict[str, Path]
+    #: the tables of positions, by their id
+    embeddings: dict[str, Path] = _field(default_factory=dict)
+    #: the counts by gene, when it has them
+    matrix: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -465,6 +670,8 @@ class AnnotationProject:
     overlays: tuple[ResolvedOverlay, ...]
     expressions: tuple[ResolvedExpression, ...]
     groups: tuple[ResolvedVectorGroup, ...]
+    transcripts: tuple[ResolvedTranscripts, ...] = ()
+    cells: tuple[ResolvedCells, ...] = ()
 
     @property
     def project_id(self) -> str:
@@ -499,6 +706,18 @@ class AnnotationProject:
             )
         except StopIteration as error:
             raise KeyError(overlay_id) from error
+
+    def cell_layer(self, layer_id: str) -> ResolvedCells:
+        try:
+            return next(c for c in self.cells if c.config.layer_id == layer_id)
+        except StopIteration as error:
+            raise KeyError(layer_id) from error
+
+    def transcript_layer(self, layer_id: str) -> ResolvedTranscripts:
+        try:
+            return next(t for t in self.transcripts if t.config.layer_id == layer_id)
+        except StopIteration as error:
+            raise KeyError(layer_id) from error
 
     def expression(self, expression_id: str) -> ResolvedExpression:
         try:
@@ -651,6 +870,29 @@ def load_manifest(path: str | Path) -> BruegelManifest:
         raise ManifestError(f"invalid {path}: {error}") from error
 
 
+def project_from_config(
+    config: ProjectConfig | dict, root: str | Path, output_root: str | Path | None = None
+) -> AnnotationProject:
+    """A project a host made itself, without a ``bruegel.toml``: ``config`` as one
+    ``[[projects]]`` entry of a manifest, its paths relative to ``root`` (or ``output://``),
+    checked as a manifest's are. The host keeps it in its own catalog.
+
+    ``output_root``: where what is written lives, apart from what is read (ALN: a person's
+    drafts, apart from a cache that may be removed). The groups' paths are then relative to
+    it, and it is the project's output path."""
+    if not isinstance(config, ProjectConfig):
+        config = ProjectConfig.model_validate(config)
+    root = Path(root).resolve()
+    if output_root is None:
+        return _resolve_project(root / "<host>", config)
+    output = Path(output_root).resolve()
+    read = _resolve_project(
+        root / "<host>", config.model_copy(update={"groups": [], "output_path": "."})
+    )
+    groups = tuple(_resolve_group(output, output, group) for group in config.groups)
+    return replace(read, config=config, output_path=output, groups=groups)
+
+
 def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationProject:
     root = manifest_path.parent.resolve()
     output_path = _resolve_confined(root, config.output_path, "output_path")
@@ -664,19 +906,26 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
     for raster in rasters:
         if not raster.path.exists() and not raster.path.is_relative_to(output_path):
             raise ManifestError(f"raster {raster.config.raster_id!r} does not exist: {raster.path}")
-        if raster.path.exists() and not raster.path.is_dir():
-            raise ManifestError(f"OME-Zarr raster is not a directory: {raster.path}")
-        if not raster.path.name.endswith(".zarr"):
-            raise ManifestError(f"OME-Zarr raster is not a .zarr directory: {raster.path}")
+        packed = raster.path.name.endswith(".zarr.zip")
+        if raster.path.exists() and not (raster.path.is_file() if packed
+                                         else raster.path.is_dir()):
+            raise ManifestError(f"OME-Zarr raster is not a directory or a .zarr.zip file: "
+                                f"{raster.path}")
+        if not raster.path.name.endswith(".zarr") and not packed:
+            raise ManifestError(f"OME-Zarr raster is not a .zarr directory or a .zarr.zip "
+                                f"file: {raster.path}")
 
     overlays = tuple(
         ResolvedOverlay(
             overlay,
-            _resolve_confined(root, overlay.path, f"overlay {overlay.overlay_id!r}"),
+            _resolve_confined(root, overlay.path, f"overlay {overlay.overlay_id!r}")
+            / ("index.json" if overlay.format == "transcript_index" else ""),
         )
         for overlay in config.overlays
     )
     for overlay in overlays:
+        if overlay.index_folder is not None:
+            continue
         if not overlay.path.exists() and not overlay.path.is_relative_to(output_path):
             raise ManifestError(
                 f"overlay {overlay.config.overlay_id!r} does not exist: {overlay.path}"
@@ -703,9 +952,13 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
             raise ManifestError(
                 f"expression {expression.config.expression_id!r} cache_path must be below output_path"
             )
-        if expression.cache_path.exists() and not expression.cache_path.is_dir():
+        if expression.cache_path.exists() and not (
+            expression.cache_path.is_file() if is_zip(expression.cache_path)
+            else expression.cache_path.is_dir()
+        ):
             raise ManifestError(
-                f"expression {expression.config.expression_id!r} cache_path must be a directory"
+                f"expression {expression.config.expression_id!r} cache_path must be a directory "
+                "or a .zip file"
             )
 
     groups = tuple(_resolve_group(root, output_path, group) for group in config.groups)
@@ -733,6 +986,28 @@ def _resolve_project(manifest_path: Path, config: ProjectConfig) -> AnnotationPr
         overlays=overlays,
         expressions=expressions,
         groups=groups,
+        transcripts=tuple(
+            ResolvedTranscripts(
+                layer,
+                _resolve_confined(root, layer.index_path, f"transcripts {layer.layer_id!r}"),
+            )
+            for layer in config.transcripts
+        ),
+        cells=tuple(
+            ResolvedCells(
+                layer,
+                _resolve_confined(root, layer.index_path, f"cells {layer.layer_id!r}"),
+                {t.types_id: _resolve_confined(root, t.path,
+                                               f"cells {layer.layer_id!r} types {t.types_id!r}")
+                 for t in layer.types},
+                {e.embedding_id: _resolve_confined(
+                    root, e.path, f"cells {layer.layer_id!r} embedding {e.embedding_id!r}")
+                 for e in layer.embeddings},
+                (_resolve_confined(root, layer.matrix_path, f"cells {layer.layer_id!r} matrix")
+                 if layer.matrix_path else None),
+            )
+            for layer in config.cells
+        ),
     )
 
 
@@ -838,5 +1113,6 @@ __all__ = [
     "ProjectCatalog",
     "discover_annotation_projects",
     "load_manifest",
+    "project_from_config",
     "zone_choices",
 ]

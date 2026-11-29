@@ -12,6 +12,7 @@ import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
@@ -30,11 +31,22 @@ from shapely.geometry import MultiPolygon, Polygon, box, shape
 from shapely.geometry.base import BaseGeometry
 from shapely.strtree import STRtree
 from starlette.middleware.trustedhost import TrustedHostMiddleware
+from starlette.concurrency import run_in_threadpool
 
+from . import _stores as stores
+from . import raster_channels
 from ._shared_files import open_shared
 from ._tile_cache import TileCache
+from .drawing import channel_values as _channel_values
+from .drawing import draw_points
+from .drawing import expression_lattice as _expression_lattice
+from .drawing import genes_layer as _genes_layer
+from .drawing import lattice as _lattice
+from .drawing import values_rgba
+from .expression_cache import read_expression_cache
+from .view import overlay_values
 from .annotation_assistance import register_annotation_assistance_routes
-from .annotation_panels import register_panel_routes
+from .annotation_panels import PanelHost, register_panel_routes
 from .annotation_profiles import (
     CellNucleusDiagnostic,
     reconcile_cell_nucleus_annotations,
@@ -73,8 +85,8 @@ RASTER_RENDERER_VERSION = "jpeg-raster-v3"
 RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
-_OVERLAY_RENDERER_VERSION = 3
-_EXPRESSION_RENDERER_VERSION = 2
+_OVERLAY_RENDERER_VERSION = 7  # 7: a minimum the config says hides the bins at or below it
+_EXPRESSION_RENDERER_VERSION = 5
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
@@ -166,7 +178,21 @@ class DashboardResponse(ApiModel):
     restart_available: bool
 
 
+class RasterChannelDescriptor(ApiModel):
+    index: int
+    name: str
+    color: str
+    vmin: float
+    vmax: float
+    visible: bool
+
+
 class RasterDescriptor(ApiModel):
+    #: a fluorescence image's channels, each in its colour over its range (empty: an RGB
+    #: picture); the tile's address then takes channel=<index>:<rrggbb>:<low>:<high> each
+    channel_display: list[RasterChannelDescriptor] = Field(default_factory=list)
+    #: a channel's histogram over the whole slide: {channel}
+    channel_histogram_url: str = ""
     depth: bool = False
     raster_id: str
     label: str
@@ -186,7 +212,7 @@ class OverlayDescriptor(ApiModel):
     depth: bool = False
     overlay_id: str
     label: str
-    format: Literal["parquet", "npz"]
+    format: Literal["parquet", "npz", "transcript_index"]
     available: bool
     visible: bool
     opacity: float
@@ -326,9 +352,28 @@ class GroupDescriptor(ApiModel):
 
 
 class ExpressionNormalization(ApiModel):
-    method: Literal["log1p_library_size"] = "log1p_library_size"
+    #: log1p(count / library size * target sum), or log1p(count) (bins of a few counts, 2 um)
+    method: Literal["log1p_library_size", "log1p_count"] = "log1p_library_size"
     layer: str
-    target_sum: float
+    target_sum: float | None = None
+
+
+class ExpressionFeature(ApiModel):
+    feature_index: int
+    feature_id: str
+    feature_symbol: str | None = None
+    nonzero_count: int
+    default_vmin: float = 0.0
+    default_vmax: float
+
+
+class ExpressionStartGene(ApiModel):
+    """A gene the layer starts with, as its project's config names it."""
+
+    feature: ExpressionFeature
+    color: str
+    vmin: float
+    vmax: float
 
 
 class ExpressionDescriptor(ApiModel):
@@ -341,21 +386,160 @@ class ExpressionDescriptor(ApiModel):
     normalization: ExpressionNormalization | None
     search_url: str
     tile_url: str
-
-
-class ExpressionFeature(ApiModel):
-    feature_index: int
-    feature_id: str
-    feature_symbol: str | None = None
-    nonzero_count: int
-    default_vmin: float = 0.0
-    default_vmax: float
+    #: several genes at once: {z}/{x}/{y}, then ?gene=<index>:<rrggbb>:<low>:<high> per gene
+    genes_tile_url: str = ""
+    #: a gene's histogram: {feature_index}
+    histogram_url: str = ""
+    #: a marker set's histogram: {features}, its genes' indices joined by "+"
+    set_histogram_url: str = ""
+    #: the genes named in a list (symbols or ids): ?names=<a,b,c>
+    resolve_url: str = ""
+    #: the slide's capture area, image pixels (x, y): the outline where the data can be
+    outline: list[list[float]] | None = None
+    #: the genes the layer starts with (its config's), the first on top; a name that is no
+    #: gene of the layer is left out and said in diagnostics
+    genes: list[ExpressionStartGene] = Field(default_factory=list)
 
 
 class ExpressionSearchResponse(ApiModel):
     expression_id: str
     query: str
     features: list[ExpressionFeature]
+
+
+class TranscriptGene(ApiModel):
+    index: int
+    name: str
+    #: its transcripts in the whole section
+    total: int
+
+
+class TranscriptStartGene(ApiModel):
+    gene: TranscriptGene
+    color: str
+    size: float
+
+
+class CellTypesDescriptor(ApiModel):
+    """A table of the cells' types: each cell's type at ``url`` (binary: a JSON header with the
+    types and their counts, then a uint16 a cell, by the cell's number; 65535: none)."""
+
+    types_id: str
+    label: str
+    url: str
+    #: a type's colour as the project names it (others: the viewer's palette, in turn)
+    colors: dict[str, str] = Field(default_factory=dict)
+
+
+class CellEmbeddingDescriptor(ApiModel):
+    """An embedding of the cells (a UMAP): each cell's position at ``url`` (binary: a JSON
+    header with how many it places and their extent, then x and y as float32, by the cell's
+    number; NaN for the cells it leaves out)."""
+
+    embedding_id: str
+    label: str
+    url: str
+
+
+class CellLayerDescriptor(ApiModel):
+    """A segmentation's cells (cell_index.py): the browser asks for a tile's cells, outlines on
+    the finest ``outline_levels`` levels and a dot at each cell's centre on the coarser ones,
+    and colours them by a table of their types or in the layer's colour."""
+
+    layer_id: str
+    label: str
+    available: bool
+    visible: bool
+    opacity: float
+    color: str = "#ffffff"
+    fill_opacity: float = 0.35
+    #: {level}/{x}/{y}: little-endian binary: a JSON header's length (4 bytes), the header
+    #: (mode, n, points, rings), the cells' numbers (uint32), for outlines the rings' starts
+    #: (uint32), x and y (float32), for outlines a byte a ring (1: its outside)
+    tile_url: str = ""
+    #: the cell under a point: ?x=&y= (project units)
+    at_url: str = ""
+    tile_size: int = 512
+    levels: int = 0
+    #: levels 0 .. outline_levels - 1 send outlines, the coarser ones dots
+    outline_levels: int = 0
+    cells: int = 0
+    #: outlines repaired (they were invalid) and cells left out (no outline)
+    repaired: int = 0
+    dropped: int = 0
+    #: of a segmentation with an outline a plane: the plane shown
+    plane: int | None = None
+    types: list[CellTypesDescriptor] = Field(default_factory=list)
+    color_by: str | None = None
+    #: its embeddings, shown beside the map
+    embeddings: list[CellEmbeddingDescriptor] = Field(default_factory=list)
+    #: each cell's centre (binary: a JSON header, then x and y as float32, by the cell's
+    #: number): to select cells by drawing around them, and to find one on the map
+    centres_url: str = ""
+    #: with counts by gene: genes by their name (?q=), and a gene's count in each cell
+    #: (?name=; binary: a JSON header with its highest value, then a float32 a cell)
+    gene_search_url: str = ""
+    gene_url: str = ""
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class TranscriptCertainty(ApiModel):
+    """A certainty to choose: transcripts at or above ``score`` (None: all of them), the share
+    of the genes' transcripts that keeps, and the share of those likely misidentified (from the
+    blank barcodes; None without them)."""
+
+    score: float | None = None
+    kept: float = 1.0
+    misidentified: float | None = None
+    #: a quality's step it is (Q ≥ 20), when the scores are a quality
+    label: str | None = None
+
+
+#: a region's whole field, for its top genes in a section (a transcript index overlay): this
+#: many project pixels a side around it (about 200 µm at 0.2125 µm a pixel, a manual field)
+ENRICHMENT_FIELD = 1024
+
+
+class TranscriptLayerDescriptor(ApiModel):
+    """Transcripts as puncta (transcript_index.py): the browser asks for a tile's transcripts
+    of the genes shown and draws each a dot."""
+
+    layer_id: str
+    label: str
+    available: bool
+    visible: bool
+    opacity: float
+    #: {level}/{x}/{y}: then ?genes=<i,j,...> (or all=1), and zmin, zmax, smin; little-endian
+    #: binary: a JSON header's length (4 bytes), the header, x, y, z (float32), gene (uint16)
+    tile_url: str = ""
+    #: genes by name: ?q=<start of a name>
+    search_url: str = ""
+    #: genes named in a list: ?names=<a,b,c>
+    resolve_url: str = ""
+    #: every gene's name, by its number (to say which gene a dot is)
+    names_url: str = ""
+    #: a tile at level 0 in project units; a tile of level n is 2**n of them a side
+    tile_size: int = 512
+    levels: int = 0
+    transcripts: int = 0
+    genes_count: int = 0
+    #: the planes the transcripts are in (when few), else None; z's range
+    planes: list[float] | None = None
+    z_range: list[float] = Field(default_factory=list)
+    #: zoomed out: at most this many of a gene a tile; of all transcripts
+    gene_cap: int = 0
+    all_cap: int = 0
+    #: the certainties to choose from (smin), the first all transcripts; empty without scores
+    certainty: list[TranscriptCertainty] = Field(default_factory=list)
+    genes: list[TranscriptStartGene] = Field(default_factory=list)
+    diagnostics: list[str] = Field(default_factory=list)
+
+
+class ExpressionResolveResponse(ApiModel):
+    #: the genes named, in the list's order (each once)
+    features: list[ExpressionFeature]
+    #: the names that are no gene of this layer
+    missing: list[str]
 
 
 class AnnotationProfileDescriptor(ApiModel):
@@ -383,7 +567,19 @@ class ProjectDescriptor(ApiModel):
     rasters: list[RasterDescriptor]
     overlays: list[OverlayDescriptor]
     expressions: list[ExpressionDescriptor]
+    #: transcripts as puncta
+    transcripts: list[TranscriptLayerDescriptor] = Field(default_factory=list)
+    #: segmentations: their cells
+    cells: list[CellLayerDescriptor] = Field(default_factory=list)
+    #: the layers' order the config gives, top first (keys as the viewer's layer list has them)
+    layer_order: list[str] = Field(default_factory=list)
     groups: list[GroupDescriptor]
+    #: the mode a project opens in the first time (a host's choice); else annotation when a
+    #: group can be edited
+    default_mode: Literal["annotation", "exploration"] | None = None
+    #: what the button that exports a reviewed group says (a host's word; ALN: "Save to
+    #: experiment"); else "Export reviewed"
+    export_label: str | None = None
 
 
 class GroupPutRequest(ApiModel):
@@ -1332,11 +1528,34 @@ def create_annotation_app(
     restart_callback: Callable[[], None] | None = None,
     proxy_prefix: str = "",
     view_roots: list[str | Path] | None = None,
+    guard: Guard | None = None,
+    frame_ancestors: str = "'none'",
+    prefix_from_root_path: bool = False,
+    store: FilesystemGroupStore | None = None,
+    default_mode: Literal["annotation", "exploration"] | None = None,
+    export_label: str | None = None,
+    panels: PanelHost | None = None,
 ) -> FastAPI:
+    """Bruegel's annotation server.
+
+    A host that embeds Bruegel (ALN) passes its own ``catalog`` (anything with ``get``,
+    ``refresh`` and iteration over projects, see ``project_from_config``), a ``guard`` that
+    says who may read or change which project, and ``frame_ancestors`` (``"'self'"``) to be
+    shown in a frame of its own pages. Without them it serves folders on disk, as for Iomix.
+    ``prefix_from_root_path``: the links Bruegel writes start with each request's root path
+    (where the host mounted it, behind whatever prefix the host strips) instead of
+    ``proxy_prefix``.
+    ``store``: where groups are read and saved (a host's subclass of ``FilesystemGroupStore``;
+    ``current_request()`` tells it whose request it serves).
+    ``default_mode``: the mode a project opens in the first time (ALN: exploration).
+    ``export_label``: what the export button says (ALN: "Save to experiment").
+    ``panels``: where a project's marker panels are kept (a host's ``PanelHost``; else the
+    ``bruegel_panels`` folders beside the manifests).
+    """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
     csrf_token = secrets.token_urlsafe(32)
-    store = FilesystemGroupStore()
+    store = store or FilesystemGroupStore()
     progress = _ProgressSummaries(store)
     overlay_cache: OrderedDict[
         tuple[Any, ...], tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]
@@ -1387,8 +1606,33 @@ def create_annotation_app(
     app.state.view_roots = tuple(Path(root).resolve() for root in (view_roots or roots or []))
     normalized_prefix = "/" + proxy_prefix.strip("/") if proxy_prefix.strip("/") else ""
 
+    def prefix_of(request: Request) -> str:
+        if prefix_from_root_path:
+            return request.scope.get("root_path", "").rstrip("/")
+        return normalized_prefix
+
+    def secure(response: Response) -> Response:
+        return _secure_response(response, frame_ancestors)
+
     @app.middleware("http")
     async def request_guards(request: Request, call_next):
+        # seen by the catalog and the store of the request (copied into its worker thread)
+        _REQUEST.set(request)
+        if guard is not None:
+            project_id, action = guarded_request(request)
+            # a host's guard may read its database: not on the event loop
+            if not await run_in_threadpool(guard, request, project_id, action):
+                return secure(
+                    _error_response(
+                        BackendError(
+                            "forbidden",
+                            "You may not read this."
+                            if action == "read"
+                            else "You may not change this.",
+                            status_code=403,
+                        )
+                    )
+                )
         length = request.headers.get("content-length")
         if length is not None:
             try:
@@ -1396,7 +1640,7 @@ def create_annotation_app(
             except ValueError:
                 too_large = True
             if too_large:
-                return _secure_response(
+                return secure(
                     _error_response(
                         BackendError(
                             "request_too_large",
@@ -1407,7 +1651,7 @@ def create_annotation_app(
                 )
         if request.method in _MUTATING_METHODS:
             if request.headers.get("X-Bruegel-CSRF") != csrf_token:
-                return _secure_response(
+                return secure(
                     _error_response(
                         BackendError(
                             "csrf_invalid", "Missing or invalid CSRF token.", status_code=403
@@ -1418,7 +1662,7 @@ def create_annotation_app(
             if origin is not None and not _same_origin(
                 request, origin, external_origin=app.state.external_origin
             ):
-                return _secure_response(
+                return secure(
                     _error_response(
                         BackendError(
                             "origin_invalid",
@@ -1431,7 +1675,7 @@ def create_annotation_app(
             async for chunk in request.stream():
                 chunks.extend(chunk)
                 if len(chunks) > max_request_bytes:
-                    return _secure_response(
+                    return secure(
                         _error_response(
                             BackendError(
                                 "request_too_large",
@@ -1442,7 +1686,7 @@ def create_annotation_app(
                     )
             request._body = bytes(chunks)
         response = await call_next(request)
-        return _secure_response(response)
+        return secure(response)
 
     @app.exception_handler(BackendError)
     async def backend_error_handler(_request: Request, error: BackendError):
@@ -1475,7 +1719,7 @@ def create_annotation_app(
         return {"restarting": True}
 
     @app.get("/api/v1/annotations", response_model=DashboardResponse)
-    def dashboard() -> DashboardResponse:
+    def dashboard(request: Request) -> DashboardResponse:
         catalog.refresh()
         rows = [
             ProjectSummary(
@@ -1488,9 +1732,10 @@ def create_annotation_app(
                 expression_count=len(project.expressions),
                 group_count=len(project.groups),
                 progress=progress.summarize(project),
-                href=f"{normalized_prefix}/annotations/{project.project_id}/",
+                href=f"{prefix_of(request)}/annotations/{project.project_id}/",
             )
             for project in catalog
+            if guard is None or guard(request, project.project_id, "read")
         ]
         return DashboardResponse(
             projects=rows,
@@ -1505,8 +1750,13 @@ def create_annotation_app(
             project,
             csrf_token,
             restart_available=restart_callback is not None,
-            proxy_prefix=normalized_prefix,
+            proxy_prefix=prefix_of(request),
         )
+        host_words = {"default_mode": default_mode, "export_label": export_label}
+        if any(value is not None for value in host_words.values()):
+            descriptor = descriptor.model_copy(
+                update={key: value for key, value in host_words.items() if value is not None}
+            )
         etag = canonical_revision(descriptor.model_dump(mode="json"))
         if _etag_matches(request, etag):
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
@@ -1516,7 +1766,9 @@ def create_annotation_app(
         )
 
     @app.get("/api/v1/evaluations/{evaluation_id}/views", response_model=EvaluationViews)
-    def evaluation_views(evaluation_id: str, dataset_id: str | None = None) -> EvaluationViews:
+    def evaluation_views(
+        evaluation_id: str, request: Request, dataset_id: str | None = None
+    ) -> EvaluationViews:
         views = []
         for entry in catalog:
             project = catalog.get(entry.project_id)
@@ -1536,7 +1788,7 @@ def create_annotation_app(
                         project_id=project.project_id,
                         dataset_id=recorded_dataset,
                         title=f"{project.config.title} · {group.config.label or group.config.group_id}",
-                        href=f"{normalized_prefix}/annotations/{quote(project.project_id, safe='')}/?{query}",
+                        href=f"{prefix_of(request)}/annotations/{quote(project.project_id, safe='')}/?{query}",
                     )
                 )
         return EvaluationViews(evaluation_id=evaluation_id, views=views)
@@ -1549,8 +1801,8 @@ def create_annotation_app(
             project,
             csrf_token,
             restart_available=False,
-            proxy_prefix=normalized_prefix,
-            api_root=f"{normalized_prefix}/api/v1/view",
+            proxy_prefix=prefix_of(request),
+            api_root=f"{prefix_of(request)}/api/v1/view",
             query_suffix=query,
         )
         etag = canonical_revision(payload.model_dump(mode="json"))
@@ -1785,7 +2037,11 @@ def create_annotation_app(
 
     @app.get("/api/v1/annotations/{project_id}/rasters/{raster_id}/{z}/{x}/{y}.jpg")
     def raster_tile(
-        project_id: str, raster_id: str, z: int, x: int, y: int, request: Request
+        project_id: str, raster_id: str, z: int, x: int, y: int, request: Request,
+        channel: list[str] | None = Query(
+            default=None,
+            description="a fluorescence raster's channels: <index>:<rrggbb>:<low>:<high> each "
+            "(none: the ones its config shows)"),
     ) -> Response:
         project = _project(catalog, project_id)
         try:
@@ -1796,10 +2052,11 @@ def create_annotation_app(
             ) from error
         _assert_runtime_path(project, raster.path)
         depth = _request_depth(project, raster.config.depth, request)
-        if not raster.path.is_dir():
+        if not stores.available(raster.path):
             raise BackendError(
                 "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
             )
+        display = _raster_display(raster, channel)
         etag = _asset_etag(
             raster.path,
             {
@@ -1807,6 +2064,7 @@ def create_annotation_app(
                 "tile_size": TILE_SIZE,
                 "quality": RASTER_JPEG_QUALITY,
                 "channels": raster.config.channels,
+                "display": display,
                 "tile": [z, x, y],
                 "depth": depth.model_dump() if depth else None,
             },
@@ -1816,7 +2074,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _read_raster_tile(
-                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth
+                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth,
+                display=display,
             ),
         )
         if tile is None:
@@ -1827,6 +2086,29 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=86400"},
         )
 
+    @app.get("/api/v1/annotations/{project_id}/rasters/{raster_id}/channels/{channel}/histogram")
+    def raster_channel_histogram(project_id: str, raster_id: str, channel: int) -> dict[str, Any]:
+        """A fluorescence channel's values over the whole slide (its smallest level, zeros left
+        out): ``counts`` in equal steps from 0 to ``max``, and its default range."""
+        project = _project(catalog, project_id)
+        try:
+            raster = project.raster(raster_id)
+        except KeyError as error:
+            raise BackendError(
+                "annotation_raster_not_found", "Unknown raster.", status_code=404
+            ) from error
+        _assert_runtime_path(project, raster.path)
+        if not stores.available(raster.path):
+            raise BackendError(
+                "annotation_raster_unavailable", "Raster is unavailable.", status_code=404
+            )
+        if channel not in [c.index for c in raster.config.channel_display]:
+            raise BackendError("annotation_raster_channel_unknown",
+                               "Not a channel of this raster.", status_code=404)
+        found = raster_channels.stats(raster.path, channel)
+        return {"max": found["max"], "counts": found["counts"], "nonzero": found["nonzero"],
+                "default_vmin": found["floor"], "default_vmax": found["top"]}
+
     @app.get("/api/v1/view/rasters/{raster_id}/{z}/{x}/{y}.jpg")
     def direct_raster_tile(
         raster_id: str,
@@ -1835,6 +2117,7 @@ def create_annotation_app(
         y: int,
         request: Request,
         descriptor: str,
+        channel: list[str] | None = Query(default=None),
     ) -> Response:
         project = _direct_project(descriptor, app.state.view_roots)
         try:
@@ -1845,6 +2128,7 @@ def create_annotation_app(
             ) from error
         _assert_runtime_path(project, raster.path)
         depth = _request_depth(project, raster.config.depth, request)
+        display = _raster_display(raster, channel)
         etag = _asset_etag(
             raster.path,
             {
@@ -1852,6 +2136,7 @@ def create_annotation_app(
                 "tile_size": TILE_SIZE,
                 "quality": RASTER_JPEG_QUALITY,
                 "channels": raster.config.channels,
+                "display": display,
                 "tile": [z, x, y],
                 "depth": depth.model_dump() if depth else None,
             },
@@ -1861,7 +2146,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _read_raster_tile(
-                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth
+                raster.path, raster.config.channels, z=z, x=x, y=y, depth=depth,
+                display=display,
             ),
         )
         if tile is None:
@@ -1890,6 +2176,8 @@ def create_annotation_app(
             raise BackendError(
                 "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
             )
+        if overlay.index_folder is not None:  # every transcript, by its plane
+            return _index_point_tile(project, overlay, z, x, y, request)
         key = (*_overlay_cache_key(overlay), depth_filters)
         loaded = overlay_cache.get(key)
         if loaded is None:
@@ -1927,7 +2215,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _render_overlay_tile(
-                *loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y
+                *loaded, floor=overlay.config.minimum, dimensions=_project_dimensions(project),
+                z=z, x=x, y=y
             ),
         )
         if tile is None:
@@ -1983,7 +2272,8 @@ def create_annotation_app(
         tile = rendered_tiles.get_or_render(
             (project.project_id, etag),
             lambda: _render_overlay_tile(
-                *loaded, dimensions=_project_dimensions(project), z=z, x=x, y=y
+                *loaded, floor=overlay.config.minimum, dimensions=_project_dimensions(project),
+                z=z, x=x, y=y
             ),
         )
         if tile is None:
@@ -2120,17 +2410,24 @@ def create_annotation_app(
                 selected_genes,
                 depth_filters,
             )
-            loaded = category_selection_cache.get(key)
-            if loaded is None:
-                loaded = _load_categorical_overlay(overlay, selected_genes, depth_filters)
-                category_selection_cache[key] = loaded
-                if len(category_selection_cache) > _CATEGORY_SELECTION_CACHE_SIZE:
-                    category_selection_cache.popitem(last=False)
+            if overlay.index_folder is not None:  # a section's: the tile's own transcripts
+                tile_xs, tile_ys, _, tile_genes = _index_tile(project, overlay, z, x, y,
+                                                              selected_genes)
+                loaded = (tile_xs, tile_ys, tile_genes)
             else:
-                category_selection_cache.move_to_end(key)
+                loaded = category_selection_cache.get(key)
+                if loaded is None:
+                    loaded = _load_categorical_overlay(overlay, selected_genes, depth_filters)
+                    category_selection_cache[key] = loaded
+                    if len(category_selection_cache) > _CATEGORY_SELECTION_CACHE_SIZE:
+                        category_selection_cache.popitem(last=False)
+                else:
+                    category_selection_cache.move_to_end(key)
             slots = None
             if zones is not None and zones.geometries:
-                zone_key = (*key, "zones", zones.revision)
+                # (a section's transcripts are a tile's own: their zones too)
+                zone_key = (*key, "zones", zones.revision,
+                            *((z, x, y) if overlay.index_folder is not None else ()))
                 positions = zone_assignment_cache.get(zone_key)
                 if positions is None:
                     positions = zones.zone_of_points(loaded[0], loaded[1])
@@ -2328,28 +2625,15 @@ def create_annotation_app(
                 status_code=422,
             )
         target = _annotation_region_geometry(payload.target)
-        if payload.reference_mode == "field":
-            if payload.references:
-                raise BackendError(
-                    "annotation_enrichment_reference_invalid",
-                    "Whole-field comparison does not accept reference annotations.",
-                    status_code=422,
-                )
-            references: list[BaseGeometry] = []
-        else:
-            expected = 1 if payload.reference_mode == "annotation" else None
-            if not payload.references or (
-                expected is not None and len(payload.references) != expected
-            ):
-                raise BackendError(
-                    "annotation_enrichment_reference_invalid",
-                    "Choose reference annotations for this comparison.",
-                    status_code=422,
-                )
-            references = [_annotation_region_geometry(item) for item in payload.references]
+        references = _enrichment_references(payload)
 
         depth = _request_depth(project, bool(overlay.config.depth_column), request)
-        xs, ys, values = cached_transcript_overlay(overlay, _depth_filters(project, overlay, depth))
+        if overlay.index_folder is not None:  # a section's: those in a field around the target
+            xs, ys, values = _index_region(overlay, _enrichment_bounds(
+                payload.reference_mode, target, references))
+        else:
+            xs, ys, values = cached_transcript_overlay(
+                overlay, _depth_filters(project, overlay, depth))
         target_mask = intersects_xy(target, xs, ys)
         if payload.reference_mode == "field":
             reference_mask = ~target_mask
@@ -2383,9 +2667,20 @@ def create_annotation_app(
                 status_code=422,
             )
         depth = _request_depth(project, bool(overlay.config.depth_column), request)
-        xs, ys, values = cached_transcript_overlay(overlay, _depth_filters(project, overlay, depth))
+        if overlay.index_folder is not None:  # a section's: those where the cells are
+            if _index_of(overlay).find(payload.feature) is None:
+                raise BackendError(
+                    "annotation_overlay_feature_not_found",
+                    f"Transcript feature {payload.feature!r} is not available.",
+                    status_code=404,
+                )
+            xs, ys, values = _index_region(overlay, union_all(
+                [_annotation_region_geometry(region) for region in payload.cells]).bounds)
+        else:
+            xs, ys, values = cached_transcript_overlay(
+                overlay, _depth_filters(project, overlay, depth))
         selected = values == payload.feature
-        if not np.any(selected) and payload.feature not in set(
+        if overlay.index_folder is None and not np.any(selected) and payload.feature not in set(
             cached_transcript_overlay(overlay)[2]
         ):
             raise BackendError(
@@ -2440,6 +2735,280 @@ def create_annotation_app(
             effect,
             ring_radius,
         )
+
+    def _transcripts(project_id: str, layer_id: str) -> Any:
+        from .transcript_index import open_index
+
+        project = _project(catalog, project_id)
+        try:
+            layer = project.transcript_layer(layer_id)
+        except KeyError as error:
+            raise BackendError("annotation_transcripts_not_found",
+                               "Unknown transcript layer.", status_code=404) from error
+        _assert_runtime_path(project, layer.index_path)
+        try:
+            return open_index(layer.index_path)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_transcripts_unavailable",
+                               f"The transcripts cannot be read: {error}",
+                               status_code=404) from error
+
+    def _cells(project_id: str, layer_id: str) -> Any:
+        from .cell_index import open_cell_index
+
+        project = _project(catalog, project_id)
+        try:
+            layer = project.cell_layer(layer_id)
+        except KeyError as error:
+            raise BackendError("annotation_cells_not_found", "Unknown cell layer.",
+                               status_code=404) from error
+        _assert_runtime_path(project, layer.index_path)
+        try:
+            return project, layer, open_cell_index(layer.index_path)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_cells_unavailable",
+                               f"The cells cannot be read: {error}", status_code=404) from error
+
+    def _cell_types(project: Any, layer: Any, index: Any, types_id: str) -> Any:
+        from .cell_index import cell_types_of
+
+        config = next((t for t in layer.config.types if t.types_id == types_id), None)
+        if config is None:
+            raise BackendError("annotation_cell_types_not_found", "Unknown cell types.",
+                               status_code=404)
+        path = layer.types[types_id]
+        _assert_runtime_path(project, path)
+        try:
+            return path, cell_types_of(path, index, column=config.column,
+                                       id_column=config.id_column)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_cell_types_invalid",
+                               f"The cell types cannot be read: {error}",
+                               status_code=422) from error
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/{level}/{x}/{y}.bin")
+    def cell_tile(project_id: str, layer_id: str, level: int, x: int, y: int,
+                  request: Request) -> Response:
+        """A tile's cells (those whose centre is in it): outlines zoomed in, dots zoomed out."""
+        from .cell_index import OUTLINE_CAP
+
+        _, _, index = _cells(project_id, layer_id)
+        if not 0 <= level < index.levels:
+            raise BackendError("annotation_cells_level", "No such level.", status_code=404)
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("cells"), index.about.get("seconds"),
+             level, x, y, OUTLINE_CAP]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        body = index.tile(level, x, y).to_bytes({"level": level, "tile": [x, y]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/types/{types_id}.bin")
+    def cell_types(project_id: str, layer_id: str, types_id: str,
+                   request: Request) -> Response:
+        """Each cell's type, from a table of them."""
+        project, layer, index = _cells(project_id, layer_id)
+        path, types = _cell_types(project, layer, index, types_id)
+        st = path.stat()
+        etag = hashlib.sha256(json.dumps(
+            [str(path), st.st_mtime_ns, st.st_size, str(index.folder),
+             index.about.get("seconds")]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return Response(types.to_bytes({"types_id": types_id}),
+                        media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/embeddings/{embedding_id}.bin")
+    def cell_embedding(project_id: str, layer_id: str, embedding_id: str,
+                       request: Request) -> Response:
+        """Each cell's position in an embedding (a UMAP), by the cell's number."""
+        from .cell_index import embedding_of
+
+        project, layer, index = _cells(project_id, layer_id)
+        config = next((e for e in layer.config.embeddings if e.embedding_id == embedding_id),
+                      None)
+        if config is None:
+            raise BackendError("annotation_cell_embedding_not_found", "Unknown embedding.",
+                               status_code=404)
+        path = layer.embeddings[embedding_id]
+        _assert_runtime_path(project, path)
+        try:
+            st = path.stat()
+            got = embedding_of(path, index, x=config.x, y=config.y, id_column=config.id_column)
+        except (OSError, ValueError) as error:
+            raise BackendError("annotation_cell_embedding_invalid",
+                               f"The embedding cannot be read: {error}",
+                               status_code=422) from error
+        etag = hashlib.sha256(json.dumps(
+            [str(path), st.st_mtime_ns, st.st_size, str(index.folder),
+             index.about.get("seconds")]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return Response(got.to_bytes({"embedding_id": embedding_id}),
+                        media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    def _cell_matrix(project: Any, layer: Any, index: Any) -> Any:
+        from .cell_index import matrix_of
+
+        if layer.matrix is None:
+            raise BackendError("annotation_cell_genes_none", "These cells have no counts by gene.",
+                               status_code=404)
+        _assert_runtime_path(project, layer.matrix)
+        try:
+            return matrix_of(layer.matrix, index)
+        except (OSError, ValueError, KeyError) as error:
+            raise BackendError("annotation_cell_genes_invalid",
+                               f"The counts by gene cannot be read: {error}",
+                               status_code=422) from error
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/genes")
+    def cell_genes(project_id: str, layer_id: str,
+                   q: str = Query(default="", max_length=100)) -> dict[str, Any]:
+        """Genes of the cells' counts by their name."""
+        project, layer, index = _cells(project_id, layer_id)
+        matrix = _cell_matrix(project, layer, index)
+        return {"genes": matrix.search(q), "count": len(matrix.genes)}
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/gene.bin")
+    def cell_gene(project_id: str, layer_id: str, request: Request,
+                  name: str = Query(min_length=1, max_length=100)) -> Response:
+        """A gene's count in each cell, by the cell's number."""
+        from .cell_index import gene_bytes
+
+        project, layer, index = _cells(project_id, layer_id)
+        matrix = _cell_matrix(project, layer, index)
+        column = matrix.find(name)
+        if column is None:
+            raise BackendError("annotation_cell_gene_not_found", f"No gene {name!r}.",
+                               status_code=404)
+        st = matrix.path.stat()
+        etag = hashlib.sha256(json.dumps(
+            [str(matrix.path), st.st_mtime_ns, st.st_size, str(index.folder),
+             index.about.get("seconds"), column]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        body = gene_bytes(matrix.values(column), {"gene": matrix.names[column]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/centres.bin")
+    def cell_centres(project_id: str, layer_id: str, request: Request) -> Response:
+        """Each cell's centre, by the cell's number."""
+        from .cell_index import centres_bytes
+
+        _, _, index = _cells(project_id, layer_id)
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("cells"),
+             index.about.get("seconds")]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        return Response(centres_bytes(index), media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/cells/{layer_id}/at")
+    def cell_at(project_id: str, layer_id: str, x: float, y: float) -> dict[str, Any]:
+        """The cell under a point (project units): its id and its type in each table."""
+        from .cell_index import NO_TYPE
+
+        project, layer, index = _cells(project_id, layer_id)
+        n = index.at(x, y)
+        if n is None:
+            return {"cell": None}
+        types: dict[str, str | None] = {}
+        for t in layer.config.types:
+            try:
+                _, got = _cell_types(project, layer, index, t.types_id)
+            except BackendError:
+                continue
+            code = int(got.codes[n])
+            types[t.types_id] = None if code == NO_TYPE else got.categories[code]
+        return {"n": n, "cell": str(index.ids[n]), "types": types}
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/{level}/{x}/{y}.bin")
+    def transcript_tile(
+        project_id: str, layer_id: str, level: int, x: int, y: int, request: Request,
+        genes: str = Query(default="", max_length=4000,
+                           description="the genes' numbers, comma-separated"),
+        all: bool = Query(default=False, description="all transcripts (sampled when zoomed "
+                          "out), whatever their gene"),
+        zmin: float | None = None, zmax: float | None = None,
+        smin: float | None = Query(default=None, ge=0, le=1, description="only transcripts "
+                                   "at or above this score (certainty)"),
+    ) -> Response:
+        """A tile's transcripts: every one at level 0, zoomed out a share of each gene, the
+        same in every tile of the level (about gene_cap of a gene in its densest tile; of all
+        every n-th, about all_cap in the densest), each with its gene and plane."""
+        from .transcript_index import SAMPLING
+
+        index = _transcripts(project_id, layer_id)
+        if not 0 <= level < index.levels:
+            raise BackendError("annotation_transcripts_level", "No such level.",
+                               status_code=404)
+        try:
+            wanted = None if all else [int(v) for v in genes.split(",") if v.strip()]
+        except ValueError as error:
+            raise BackendError("annotation_transcripts_genes",
+                               "genes: numbers separated by commas", status_code=422) from error
+        if wanted is not None and len(wanted) > 64:
+            raise BackendError("annotation_transcripts_genes", "At most 64 genes at once.",
+                               status_code=422)
+        zrange = (zmin if zmin is not None else -math.inf,
+                  zmax if zmax is not None else math.inf) \
+            if zmin is not None or zmax is not None else None
+        etag = hashlib.sha256(json.dumps(
+            [str(index.folder), index.about.get("transcripts"), index.about.get("seconds"),
+             level, x, y, wanted, zrange is not None and list(zrange), smin,
+             SAMPLING]).encode()).hexdigest()[:32]
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        points = index.tile(level, x, y, wanted, zrange, smin)
+        body = points.to_bytes({"level": level, "tile": [x, y]})
+        return Response(body, media_type="application/octet-stream",
+                        headers={"ETag": f'"{etag}"', "Cache-Control": "private, max-age=3600"})
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/genes",
+             response_model=ExpressionSearchResponse)
+    def transcript_genes(project_id: str, layer_id: str,
+                         q: str = Query(default="", max_length=256),
+                         limit: int = Query(default=20, ge=1, le=100)
+                         ) -> ExpressionSearchResponse:
+        """Genes of the layer by name (those whose name starts so first), each with its
+        transcripts in the section, in the gene layers' form."""
+        index = _transcripts(project_id, layer_id)
+        return ExpressionSearchResponse(expression_id=layer_id, query=q, features=[
+            ExpressionFeature(feature_index=i, feature_id=index.names[i],
+                              feature_symbol=index.names[i],
+                              nonzero_count=int(index.totals[i]), default_vmax=1.0)
+            for i in index.search(q, limit)])
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/names")
+    def transcript_names(project_id: str, layer_id: str) -> list[str]:
+        """Every gene's name, by its number in the tiles."""
+        return list(_transcripts(project_id, layer_id).names)
+
+    @app.get("/api/v1/annotations/{project_id}/transcripts/{layer_id}/resolve",
+             response_model=ExpressionResolveResponse)
+    def transcript_resolve(project_id: str, layer_id: str,
+                           names: str = Query(min_length=1, max_length=20_000)
+                           ) -> ExpressionResolveResponse:
+        """The genes named in a list (separated by commas, spaces or new lines)."""
+        index = _transcripts(project_id, layer_id)
+        found, missing, seen = [], [], set()
+        for name in re.split(r"[\s,;]+", names.strip()):
+            if not name:
+                continue
+            i = index.find(name)
+            if i is None:
+                missing.append(name)
+            elif i not in seen:
+                seen.add(i)
+                found.append(ExpressionFeature(
+                    feature_index=i, feature_id=index.names[i], feature_symbol=index.names[i],
+                    nonzero_count=int(index.totals[i]), default_vmax=1.0))
+        return ExpressionResolveResponse(features=found, missing=missing)
 
     @app.get(
         "/api/v1/annotations/{project_id}/expressions/{expression_id}/features",
@@ -2547,6 +3116,7 @@ def create_annotation_app(
             x=x,
             y=y,
             zero_transparent=True,
+            lattice=_expression_lattice(cache),
         )
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
@@ -2556,8 +3126,184 @@ def create_annotation_app(
             headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
         )
 
+    def _histogram(values: np.ndarray, bins: int) -> dict[str, Any]:
+        values = values[np.isfinite(values) & (values > 0)]
+        top = float(values.max()) if len(values) else 1.0
+        counts, _ = np.histogram(values, bins=bins, range=(0.0, top if top > 0 else 1.0))
+        return {"max": top, "counts": counts.tolist(), "nonzero": int(len(values))}
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/features/"
+        "{feature_index}/histogram"
+    )
+    def expression_histogram(
+        project_id: str, expression_id: str, feature_index: int,
+        bins: int = Query(default=96, ge=8, le=512),
+    ) -> dict[str, Any]:
+        """A gene's values where it was counted (the zeros left out): ``counts`` in ``bins``
+        equal steps from 0 to ``max``, for the range slider."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        _, values = _channel_values(cache, _feature_indices(cache, str(feature_index)))
+        feature = cache.features[feature_index]
+        return {**_histogram(values, bins),
+                "default_vmin": feature.default_vmin, "default_vmax": feature.default_vmax}
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/sets/{features}/histogram"
+    )
+    def expression_set_histogram(
+        project_id: str, expression_id: str, features: str,
+        bins: int = Query(default=96, ge=8, le=512),
+    ) -> dict[str, Any]:
+        """A marker set's values (the mean of its genes per bin, where any was counted), as a
+        gene's; its default range from 0 to the 99th percentile."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        _, values = _channel_values(cache, _feature_indices(cache, features))
+        histogram = _histogram(values, bins)
+        positive = values[np.isfinite(values) & (values > 0)]
+        top = float(np.percentile(positive, 99)) if len(positive) else 1.0
+        return {**histogram, "default_vmin": 0.0, "default_vmax": top if top > 0 else 1.0}
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/resolve",
+        response_model=ExpressionResolveResponse,
+    )
+    def expression_resolve(
+        project_id: str, expression_id: str,
+        names: str = Query(min_length=1, max_length=20_000),
+    ) -> ExpressionResolveResponse:
+        """The genes of a list (a marker set typed or pasted: symbols or ids, separated by
+        commas, spaces or new lines), each by its exact name whatever its case; those not
+        found are said."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        by_name: dict[str, ExpressionFeature] = {}
+        for feature in cache.features:
+            for value in (feature.feature_symbol, feature.feature_id):
+                if value:
+                    by_name.setdefault(value.casefold(), feature)
+        found: list[ExpressionFeature] = []
+        missing: list[str] = []
+        seen: set[int] = set()
+        for name in re.split(r"[\s,;]+", names.strip()):
+            if not name:
+                continue
+            feature = by_name.get(name.casefold())
+            if feature is None:
+                missing.append(name)
+            elif feature.feature_index not in seen:
+                seen.add(feature.feature_index)
+                found.append(feature)
+        if len(found) > _MAX_SET_GENES:
+            raise BackendError("annotation_expression_set_too_large",
+                               f"A marker set holds at most {_MAX_SET_GENES} genes.",
+                               status_code=422)
+        return ExpressionResolveResponse(features=found, missing=missing)
+
+    genes_layers: OrderedDict[tuple[Any, ...], tuple[Any, ...]] = OrderedDict()
+
+    @app.get(
+        "/api/v1/annotations/{project_id}/expressions/{expression_id}/genes/{z}/{x}/{y}.png"
+    )
+    def expression_genes_tile(
+        project_id: str,
+        expression_id: str,
+        z: int,
+        x: int,
+        y: int,
+        request: Request,
+        gene: list[str] = Query(
+            description="<feature index>:<colour rrggbb>:<low>:<high>[:<size>], once per gene, "
+            "the top one first; a marker set's indices joined by '+' (its genes' mean); size: "
+            "the bins' squares times this (1: as large as the bin)"
+        ),
+    ) -> Response:
+        """Several genes at once, each in its colour, the first on top of the next: a bin is
+        transparent at a gene's low end and solid at its high end, in squares as large as the
+        gene's size says. A marker set is one colour, its value per bin the mean of its
+        genes."""
+        project = _project(catalog, project_id)
+        expression = _expression(project, expression_id)
+        cache = _load_expression_cache(project, expression)
+        if not 1 <= len(gene) <= 12:
+            raise BackendError("annotation_expression_genes_invalid",
+                               "Ask for one to twelve genes.", status_code=422)
+        genes = []
+        for item in gene:
+            parts = item.split(":")
+            try:
+                index, color, low, high = parts[0], parts[1], float(parts[2]), float(parts[3])
+                size = float(parts[4]) if len(parts) > 4 else 1.0
+            except (IndexError, ValueError) as error:
+                raise BackendError("annotation_expression_genes_invalid",
+                                   f"{item!r}: <index>:<rrggbb>:<low>:<high>[:<size>]",
+                                   status_code=422) from error
+            if len(parts) > 5 or not (np.isfinite(size) and 0.1 <= size <= 5):
+                raise BackendError("annotation_expression_genes_invalid",
+                                   f"{item!r}: a size from 0.1 to 5.", status_code=422)
+            indices = _feature_indices(cache, index)
+            if not (np.isfinite(low) and np.isfinite(high) and high > low):
+                raise BackendError("annotation_expression_range_invalid",
+                                   f"{item!r}: high must be above low.", status_code=422)
+            genes.append((indices, _hex_rgb(color), low, high, size))
+        layers = []
+        for indices, rgb, low, high, _size in genes:
+            key = (cache.identity, indices, rgb, low, high)
+            layer = genes_layers.get(key)
+            if layer is None:
+                layer = _genes_layer(cache, [(indices, rgb, low, high)])
+                genes_layers[key] = layer
+                if len(genes_layers) > _FEATURE_CACHE_SIZE:
+                    genes_layers.popitem(last=False)
+            else:
+                genes_layers.move_to_end(key)
+            layers.append(layer)
+        etag = _identity_etag(
+            {
+                "cache_identity": cache.identity,
+                "renderer": f"expression-genes-v{_EXPRESSION_RENDERER_VERSION}",
+                "tile_size": TILE_SIZE,
+                "genes": [[list(g[0]), *g[1], g[2], g[3], g[4]] for g in genes],
+                "tile": [z, x, y],
+            }
+        )
+        if _etag_matches(request, etag):
+            return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+        from PIL import Image
+
+        lattice = _expression_lattice(cache)
+        canvas = None
+        # the last asked for at the bottom, the first on top
+        for (_, _, _, _, size), (xs, ys, strength, rgba) in reversed(list(zip(genes, layers))):
+            image = _overlay_tile_image(
+                xs, ys, strength, (0.0, 1.0),
+                dimensions=_project_dimensions(project), z=z, x=x, y=y,
+                lattice=(lattice[0] * size, lattice[1]) if lattice else None, colors=rgba,
+            )
+            if image is None:
+                canvas = None
+                break
+            canvas = image if canvas is None else Image.alpha_composite(canvas, image)
+        tile = None
+        if canvas is not None:
+            output = io.BytesIO()
+            canvas.save(output, format="PNG", optimize=True)
+            tile = output.getvalue()
+        if tile is None:
+            raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+        return Response(
+            tile,
+            media_type="image/png",
+            headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"},
+        )
+
     register_project_management_routes(app, catalog)
-    register_panel_routes(app, catalog)
+    register_panel_routes(app, catalog, panels)
     register_annotation_assistance_routes(app, catalog, cached_transcript_overlay, current_zones)
 
     @app.get("/")
@@ -2565,10 +3311,10 @@ def create_annotation_app(
     @app.get("/annotations/{project_id}/")
     @app.get("/view/")
     @app.get("/panels/")
-    def frontend(project_id: str = "") -> HTMLResponse:
+    def frontend(request: Request, project_id: str = "") -> HTMLResponse:
         if project_id:
             _project(catalog, project_id)
-        return HTMLResponse(_frontend_html(project_id, csrf_token, normalized_prefix))
+        return HTMLResponse(_frontend_html(project_id, csrf_token, prefix_of(request)))
 
     @app.get("/assets/{asset_path:path}")
     def frontend_asset(asset_path: str) -> FileResponse:
@@ -2604,7 +3350,7 @@ def _describe_project(
     rasters = []
     for raster in project.rasters:
         _assert_runtime_path(project, raster.path)
-        available = raster.path.is_dir()
+        available = stores.available(raster.path)
         height, width, shapes = (0, 0, [])
         channels = list(raster.config.channels or [])
         if available:
@@ -2623,6 +3369,8 @@ def _describe_project(
                     )
             channel_count = shapes[0][0]
             channels = raster.config.channels or list(range(min(channel_count, 3)))
+            if raster.config.channel_display:
+                channels = [c.index for c in raster.config.channel_display]
             if max(channels) >= channel_count:
                 raise BackendError(
                     "annotation_raster_invalid",
@@ -2642,8 +3390,14 @@ def _describe_project(
             )[:16]
             separator = "&" if query_suffix else "?"
             raster_query_suffix = f"{query_suffix}{separator}v={version}"
+        display = (raster_channels.defaults(raster.path, raster.config.channel_display)
+                   if available and raster.config.channel_display else [])
         rasters.append(
             RasterDescriptor(
+                channel_display=[RasterChannelDescriptor(**c) for c in display],
+                channel_histogram_url=(
+                    f"{api_root}/rasters/{raster.config.raster_id}/channels/{{channel}}/"
+                    f"histogram{query_suffix}" if display else ""),
                 depth=raster.config.depth,
                 raster_id=raster.config.raster_id,
                 label=raster.config.label or raster.config.raster_id.replace("_", " ").title(),
@@ -2728,6 +3482,11 @@ def _describe_project(
     for expression in project.expressions:
         available, diagnostics, normalization = _expression_status(project, expression)
         config = expression.config
+        start_genes: list[ExpressionStartGene] = []
+        if available and config.genes:
+            start_genes, missing = _expression_start_genes(project, expression)
+            diagnostics = [*diagnostics, *(f"{name!r} is no gene of this layer"
+                                           for name in missing)]
         expressions.append(
             ExpressionDescriptor(
                 expression_id=config.expression_id,
@@ -2742,6 +3501,19 @@ def _describe_project(
                     f"{api_root}/expressions/"
                     f"{config.expression_id}/features/{{feature_index}}/{{z}}/{{x}}/{{y}}.png"
                 ),
+                genes_tile_url=(
+                    f"{api_root}/expressions/{config.expression_id}/genes/{{z}}/{{x}}/{{y}}.png"
+                ),
+                histogram_url=(
+                    f"{api_root}/expressions/{config.expression_id}/features/"
+                    "{feature_index}/histogram"
+                ),
+                set_histogram_url=(
+                    f"{api_root}/expressions/{config.expression_id}/sets/{{features}}/histogram"
+                ),
+                resolve_url=f"{api_root}/expressions/{config.expression_id}/resolve",
+                outline=_expression_outline(project, expression) if available else None,
+                genes=start_genes,
             )
         )
     groups = []
@@ -2830,8 +3602,100 @@ def _describe_project(
         rasters=rasters,
         overlays=overlays,
         expressions=expressions,
+        transcripts=[_transcripts_descriptor(project, layer, api_root, query_suffix)
+                     for layer in project.transcripts],
+        cells=[_cells_descriptor(project, layer, api_root, query_suffix)
+               for layer in project.cells],
+        layer_order=list(project.config.layer_order),
         groups=groups,
     )
+
+
+def _cells_descriptor(project: AnnotationProject, layer: Any, api_root: str,
+                      query_suffix: str) -> CellLayerDescriptor:
+    from .cell_index import open_cell_index
+
+    _assert_runtime_path(project, layer.index_path)
+    config = layer.config
+    base = f"{api_root}/cells/{config.layer_id}"
+    try:
+        index = open_cell_index(layer.index_path)
+    except (OSError, ValueError) as error:
+        return CellLayerDescriptor(layer_id=config.layer_id, label=config.label,
+                                   available=False, visible=config.visible,
+                                   opacity=config.opacity, diagnostics=[str(error)])
+    about = index.about
+    version = f"v={about.get('cells')}-{int(about.get('seconds') or 0)}"
+    suffix = f"{query_suffix}{'&' if query_suffix else '?'}{version}"
+    outline_levels = next((level for level in range(index.levels)
+                           if not index.outlines_at(level)), index.levels)
+    diagnostics = [f"types {t.types_id!r}: no file {layer.types[t.types_id].name}"
+                   for t in config.types if not layer.types[t.types_id].is_file()]
+    return CellLayerDescriptor(
+        layer_id=config.layer_id, label=config.label, available=True,
+        visible=config.visible, opacity=config.opacity, color=config.color,
+        fill_opacity=config.fill_opacity,
+        tile_url=f"{base}/{{level}}/{{x}}/{{y}}.bin{suffix}",
+        at_url=f"{base}/at{query_suffix}",
+        tile_size=int(about["tile"]), levels=index.levels, outline_levels=outline_levels,
+        cells=index.count, repaired=int(about.get("repaired") or 0),
+        dropped=int(about.get("dropped") or 0), plane=about.get("plane"),
+        types=[CellTypesDescriptor(types_id=t.types_id, label=t.label or t.column,
+                                   url=f"{base}/types/{t.types_id}.bin{suffix}",
+                                   colors=t.colors) for t in config.types],
+        color_by=config.color_by,
+        embeddings=[CellEmbeddingDescriptor(
+            embedding_id=e.embedding_id, label=e.label or e.embedding_id,
+            url=f"{base}/embeddings/{e.embedding_id}.bin{suffix}") for e in config.embeddings],
+        centres_url=f"{base}/centres.bin{suffix}",
+        gene_search_url=f"{base}/genes{query_suffix}" if layer.matrix else "",
+        gene_url=f"{base}/gene.bin{suffix}" if layer.matrix else "",
+        diagnostics=diagnostics + [
+            f"embedding {e.embedding_id!r}: no file {layer.embeddings[e.embedding_id].name}"
+            for e in config.embeddings if not layer.embeddings[e.embedding_id].is_file()])
+
+
+def _transcripts_descriptor(project: AnnotationProject, layer: Any, api_root: str,
+                            query_suffix: str) -> TranscriptLayerDescriptor:
+    from .transcript_index import ALL_CAP, GENE_CAP, SAMPLING, certainty_choices, open_index
+
+    _assert_runtime_path(project, layer.index_path)
+    config = layer.config
+    base = f"{api_root}/transcripts/{config.layer_id}"
+    try:
+        index = open_index(layer.index_path)
+    except (OSError, ValueError) as error:
+        return TranscriptLayerDescriptor(layer_id=config.layer_id, label=config.label,
+                                         available=False, visible=config.visible,
+                                         opacity=config.opacity, diagnostics=[str(error)])
+    about = index.about
+    version = f"v={about.get('transcripts')}-{int(about.get('seconds') or 0)}-s{SAMPLING}"
+    suffix = f"{query_suffix}{'&' if query_suffix else '?'}{version}"
+    start = []
+    missing = []
+    for gene in config.genes:
+        found = index.find(gene.name)
+        if found is None:
+            missing.append(gene.name)
+            continue
+        start.append(TranscriptStartGene(
+            gene=TranscriptGene(index=found, name=index.names[found],
+                                total=int(index.totals[found])),
+            color=gene.color, size=gene.size))
+    return TranscriptLayerDescriptor(
+        layer_id=config.layer_id, label=config.label, available=True,
+        visible=config.visible, opacity=config.opacity,
+        tile_url=f"{base}/{{level}}/{{x}}/{{y}}.bin{suffix}",
+        search_url=f"{base}/genes{query_suffix}",
+        resolve_url=f"{base}/resolve{query_suffix}",
+        names_url=f"{base}/names{query_suffix}",
+        tile_size=int(about["tile"]), levels=int(about["levels"]),
+        transcripts=int(about["transcripts"]), genes_count=int(about["genes"]),
+        planes=about.get("planes"), z_range=list(about.get("z") or []),
+        gene_cap=GENE_CAP, all_cap=ALL_CAP,
+        certainty=[TranscriptCertainty(**c) for c in certainty_choices(about)],
+        genes=start,
+        diagnostics=[f"no gene {name!r} in this layer" for name in missing])
 
 
 def _resolve_depth(
@@ -2898,7 +3762,8 @@ def _categorical_overlay(project: AnnotationProject, overlay_id: str) -> Resolve
         raise BackendError(
             "annotation_overlay_unavailable", "Overlay is unavailable.", status_code=404
         )
-    if overlay.config.format != "parquet" or overlay.config.category_column is None:
+    if overlay.config.format not in ("parquet", "transcript_index") \
+            or overlay.config.category_column is None:
         raise BackendError(
             "annotation_overlay_categories_unavailable",
             "This overlay does not provide categories.",
@@ -3007,6 +3872,41 @@ def _normalize_external_origin(value: str | None) -> str | None:
     return f"{parsed.scheme}://{parsed.netloc}"
 
 
+_REQUEST: ContextVar[Request | None] = ContextVar("bruegel_request", default=None)
+
+
+def current_request() -> Request | None:
+    """The request being served, for a host's catalog and store (who asks)."""
+    return _REQUEST.get()
+
+
+#: ``guard(request, project_id, action)``: may this request read (``"read"``) or change
+#: (``"write"``) this project? ``project_id`` is ``None`` for what belongs to no project
+#: (the list of projects, panels, direct views, assets).
+Guard = Callable[[Request, "str | None", Literal["read", "write"]], bool]
+
+_PROJECT_PATH = re.compile(r"^/(?:api/v1/)?annotations/([^/]+)(?:/|$)")
+
+
+def guarded_request(request: Request) -> tuple[str | None, Literal["read", "write"]]:
+    """Which project a request is about, and whether it changes anything.
+
+    Writing is what changes files: a group's shapes (``/groups/...``), a panel, a restart.
+    The other POSTs (assistance, enrichment, densities, category styles) compute and keep
+    nothing, so they are reads.
+    """
+    path = request.url.path
+    root = request.scope.get("root_path", "")
+    if root and path.startswith(root):
+        path = path[len(root):] or "/"
+    match = _PROJECT_PATH.match(path)
+    project_id = match.group(1) if match else None
+    writes = request.method in _MUTATING_METHODS and (
+        "/groups/" in path or path.startswith(("/api/v1/panels", "/api/v1/restart"))
+    )
+    return project_id, "write" if writes else "read"
+
+
 def _error_response(error: BackendError) -> JSONResponse:
     payload = ErrorResponse(
         error=ErrorBody(code=error.code, message=str(error), details=error.details)
@@ -3014,12 +3914,12 @@ def _error_response(error: BackendError) -> JSONResponse:
     return JSONResponse(payload.model_dump(mode="json"), status_code=error.status_code)
 
 
-def _secure_response(response: Response) -> Response:
+def _secure_response(response: Response, frame_ancestors: str = "'none'") -> Response:
     response.headers.setdefault(
         "Content-Security-Policy",
         "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; "
         "script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; "
-        "frame-ancestors 'none'",
+        f"frame-ancestors {frame_ancestors}",
     )
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("Referrer-Policy", "same-origin")
@@ -3071,6 +3971,30 @@ def _initial_revision(project: AnnotationProject, group: ResolvedVectorGroup) ->
     return _sha256_file(path) if path.is_file() else None
 
 
+def _expression_start_genes(
+    project: AnnotationProject, expression: ResolvedExpression
+) -> tuple[list[ExpressionStartGene], list[str]]:
+    """The genes a layer's config starts it with, found by symbol or id whatever the case
+    (as a typed list is), and the names that are no gene of it."""
+    cache = _load_expression_cache(project, expression)
+    by_name: dict[str, ExpressionFeature] = {}
+    for feature in cache.features:
+        for value in (feature.feature_symbol, feature.feature_id):
+            if value:
+                by_name.setdefault(value.casefold(), feature)
+    found, missing = [], []
+    for gene in expression.config.genes:
+        feature = by_name.get(gene.name.strip().casefold())
+        if feature is None:
+            missing.append(gene.name)
+            continue
+        low = feature.default_vmin if gene.minimum is None else gene.minimum
+        high = feature.default_vmax if gene.maximum is None else gene.maximum
+        found.append(ExpressionStartGene(feature=feature, color=gene.color.lower(),
+                                         vmin=low, vmax=max(high, low + 1e-6)))
+    return found, missing
+
+
 def _expression_status(
     project: AnnotationProject, expression: ResolvedExpression
 ) -> tuple[bool, list[str], ExpressionNormalization | None]:
@@ -3082,112 +4006,72 @@ def _expression_status(
     return (
         True,
         [],
-        ExpressionNormalization(
-            layer=parameters["layer"], target_sum=float(parameters["target_sum"])
-        ),
+        ExpressionNormalization(layer=parameters["layer"], target_sum=float(parameters["target_sum"]))
+        if parameters["normalization"] == "log1p(count / library_size * target_sum)"
+        else ExpressionNormalization(method="log1p_count", layer=parameters["layer"]),
     )
+
+
+_EXPRESSION_CACHES: OrderedDict[tuple[str, str], _ExpressionCache] = OrderedDict()
+_EXPRESSION_CACHES_LOCK = threading.Lock()
 
 
 def _load_expression_cache(
     project: AnnotationProject, expression: ResolvedExpression
 ) -> _ExpressionCache:
-    import pyarrow.parquet as pq
-    import zarr
-
+    """An expression cache, read once while its completion stays the same: every tile asks
+    for it, and its feature table read from many threads at once crashed pyarrow
+    (segmentation fault)."""
     path = expression.cache_path
     _assert_runtime_path(project, path)
-    completion_path = path / ".complete.json"
-    if not completion_path.is_file():
+    completion_bytes = stores.member(path, ".complete.json")
+    if completion_bytes is None:
         raise BackendError(
             "annotation_expression_unavailable",
             f"Expression cache {expression.config.expression_id!r} is missing or incomplete.",
             status_code=404,
         )
+    key = (str(path.resolve()), hashlib.sha256(completion_bytes).hexdigest())
+    with _EXPRESSION_CACHES_LOCK:
+        cache = _EXPRESSION_CACHES.get(key)
+        if cache is None:
+            cache = _read_expression_cache(expression, path, completion_bytes)
+            _EXPRESSION_CACHES[key] = cache
+            if len(_EXPRESSION_CACHES) > 16:
+                _EXPRESSION_CACHES.popitem(last=False)
+        else:
+            _EXPRESSION_CACHES.move_to_end(key)
+        return cache
+
+
+def _read_expression_cache(
+    expression: ResolvedExpression, path: Path, completion_bytes: bytes
+) -> _ExpressionCache:
     try:
-        completion_bytes = completion_path.read_bytes()
-        completion = json.loads(completion_bytes)
-        if not isinstance(completion, dict) or completion.get("schema_version") != 2:
-            raise ValueError("unsupported completion schema")
-        parameters = completion["parameters"]
-        dimensions = completion["dimensions"]
-        observation_count = int(dimensions["observations"])
-        feature_count = int(dimensions["features"])
-        if (
-            parameters.get("normalization") != "log1p(count / library_size * target_sum)"
-            or not isinstance(parameters.get("layer"), str)
-            or float(parameters.get("target_sum")) <= 0
-            or observation_count < 0
-            or feature_count < 0
-        ):
-            raise ValueError("invalid completion metadata")
-        root = zarr.open_group(str(path), mode="r")
-        coordinates = root["coordinates_yx"]
-        data = root["data"]
-        indices = root["indices"]
-        indptr = root["indptr"]
-        if coordinates.shape != (observation_count, 2):
-            raise ValueError("coordinate dimensions do not match completion metadata")
-        if len(data) != len(indices) or len(indptr) != feature_count + 1:
-            raise ValueError("CSC array dimensions do not match completion metadata")
-        table = pq.read_table(path / "features.parquet")
-        required = {
-            "feature_index",
-            "feature_id",
-            "nonzero_count",
-            "positive_q99",
-            "maximum",
-        }
-        if not required.issubset(table.column_names) or table.num_rows != feature_count:
-            raise ValueError("feature table does not match completion metadata")
-        feature_indices = table["feature_index"].to_numpy(zero_copy_only=False)
-        if not np.array_equal(feature_indices, np.arange(feature_count)):
-            raise ValueError("feature indices must be ordered and contiguous")
-        feature_ids = table["feature_id"].to_pylist()
-        feature_symbols = (
-            table["feature_symbol"].to_pylist()
-            if "feature_symbol" in table.column_names
-            else [None] * feature_count
-        )
-        nonzero_counts = table["nonzero_count"].to_numpy(zero_copy_only=False)
-        positive_q99 = table["positive_q99"].to_numpy(zero_copy_only=False)
-        maxima = table["maximum"].to_numpy(zero_copy_only=False)
-        if any(not isinstance(value, str) or not value for value in feature_ids):
-            raise ValueError("feature IDs must be non-empty strings")
-        if any(value is not None and not isinstance(value, str) for value in feature_symbols):
-            raise ValueError("feature symbols must be strings or null")
-        if (
-            np.any(nonzero_counts < 0)
-            or not np.isfinite(positive_q99).all()
-            or np.any(positive_q99 <= 0)
-            or not np.isfinite(maxima).all()
-            or np.any(maxima < 0)
-        ):
-            raise ValueError("feature display statistics are invalid")
-        features = tuple(
-            ExpressionFeature(
-                feature_index=index,
-                feature_id=feature_ids[index],
-                feature_symbol=feature_symbols[index],
-                nonzero_count=int(nonzero_counts[index]),
-                default_vmax=float(positive_q99[index]),
-            )
-            for index in range(feature_count)
-        )
-    except BackendError:
-        raise
+        read = read_expression_cache(path, completion_bytes)
     except Exception as error:
         raise BackendError(
             "annotation_expression_invalid",
             f"Expression cache {expression.config.expression_id!r} is invalid: {error}",
             status_code=422,
         ) from error
+    features = tuple(
+        ExpressionFeature(
+            feature_index=index,
+            feature_id=read.feature_ids[index],
+            feature_symbol=read.feature_symbols[index],
+            nonzero_count=int(read.nonzero_counts[index]),
+            default_vmax=float(read.positive_q99[index]),
+        )
+        for index in range(len(read.feature_ids))
+    )
     return _ExpressionCache(
-        identity=hashlib.sha256(completion_bytes).hexdigest(),
-        completion=completion,
-        coordinates_yx=coordinates,
-        data=data,
-        indices=indices,
-        indptr=indptr,
+        identity=read.identity,
+        completion=read.completion,
+        coordinates_yx=read.coordinates_yx,
+        data=read.data,
+        indices=read.indices,
+        indptr=read.indptr,
         features=features,
     )
 
@@ -3214,11 +4098,12 @@ def _load_expression_column(
 
 
 def _open_ngff(path: Path):
-    import zarr
 
     try:
-        root = zarr.open_group(str(path), mode="r")
-        multiscale = root.attrs["multiscales"][0]
+        root = stores.open_read(path)
+        # NGFF 0.4 (zarr 2) at the top of the attributes, 0.5 (zarr 3) under "ome"
+        multiscale = (root.attrs.get("multiscales")
+                      or (root.attrs.get("ome") or {}).get("multiscales"))[0]
         axes = [axis["name"] if isinstance(axis, dict) else axis for axis in multiscale["axes"]]
         datasets = multiscale["datasets"]
         arrays = [root[item["path"]] for item in datasets]
@@ -3264,12 +4149,28 @@ def _raster_dimensions(path: Path) -> tuple[int, int, list[list[int]]]:
 def _project_dimensions(project: AnnotationProject) -> tuple[int, int, list[list[int]]]:
     for raster in project.rasters:
         _assert_runtime_path(project, raster.path)
-        if raster.path.is_dir():
+        if stores.available(raster.path):
             return _raster_dimensions(raster.path)
     xmin, ymin, xmax, ymax = project.config.coordinate_extent
     height = max(1, math.ceil(ymax - min(0.0, ymin)))
     width = max(1, math.ceil(xmax - min(0.0, xmin)))
     return height, width, [[1, height, width]]
+
+
+def _raster_display(raster: Any, channel: list[str] | None) -> list[Any] | None:
+    """The channels a fluorescence raster's tile draws: those its address asks for, else the
+    ones its config shows (None: an RGB raster)."""
+    if not raster.config.channel_display:
+        return None
+    if not channel:
+        return [list(d) for d in raster_channels.shown(
+            raster_channels.defaults(raster.path, raster.config.channel_display))]
+    try:
+        _, _, shapes = _raster_dimensions(raster.path)
+        return [list(d) for d in raster_channels.parse(channel, shapes[0][0])]
+    except ValueError as error:
+        raise BackendError("annotation_raster_channels_invalid", str(error),
+                           status_code=422) from error
 
 
 def _read_raster_tile(
@@ -3280,6 +4181,7 @@ def _read_raster_tile(
     x: int,
     y: int,
     depth: DepthRange | None = None,
+    display: list[Any] | None = None,
 ) -> bytes | None:
     from PIL import Image
 
@@ -3299,6 +4201,17 @@ def _read_raster_tile(
     if x0 >= width or y0 >= height:
         return None
     x1, y1 = min(x0 + TILE_SIZE, width), min(y0 + TILE_SIZE, height)
+    if display is not None:  # a fluorescence raster: its channels added up on black
+        pixels = raster_channels.read_composite(
+            array, [(int(i), tuple(rgb), float(lo), float(hi)) for i, rgb, lo, hi in display],
+            slice(y0, y1), slice(x0, x1))
+        canvas = np.zeros((TILE_SIZE, TILE_SIZE, 3), dtype=np.uint8)
+        canvas[: pixels.shape[0], : pixels.shape[1]] = pixels
+        output = io.BytesIO()
+        Image.fromarray(canvas, mode="RGB").save(
+            output, format="JPEG", quality=RASTER_JPEG_QUALITY, subsampling=0, optimize=True
+        )
+        return output.getvalue()
     if len(array.shape) == 4:
         if depth is None or depth.end >= array.shape[1]:
             raise BackendError(
@@ -3393,6 +4306,92 @@ def _annotation_region_geometry(region: AnnotationRegion) -> BaseGeometry:
     return geometry
 
 
+def _index_of(overlay: ResolvedOverlay) -> Any:
+    """A transcript index overlay's index (opened once, kept)."""
+    from .transcript_index import open_index
+
+    assert overlay.index_folder is not None
+    try:
+        return open_index(overlay.index_folder)
+    except (OSError, ValueError) as error:
+        raise BackendError("annotation_overlay_unavailable",
+                           f"The transcripts cannot be read: {error}", status_code=404) from error
+
+
+def _index_tile(
+    project: AnnotationProject, overlay: ResolvedOverlay, z: int, x: int, y: int,
+    genes: tuple[str, ...] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """A map tile's transcripts of a transcript index overlay (of ``genes``, None: all), as
+    puncta are read: zoomed out a share of each gene (of all, every n-th), at full resolution
+    and closer every one. x, y, plane, gene name; sorted by x, as the tile drawings want."""
+    index = _index_of(overlay)
+    wanted = None if genes is None else [g for g in (index.find(n) for n in genes)
+                                         if g is not None]
+    level = len(_project_dimensions(project)[2]) - 1 - z
+    empty = np.empty(0)
+    if wanted == [] or level >= index.levels or x < 0 or y < 0:
+        return empty, empty, empty, np.empty(0, dtype=object)
+    score = overlay.config.certainty
+    if level >= 0:
+        points = index.tile(level, x, y, wanted, None, score)
+    else:  # closer than full resolution: a part of a tile
+        side = TILE_SIZE / 2 ** -level
+        points = index.within((x * side, y * side, (x + 1) * side, (y + 1) * side), None,
+                              score)
+        if wanted is not None:
+            keep = np.isin(points.gene, wanted)
+            points = replace(points, x=points.x[keep], y=points.y[keep], z=points.z[keep],
+                             gene=points.gene[keep])
+    order = np.argsort(points.x, kind="stable")
+    return (points.x[order].astype(np.float64), points.y[order].astype(np.float64),
+            points.z[order].astype(np.float64), index.name_array()[points.gene[order]])
+
+
+def _enrichment_bounds(mode: str, target: BaseGeometry, references: list[BaseGeometry]
+                       ) -> tuple[float, float, float, float]:
+    """Where a region's enrichment reads a section's transcripts: for the whole field, the
+    square of ``ENRICHMENT_FIELD`` pixels around it (a manual field's size); else around it
+    and its references."""
+    if mode != "field":
+        return union_all([target, *references]).bounds
+    x0, y0, x1, y1 = target.bounds
+    half = max(ENRICHMENT_FIELD / 2, (x1 - x0) / 2, (y1 - y0) / 2)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    return cx - half, cy - half, cx + half, cy + half
+
+
+def _index_point_tile(project: AnnotationProject, overlay: ResolvedOverlay, z: int, x: int,
+                      y: int, request: Request) -> Response:
+    """A map tile of a section's transcripts (a transcript index overlay): every one a dot
+    coloured by its plane (sampled zoomed out, as puncta are)."""
+    index = _index_of(overlay)
+    etag = _asset_etag(overlay.path, {
+        "renderer": f"index-point-overlay-v{_OVERLAY_RENDERER_VERSION}",
+        "certainty": overlay.config.certainty, "tile": [z, x, y]})
+    if _etag_matches(request, etag):
+        return Response(status_code=304, headers={"ETag": f'"{etag}"'})
+    xs, ys, zs, _ = _index_tile(project, overlay, z, x, y, None)
+    low, high = (index.about.get("z") or [0.0, 1.0])[:2]
+    tile = _render_overlay_tile(xs, ys, zs, (float(low), float(max(high, low + 1e-6))),
+                                dimensions=_project_dimensions(project), z=z, x=x, y=y,
+                                lattice=False)
+    if tile is None:
+        raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
+    return Response(tile, media_type="image/png",
+                    headers={"ETag": f'"{etag}"', "Cache-Control": "public, max-age=3600"})
+
+
+def _index_region(overlay: ResolvedOverlay, bounds: tuple[float, float, float, float]
+                  ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Every transcript of a transcript index overlay in a rectangle of project pixels (at
+    its certainty): x, y and gene name, as a table overlay's transcripts are given."""
+    index = _index_of(overlay)
+    points = index.within(bounds, None, overlay.config.certainty)
+    return (points.x.astype(np.float64), points.y.astype(np.float64),
+            index.name_array()[points.gene])
+
+
 def _load_transcript_overlay(
     overlay: ResolvedOverlay,
     filters: tuple = (),
@@ -3430,6 +4429,27 @@ def _load_transcript_overlay(
     non_null = np.fromiter((value is not None for value in values), dtype=bool, count=len(values))
     finite_rows = np.isfinite(xs) & np.isfinite(ys) & non_null
     return xs[finite_rows], ys[finite_rows], values[finite_rows]
+
+
+def _enrichment_references(payload: TranscriptEnrichmentRequest) -> list[BaseGeometry]:
+    """The shapes a region's transcripts are compared with: none for the whole field (all
+    the others), one annotation, or the annotated cells."""
+    if payload.reference_mode == "field":
+        if payload.references:
+            raise BackendError(
+                "annotation_enrichment_reference_invalid",
+                "Whole-field comparison does not accept reference annotations.",
+                status_code=422,
+            )
+        return []
+    expected = 1 if payload.reference_mode == "annotation" else None
+    if not payload.references or (expected is not None and len(payload.references) != expected):
+        raise BackendError(
+            "annotation_enrichment_reference_invalid",
+            "Choose reference annotations for this comparison.",
+            status_code=422,
+        )
+    return [_annotation_region_geometry(item) for item in payload.references]
 
 
 def _transcript_enrichment_response(
@@ -3532,65 +4552,19 @@ def _load_overlay(
     overlay: ResolvedOverlay,
     filters: tuple = (),
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
-    config = overlay.config
-    if config.format == "parquet":
-        import pyarrow.parquet as pq
-
-        assert config.coordinate_columns_yx is not None and config.value_column is not None
-        y_column, x_column = config.coordinate_columns_yx
-        table = pq.read_table(
-            overlay.path,
-            columns=[y_column, x_column, config.value_column],
-            filters=list(filters) or None,
-        )
-        ys = table[y_column].to_numpy(zero_copy_only=False)
-        xs = table[x_column].to_numpy(zero_copy_only=False)
-        values = table[config.value_column].to_numpy(zero_copy_only=False)
-    else:
-        assert config.coordinates_key is not None and config.values_key is not None
-        with np.load(overlay.path, allow_pickle=False) as cache:
-            coordinates = np.asarray(cache[config.coordinates_key], dtype=np.float64)
-            if coordinates.ndim != 2 or coordinates.shape[1] != 2:
-                raise BackendError(
-                    "annotation_overlay_invalid",
-                    "NPZ overlay coordinates must have shape (n, 2) in y, x order.",
-                    status_code=422,
-                )
-            ys, xs = coordinates[:, 0], coordinates[:, 1]
-            values = np.asarray(cache[config.values_key])
-    xs = np.asarray(xs, dtype=np.float64)
-    ys = np.asarray(ys, dtype=np.float64)
-    if config.coordinate_transform_xy is not None:
-        x_scale, y_scale, x_offset, y_offset = config.coordinate_transform_xy
-        xs = xs * x_scale + x_offset
-        ys = ys * y_scale + y_offset
-    values = np.asarray(values, dtype=np.float64)
-    if xs.shape != ys.shape or xs.shape != values.shape or xs.ndim != 1:
-        raise BackendError(
-            "annotation_overlay_invalid",
-            "Overlay coordinate and value lengths differ.",
-            status_code=422,
-        )
-    finite_rows = np.isfinite(xs) & np.isfinite(ys) & np.isfinite(values)
-    xs, ys, values = xs[finite_rows], ys[finite_rows], values[finite_rows]
-    order = np.argsort(xs, kind="stable")
-    xs, ys, values = xs[order], ys[order], values[order]
-    if len(values):
-        low, high = (float(value) for value in np.quantile(values, [0.02, 0.98]))
-    else:
-        low, high = 0.0, 1.0
-    low = config.minimum if config.minimum is not None else low
-    high = config.maximum if config.maximum is not None else high
-    if high <= low:
-        if config.maximum is not None and config.minimum is None:
-            low = high - 1.0
-        else:
-            high = low + 1.0
-    value_range = (low, high)
-    return xs, ys, values, value_range
+    try:
+        return overlay_values(overlay, filters)
+    except ValueError as error:
+        raise BackendError("annotation_overlay_invalid", str(error), status_code=422) from error
 
 
 def _load_overlay_category_index(overlay: ResolvedOverlay) -> tuple[OverlayCategory, ...]:
+    if overlay.index_folder is not None:
+        index = _index_of(overlay)
+        return tuple(sorted(
+            (OverlayCategory(name=name, count=int(total))
+             for name, total in zip(index.names, index.totals, strict=True) if total),
+            key=lambda item: (-item.count, item.name.casefold())))
     import pyarrow as pa
     import pyarrow.compute as pc
     import pyarrow.parquet as pq
@@ -3706,7 +4680,17 @@ def _category_selection(
     return tuple(zip(genes, (color.lower() for color in colors), sizes, strict=True))
 
 
-def _render_overlay_tile(
+def _render_overlay_tile(*args: Any, **kwargs: Any) -> bytes | None:
+    """``_overlay_tile_image`` as a PNG."""
+    canvas = _overlay_tile_image(*args, **kwargs)
+    if canvas is None:
+        return None
+    output = io.BytesIO()
+    canvas.save(output, format="PNG", optimize=True)
+    return output.getvalue()
+
+
+def _overlay_tile_image(
     xs: np.ndarray,
     ys: np.ndarray,
     values: np.ndarray,
@@ -3717,8 +4701,16 @@ def _render_overlay_tile(
     x: int,
     y: int,
     zero_transparent: bool = False,
-) -> bytes | None:
-    from PIL import Image, ImageDraw
+    lattice: tuple[float, float] | None | bool = True,
+    colors: np.ndarray | None = None,
+    floor: float | None = None,
+) -> Any:
+    """A tile of points (``drawing.draw_points``): bins of a grid (Visium HD) as squares of
+    the bin's size, turned as the grid is (``lattice``: (side in image pixels, angle in
+    radians); True: found from the points themselves; None/False: dots), at every zoom;
+    other points (transcripts) as dots, only close up. ``colors``: an RGBA per point; else
+    magma over ``value_range``."""
+    from PIL import Image
 
     height, width, shapes = dimensions
     max_zoom = len(shapes) - 1
@@ -3727,30 +4719,78 @@ def _render_overlay_tile(
     scale = 2 ** (max_zoom - z)
     if x * TILE_SIZE * scale >= width or y * TILE_SIZE * scale >= height:
         return None
-    canvas = Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
-    if z >= max(0, max_zoom - 5):
-        xmin, xmax = x * TILE_SIZE * scale, (x + 1) * TILE_SIZE * scale
-        ymin, ymax = y * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale
-        radius = max(1.0, 4.0 / scale)
-        margin = radius * scale
-        left, right = np.searchsorted(xs, [xmin - margin, xmax + margin])
-        selected = (
-            np.flatnonzero((ys[left:right] >= ymin - margin) & (ys[left:right] < ymax + margin))
-            + left
-        )
-        draw = ImageDraw.Draw(canvas, "RGBA")
-        low, high = value_range
-        for index in selected:
-            if zero_transparent and values[index] <= 0:
-                continue
-            px = (float(xs[index]) - xmin) / scale
-            py = (float(ys[index]) - ymin) / scale
-            fraction = max(0.0, min(1.0, (float(values[index]) - low) / (high - low)))
-            color = _magma(fraction)
-            draw.ellipse((px - radius, py - radius, px + radius, py + radius), fill=(*color, 185))
-    output = io.BytesIO()
-    canvas.save(output, format="PNG", optimize=True)
-    return output.getvalue()
+    if lattice is True:
+        lattice = _lattice(xs, ys)
+    if not (lattice or z >= max(0, max_zoom - 5)):
+        return Image.new("RGBA", (TILE_SIZE, TILE_SIZE), (0, 0, 0, 0))
+    # a table's bin at or below the minimum its config says is not drawn (bruegel.view too)
+    keep = values > 0 if zero_transparent else np.ones(len(xs), bool)
+    if floor is not None:
+        keep &= values > floor
+    rgba = (values_rgba(values, value_range) if colors is None
+            else np.asarray(colors, dtype=np.uint8))
+    region = (x * TILE_SIZE * scale, y * TILE_SIZE * scale,
+              (x + 1) * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale)
+    return draw_points(xs[keep], ys[keep], rgba[keep], region=region,
+                       size=(TILE_SIZE, TILE_SIZE), grid=lattice or None,
+                       dot_radius=max(1.0, 4.0 / scale))
+
+
+def _expression_outline(project: AnnotationProject, expression: ResolvedExpression):
+    """The slide's capture area, image pixels (x, y): as the cache was told it (Visium HD's
+    positions list every bin of the area), else around the bins it holds, along the grid."""
+    try:
+        cache = _load_expression_cache(project, expression)
+    except BackendError:
+        return None
+    area = cache.completion.get("capture_area_xy")
+    if isinstance(area, list) and len(area) == 4:
+        return [[float(x), float(y)] for x, y in area]
+    lattice = _expression_lattice(cache)
+    if not lattice:
+        return None
+    side, angle = lattice
+    coordinates = np.asarray(cache.coordinates_yx[:], dtype=np.float64)
+    if not len(coordinates):
+        return None
+    xy = coordinates[:, ::-1]
+    cos, sin = math.cos(angle), math.sin(angle)
+    # along the grid: turned back, the bins' box, turned again
+    u = xy[:, 0] * cos + xy[:, 1] * sin
+    v = -xy[:, 0] * sin + xy[:, 1] * cos
+    half = side / 2
+    box = [(u.min() - half, v.min() - half), (u.max() + half, v.min() - half),
+           (u.max() + half, v.max() + half), (u.min() - half, v.max() + half)]
+    return [[float(a * cos - b * sin), float(a * sin + b * cos)] for a, b in box]
+
+
+def _hex_rgb(value: str) -> tuple[int, int, int]:
+    value = value.strip().lstrip("#")
+    if not re.fullmatch(r"[0-9a-fA-F]{6}", value):
+        raise BackendError("annotation_color_invalid", f"{value!r} is no colour (rrggbb).",
+                           status_code=422)
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+_MAX_SET_GENES = 500
+
+
+def _feature_indices(cache: _ExpressionCache, spec: str) -> tuple[int, ...]:
+    """A gene's index, or a marker set's indices joined by "+"."""
+    try:
+        indices = tuple(int(part) for part in spec.split("+"))
+    except ValueError as error:
+        raise BackendError("annotation_expression_genes_invalid",
+                           f"{spec!r}: a feature index, or indices joined by '+'",
+                           status_code=422) from error
+    if not 1 <= len(indices) <= _MAX_SET_GENES or len(set(indices)) != len(indices):
+        raise BackendError("annotation_expression_genes_invalid",
+                           f"A marker set holds 1 to {_MAX_SET_GENES} different genes.",
+                           status_code=422)
+    if any(not 0 <= index < len(cache.features) for index in indices):
+        raise BackendError("annotation_expression_feature_not_found",
+                           "Unknown expression feature index.", status_code=404)
+    return indices
 
 
 def _render_categorical_overlay_tile(
@@ -3817,24 +4857,6 @@ def _render_categorical_overlay_tile(
     output = io.BytesIO()
     canvas.save(output, format="PNG", optimize=True)
     return output.getvalue()
-
-
-def _magma(value: float) -> tuple[int, int, int]:
-    stops = (
-        (0, 0, 4),
-        (59, 15, 112),
-        (140, 41, 129),
-        (221, 73, 104),
-        (253, 159, 108),
-        (252, 253, 191),
-    )
-    position = value * (len(stops) - 1)
-    index = min(math.floor(position), len(stops) - 2)
-    fraction = position - index
-    return tuple(
-        round(stops[index][channel] * (1 - fraction) + stops[index + 1][channel] * fraction)
-        for channel in range(3)
-    )
 
 
 def _overlay_selectors(overlay: ResolvedOverlay) -> dict[str, Any]:
@@ -3932,6 +4954,9 @@ def _frontend_html(project_id: str, csrf_token: str, proxy_prefix: str = "") -> 
 __all__ = [
     "MAX_REQUEST_BYTES",
     "FilesystemGroupStore",
+    "Guard",
+    "current_request",
+    "guarded_request",
     "canonical_revision",
     "create_annotation_app",
 ]

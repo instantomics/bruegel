@@ -1,5 +1,10 @@
+import { startCellViewState } from "./CellsControl";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import type {
+  ExpressionGene,
+  ExpressionLayerSpec,
+  ExpressionViewState,
+  ExpressionViewStates,
   OverlayCategory,
   OverlayViewState,
   OverlayViewStates,
@@ -8,6 +13,14 @@ import type {
   ProfileDisplayMode,
   ProfileLineWeight,
   ProjectDetail,
+  RasterChannelsState,
+  RasterChannelStates,
+  RasterLayerSpec,
+  TranscriptLayerSpec,
+  TranscriptViewState,
+  TranscriptViewStates,
+  CellViewState,
+  CellViewStates,
   TranscriptColorGroup,
   TranscriptGene
 } from "./types";
@@ -289,7 +302,7 @@ export function saveProfileViewPreferences(
 export function loadViewerPreferences(project: ProjectDetail): ViewerPreferences {
   const polygonGroups = project.groups.filter((group) => group.geometry_types.includes("polygon"));
   const fallback: ViewerPreferences = {
-    mode: project.groups.some((group) => group.editable) ? "annotation" : "exploration",
+    mode: project.default_mode ?? (project.groups.some((group) => group.editable) ? "annotation" : "exploration"),
     view: "standard",
     segmentationGroupId: polygonGroups.find((group) => group.group_id === project.annotation_profile?.group_id)?.group_id
       ?? polygonGroups[0]?.group_id ?? null
@@ -365,5 +378,280 @@ export function saveDrawingPreferences(preferences: DrawingPreferences): void {
     window.localStorage.setItem(DRAWING_PREFERENCES_KEY, JSON.stringify(preferences));
   } catch {
     // Drawing remains available when browser storage is disabled.
+  }
+}
+
+
+/** Where the map was (map coordinates) and how far zoomed: opened again, a project starts
+ * there. Kept per project in this browser. */
+export interface MapPlace {
+  center: [number, number];
+  resolution: number;
+}
+
+function placeKey(projectId: string): string {
+  return `bruegel.ui.place.v1:${projectId}`;
+}
+
+export function loadMapPlace(projectId: string): MapPlace | null {
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(placeKey(projectId)) ?? "null");
+    if (
+      parsed &&
+      Array.isArray(parsed.center) &&
+      parsed.center.length === 2 &&
+      parsed.center.every((value: unknown) => typeof value === "number" && Number.isFinite(value)) &&
+      typeof parsed.resolution === "number" &&
+      Number.isFinite(parsed.resolution) &&
+      parsed.resolution > 0
+    ) {
+      return { center: [parsed.center[0], parsed.center[1]], resolution: parsed.resolution };
+    }
+  } catch {
+    // An unreadable place is no place: the map starts on the whole field.
+  }
+  return null;
+}
+
+export function saveMapPlace(projectId: string, place: MapPlace): void {
+  try {
+    window.localStorage.setItem(placeKey(projectId), JSON.stringify(place));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
+}
+
+function expressionKey(projectId: string): string {
+  return `bruegel.ui.expression.v1:${projectId}`;
+}
+
+/** What a layer's start genes are, to know whether a browser's genes began as these. */
+export function startGenesKey(expression: ExpressionLayerSpec): string {
+  return JSON.stringify((expression.genes ?? []).map((gene) =>
+    [gene.feature.feature_index, gene.color, gene.vmin, gene.vmax]));
+}
+
+/** A layer as its project's config starts it: its start genes, or none. */
+export function startExpressionViewState(expression: ExpressionLayerSpec): ExpressionViewState {
+  const genes = (expression.genes ?? []).map((gene) => ({
+    feature: gene.feature,
+    color: gene.color,
+    vmin: String(gene.vmin),
+    vmax: String(gene.vmax)
+  }));
+  return genes.length ? { genes, from: startGenesKey(expression) } : { genes };
+}
+
+/** The genes and marker sets each expression layer showed (an added layer by its own id),
+ * with their colours and ranges, as this browser last had them; a layer whose config names
+ * start genes other than those it began as starts from the config's. */
+export function loadExpressionViewStates(project: ProjectDetail): ExpressionViewStates {
+  const states: ExpressionViewStates = Object.fromEntries(
+    project.expressions.map((expression) => [expression.expression_id, startExpressionViewState(expression)])
+  );
+  const starts = new Map(project.expressions.map((expression) => [expression.expression_id, startGenesKey(expression)]));
+  const expressionIds = new Set(project.expressions.map((expression) => expression.expression_id));
+  const isFeature = (feature: unknown): feature is ExpressionGene["feature"] =>
+    Boolean(feature) &&
+    Number.isInteger((feature as ExpressionGene["feature"]).feature_index) &&
+    typeof (feature as ExpressionGene["feature"]).feature_id === "string";
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(expressionKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const [layerId, value] of Object.entries(parsed as Record<string, { genes?: unknown; from?: unknown }>)) {
+      if (!expressionIds.has(layerId.split("~")[0])) continue;
+      const start = starts.get(layerId);
+      if (start !== undefined && start !== "[]" && value?.from !== start) continue;
+      const stored = value?.genes;
+      if (!Array.isArray(stored)) continue;
+      const genes: ExpressionGene[] = [];
+      for (const gene of stored.slice(0, 12)) {
+        if (
+          isFeature(gene?.feature) &&
+          typeof gene.color === "string" &&
+          COLOR_PATTERN.test(gene.color) &&
+          typeof gene.vmin === "string" &&
+          typeof gene.vmax === "string"
+        ) {
+          const set = gene.set;
+          const validSet = set && typeof set.name === "string" && Array.isArray(set.features) &&
+            set.features.length > 0 && set.features.every(isFeature);
+          if (set && !validSet) continue;
+          genes.push({
+            feature: gene.feature,
+            color: gene.color,
+            vmin: gene.vmin,
+            vmax: gene.vmax,
+            ...(validSet ? { set: { name: set.name, features: set.features } } : {}),
+            ...(typeof gene.size === "number" && gene.size >= 0.1 && gene.size <= 5 ? { size: gene.size } : {})
+          });
+        }
+      }
+      states[layerId] = typeof value?.from === "string" ? { genes, from: value.from } : { genes };
+    }
+  } catch {
+    // Unreadable: the layers start without genes.
+  }
+  return states;
+}
+
+export function saveExpressionViewStates(projectId: string, states: ExpressionViewStates): void {
+  try {
+    window.localStorage.setItem(expressionKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
+}
+
+function rasterChannelsKey(projectId: string): string {
+  return `bruegel.ui.raster-channels.v1:${projectId}`;
+}
+
+/** What a raster's configured channels are, to know whether a browser's began as these. */
+function startChannelsKey(raster: RasterLayerSpec): string {
+  return JSON.stringify(raster.channel_display ?? []);
+}
+
+export function startRasterChannels(raster: RasterLayerSpec): RasterChannelsState {
+  return {
+    channels: (raster.channel_display ?? []).map((channel) => ({
+      index: channel.index,
+      name: channel.name,
+      color: channel.color,
+      vmin: String(channel.vmin),
+      vmax: String(channel.vmax),
+      visible: channel.visible
+    })),
+    from: startChannelsKey(raster)
+  };
+}
+
+/** Each fluorescence raster's channels as this browser last showed them, unless the project
+ * names other channels now. */
+export function loadRasterChannelStates(project: ProjectDetail): RasterChannelStates {
+  const states: RasterChannelStates = Object.fromEntries(
+    project.rasters
+      .filter((raster) => (raster.channel_display ?? []).length > 0)
+      .map((raster) => [raster.raster_id, startRasterChannels(raster)])
+  );
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(rasterChannelsKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const [rasterId, value] of Object.entries(parsed as Record<string, RasterChannelsState>)) {
+      const start = states[rasterId];
+      if (!start || value?.from !== start.from || !Array.isArray(value.channels)) continue;
+      const known = new Map(start.channels.map((channel) => [channel.index, channel]));
+      const channels = value.channels.filter(
+        (channel) =>
+          known.has(channel?.index) &&
+          typeof channel.color === "string" &&
+          COLOR_PATTERN.test(channel.color) &&
+          typeof channel.vmin === "string" &&
+          typeof channel.vmax === "string" &&
+          typeof channel.visible === "boolean"
+      );
+      if (channels.length === start.channels.length) {
+        states[rasterId] = { channels: channels.map((c) => ({ ...c, name: known.get(c.index)!.name })), from: start.from };
+      }
+    }
+  } catch {
+    // Browser storage can be unavailable; the project's channels are used then.
+  }
+  return states;
+}
+
+export function saveRasterChannelStates(projectId: string, states: RasterChannelStates): void {
+  try {
+    window.localStorage.setItem(rasterChannelsKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
+}
+
+function transcriptsKey(projectId: string): string {
+  return `bruegel.ui.transcripts.v1:${projectId}`;
+}
+
+export function startTranscriptViewState(spec: TranscriptLayerSpec): TranscriptViewState {
+  return {
+    genes: spec.genes.map((g) => ({ gene: g.gene, color: g.color, size: g.size })),
+    all: { enabled: false, color: "#d9d9d9", size: 2 },
+    planes: null,
+    score_min: null,
+    from: JSON.stringify(spec.genes.map((g) => [g.gene.name, g.color, g.size]))
+  };
+}
+
+/** Each puncta layer as this browser last showed it, unless the project names other start
+ * genes now. */
+export function loadTranscriptViewStates(project: ProjectDetail): TranscriptViewStates {
+  const states: TranscriptViewStates = Object.fromEntries(
+    (project.transcripts ?? []).map((spec) => [spec.layer_id, startTranscriptViewState(spec)])
+  );
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(transcriptsKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const [layerId, value] of Object.entries(parsed as Record<string, TranscriptViewState>)) {
+      const start = states[layerId];
+      if (!start || value?.from !== start.from || !Array.isArray(value.genes)) continue;
+      const genes = value.genes.filter(
+        (g) => g && typeof g.gene?.index === "number" && typeof g.gene?.name === "string" && typeof g.color === "string" && COLOR_PATTERN.test(g.color) && typeof g.size === "number"
+      );
+      const all = value.all && typeof value.all.enabled === "boolean" && COLOR_PATTERN.test(value.all.color ?? "") ? value.all : start.all;
+      const planes = Array.isArray(value.planes) && value.planes.length === 2 ? (value.planes as [number, number]) : null;
+      const offered = (project.transcripts ?? []).find((spec) => spec.layer_id === layerId)?.certainty ?? [];
+      const score_min = typeof value.score_min === "number" && offered.some((c) => c.score === value.score_min) ? value.score_min : null;
+      states[layerId] = { genes, all, planes, score_min, from: start.from };
+    }
+  } catch {
+    // Browser storage can be unavailable; the project's start genes are used then.
+  }
+  return states;
+}
+
+function cellsKey(projectId: string): string {
+  return `bruegel.ui.cells.v1:${projectId}`;
+}
+
+/** Each cell layer as this browser last showed it (what colours it, its colours and hidden
+ * types), else as the project opens it. */
+export function loadCellViewStates(project: ProjectDetail): CellViewStates {
+  const states: CellViewStates = Object.fromEntries((project.cells ?? []).map((spec) => [spec.layer_id, startCellViewState(spec)]));
+  try {
+    const parsed = JSON.parse(window.localStorage.getItem(cellsKey(project.project_id)) ?? "null");
+    if (!parsed || typeof parsed !== "object") return states;
+    for (const [layerId, value] of Object.entries(parsed as Record<string, Partial<CellViewState>>)) {
+      const spec = (project.cells ?? []).find((item) => item.layer_id === layerId);
+      const start = states[layerId];
+      if (!spec || !start || !value) continue;
+      const by = typeof value.color_by === "string" && spec.types.some((t) => t.types_id === value.color_by) ? value.color_by : value.color_by === null ? null : start.color_by;
+      states[layerId] = {
+        color: typeof value.color === "string" && COLOR_PATTERN.test(value.color) ? value.color : start.color,
+        color_by: by,
+        gene: typeof value.gene === "string" && spec.gene_url ? value.gene : null,
+        fill: typeof value.fill === "number" && value.fill >= 0 && value.fill <= 1 ? value.fill : start.fill,
+        hidden: value.hidden && typeof value.hidden === "object" ? value.hidden : {},
+        colors: value.colors && typeof value.colors === "object" ? value.colors : {}
+      };
+    }
+  } catch {
+    // Browser storage can be unavailable; the project's start is used then.
+  }
+  return states;
+}
+
+export function saveCellViewStates(projectId: string, states: CellViewStates): void {
+  try {
+    window.localStorage.setItem(cellsKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
+  }
+}
+
+export function saveTranscriptViewStates(projectId: string, states: TranscriptViewStates): void {
+  try {
+    window.localStorage.setItem(transcriptsKey(projectId), JSON.stringify(states));
+  } catch {
+    // Viewing remains available when browser storage is disabled or full.
   }
 }

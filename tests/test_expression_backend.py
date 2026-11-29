@@ -17,6 +17,7 @@ from scipy import sparse
 from bruegel.annotation_projects import discover_annotation_projects
 from bruegel.annotation_server import create_annotation_app
 from bruegel.expression_cache import build_expression_cache
+from bruegel._zarr import create_array, open_group_v2
 
 
 def _write_h5ad(path: Path) -> np.ndarray:
@@ -51,9 +52,9 @@ def _write_h5ad(path: Path) -> np.ndarray:
 def _write_project(root: Path, cache: Path) -> None:
     raster_path = root / "input" / "image.ome.zarr"
     raster_path.parent.mkdir(parents=True)
-    raster = zarr.open_group(str(raster_path), mode="w", zarr_version=2)
-    raster.create_dataset(
-        "0", data=np.zeros((3, 64, 64), dtype=np.uint8), shape=(3, 64, 64), chunks=(3, 32, 32)
+    raster = open_group_v2(str(raster_path))
+    create_array(raster,
+        "0", data=np.zeros((3, 64, 64), dtype=np.uint8), chunks=(3, 32, 32)
     )
     raster.attrs["multiscales"] = [
         {

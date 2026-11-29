@@ -1,4 +1,5 @@
-import { useEffect,useId,useRef,useState,type ComponentProps,type ReactNode } from "react";
+import { useEffect,useId,useLayoutEffect,useRef,useState,type ComponentProps,type CSSProperties,type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
 restartServer,waitForRestart
 } from "./api";
@@ -92,6 +93,10 @@ const TOOL_ICONS = {
   delete: ["M4 5.5h12M8 5.5V3.5h4v2m-6.5 0 1 11h7l1-11M8.5 8.5v5m3-5v5"],
   "grow-to": ["M2.5 10h9m-3-3 3 3-3 3M14 3.5h3.5v13H14"],
   apply: ["M4 10.5 8 14.5 16 5.5"],
+  polygon: ["M10 2.5 17 8l-2.7 8.5H5.7L3 8Z"],
+  point: [{ d: ellipse(10, 10, 3, 3), filled: true }, { d: ellipse(10, 10, 6.5, 6.5) }],
+  path: ["M3 15.5 8 6l4.5 7L17 4.5"],
+  body: [CELL_OUTLINE, "M7 8.5h6"],
   genes: ["M3 16.5h14M5 14V9m3.5 5V4m3.5 10V7m3.5 7v-3"],
   next: ["M3 10h12m-4.5-4.5L15 10l-4.5 4.5M17 4v12"],
   help: ["M10 2.5a7.5 7.5 0 1 0 0 15a7.5 7.5 0 1 0 0-15ZM7.7 7.8a2.4 2.4 0 1 1 3.3 2.2c-.7.3-1 .8-1 1.5v.5M10 14.2v.3"]
@@ -130,8 +135,14 @@ export function ToolButton({ icon, label, shortcut, help, ...props }: Omit<Compo
   help: string;
 }) {
   return (
-    <Button {...props} title={shortcut ? `${help} (${shortcut})` : help} aria-keyshortcuts={shortcut} data-help={help}>
-      <ToolIcon name={icon} />{labelWithShortcut(label, shortcut)}
+    <Button
+      {...props}
+      title={shortcut ? `${help} (${shortcut})` : help}
+      aria-keyshortcuts={shortcut}
+      data-help={help}
+      data-key={shortcut && /^[A-Z]$/.test(shortcut) ? shortcut : undefined}
+    >
+      <ToolIcon name={icon} /><span className="tool-label">{labelWithShortcut(label, shortcut)}</span>
     </Button>
   );
 }
@@ -154,7 +165,7 @@ export function MessageWithIds({ text, onShow, isKnown }: {
 }
 
 export interface ToolHelpItem {
-  icon: string;
+  icon: ToolIconName;
   name: string;
   description: string;
   shortcut?: string;
@@ -201,7 +212,7 @@ export function ToolHelp({ items, onClose }: { items: ToolHelpItem[]; onClose: (
           <ul className="tool-help-list">
             {items.map((item) => (
               <li key={item.name}>
-                <span className="tool-help-icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
+                <span className="tool-help-icon"><ToolIcon name={item.icon} /></span>
                 <span>
                   <strong>{item.name}{item.shortcut && <kbd>{item.shortcut}</kbd>}</strong>
                   {item.description && <small>{item.description}</small>}
@@ -244,11 +255,14 @@ export function EyeIcon({ visible }: { visible: boolean }) {
 /** A sidebar section that folds behind its heading; the choice is remembered in this browser. */
 export function LayerSection({
   title,
+  icon,
   meta,
   defaultOpen = true,
   children
 }: {
   title: string;
+  /** A Bootstrap Icons name, without its "bi-". */
+  icon?: string;
   meta?: React.ReactNode;
   defaultOpen?: boolean;
   children: React.ReactNode;
@@ -271,6 +285,7 @@ export function LayerSection({
       <h3>
         <button type="button" aria-expanded={open} onClick={toggle}>
           <Caret open={open} />
+          {icon && <i className={`bi bi-${icon} layer-section-icon`} aria-hidden="true" />}
           {title}
         </button>
         {meta && <small>{meta}</small>}
@@ -300,4 +315,183 @@ export function SaveIndicator({ documents }: { documents: GroupDocument[] }) {
 
 export function ErrorNotice({ message }: { message: string }) {
   return <Notice tone="danger" className="error-notice" role="alert"><strong>Could not continue</strong><span>{message}</span></Notice>;
+}
+
+/** Fills the screen with the page, and back; follows Escape and the browser's own controls. */
+export function FullScreenButton() {
+  const [full, setFull] = useState(() => Boolean(document.fullscreenElement));
+  useEffect(() => {
+    const changed = () => setFull(Boolean(document.fullscreenElement));
+    document.addEventListener("fullscreenchange", changed);
+    return () => document.removeEventListener("fullscreenchange", changed);
+  }, []);
+  return (
+    <button
+      type="button"
+      title={full ? "Leave full screen" : "Full screen"}
+      aria-label={full ? "Leave full screen" : "Full screen"}
+      onClick={() => void (full ? document.exitFullscreen() : document.documentElement.requestFullscreen()).catch(() => undefined)}
+    ><i className={`bi bi-${full ? "fullscreen-exit" : "arrows-fullscreen"}`} aria-hidden="true" /></button>
+  );
+}
+
+export interface MenuItem {
+  key: string;
+  label: string;
+  icon?: ToolIconName;
+  shortcut?: string;
+  help?: string;
+  active?: boolean;
+  disabled?: boolean;
+  tone?: "danger";
+  onClick: () => void;
+}
+
+/** A button that opens a short menu beside it: above when the button is low on the screen
+ *  (the dock), below when it is high. The menu is fixed to the window, so a toolbar that
+ *  scrolls does not clip it, and drawn in the workbench (a panel that is moved with a
+ *  transform would carry a fixed menu along). */
+export function MenuButton({ items = [], panel, label, className = "", children, disabled }: {
+  items?: MenuItem[];
+  /** Settings shown instead of a list of items; they stay open while changed. */
+  panel?: ReactNode;
+  label: string;
+  className?: string;
+  children: ReactNode;
+  disabled?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [place, setPlace] = useState<CSSProperties>({});
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!open || !trigger.current || !menu.current) return;
+    const at = trigger.current.getBoundingClientRect();
+    const width = menu.current.offsetWidth;
+    const left = Math.min(Math.max(8, at.left + at.width / 2 - width / 2), window.innerWidth - width - 8);
+    setPlace(at.top > window.innerHeight / 2
+      ? { left, bottom: window.innerHeight - at.top + 8 }
+      : { left, top: at.bottom + 8 });
+    menu.current.querySelector<HTMLElement>("button:not(:disabled), input:not(:disabled)")?.focus();
+  }, [open]);
+  useEffect(() => {
+    if (!open) return;
+    function away(event: PointerEvent): void {
+      const target = event.target as Node;
+      if (!menu.current?.contains(target) && !trigger.current?.contains(target)) setOpen(false);
+    }
+    function key(event: KeyboardEvent): void {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setOpen(false);
+      trigger.current?.focus();
+    }
+    window.addEventListener("pointerdown", away, true);
+    window.addEventListener("keydown", key, true);
+    return () => {
+      window.removeEventListener("pointerdown", away, true);
+      window.removeEventListener("keydown", key, true);
+    };
+  }, [open]);
+  return (
+    <>
+      <button
+        ref={trigger}
+        type="button"
+        className={`menu-trigger ${className}`}
+        aria-label={label}
+        title={label}
+        aria-haspopup={panel ? "dialog" : "menu"}
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => { setPlace({}); setOpen(!open); }}
+      >{children}</button>
+      {open && createPortal(
+        <div ref={menu} className={`popup-menu${panel ? " popup-panel" : ""}`} role={panel ? "dialog" : "menu"} aria-label={label} style={{ visibility: place.left === undefined ? "hidden" : undefined, ...place }}>
+          {panel}
+          {items.map((item) => (
+            <button
+              key={item.key}
+              type="button"
+              role="menuitem"
+              className={`popup-menu-item${item.active ? " active" : ""}${item.tone === "danger" ? " danger" : ""}`}
+              title={item.help}
+              disabled={item.disabled}
+              onClick={() => { setOpen(false); item.onClick(); }}
+            >
+              {item.icon && <ToolIcon name={item.icon} />}
+              <span>{item.label}</span>
+              {item.shortcut && <kbd>{item.shortcut}</kbd>}
+            </button>
+          ))}
+        </div>,
+        trigger.current?.closest(".workbench") ?? document.body
+      )}
+    </>
+  );
+}
+
+export interface ToolChoiceItem {
+  key: string;
+  icon: ToolIconName;
+  label: string;
+  shortcut?: string;
+  help: string;
+  active?: boolean;
+  disabled?: boolean;
+  tone?: "danger";
+  onClick: () => void;
+}
+
+/** Tools of one kind (drawing a polygon, a path or a point) as one dock button: it shows the
+ *  tool in use, else the one chosen last, and a small arrow beside it lists them all. One tool
+ *  is a plain button; ``flat`` shows every tool as its own button (the profile layout). */
+export function ToolChoice({ label, tools, flat = false }: {
+  label: string;
+  tools: ToolChoiceItem[];
+  flat?: boolean;
+}) {
+  const [chosen, setChosen] = useState<string | null>(null);
+  const active = tools.find((tool) => tool.active);
+  useEffect(() => {
+    if (active) setChosen(active.key);
+  }, [active?.key]);
+  if (tools.length === 0) return null;
+  const button = (tool: ToolChoiceItem) => (
+    <ToolButton
+      key={tool.key}
+      icon={tool.icon}
+      label={tool.label}
+      shortcut={tool.shortcut}
+      help={tool.help}
+      active={tool.active}
+      disabled={tool.disabled}
+      tone={tool.tone}
+      onClick={() => { setChosen(tool.key); tool.onClick(); }}
+    />
+  );
+  if (flat || tools.length === 1) return <>{tools.map(button)}</>;
+  const shown = active ?? tools.find((tool) => tool.key === chosen) ?? tools.find((tool) => !tool.disabled) ?? tools[0];
+  return (
+    <span className="tool-choice">
+      {button(shown)}
+      <MenuButton
+        className="tool-choice-more"
+        label={`${label}: all tools`}
+        disabled={tools.every((tool) => tool.disabled)}
+        items={tools.map((tool) => ({
+          key: tool.key,
+          label: tool.label,
+          icon: tool.icon,
+          shortcut: tool.shortcut,
+          help: tool.help,
+          active: tool.active,
+          disabled: tool.disabled,
+          tone: tool.tone,
+          onClick: () => { setChosen(tool.key); tool.onClick(); }
+        }))}
+      ><svg viewBox="0 0 8 8" aria-hidden="true"><path d="M1.5 5.5 4 3l2.5 2.5" /></svg></MenuButton>
+    </span>
+  );
 }

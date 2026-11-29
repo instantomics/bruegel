@@ -296,7 +296,7 @@ export function PanelPicker({ sync }: { sync: PanelSync }) {
         <strong>{activePanel ? <>Editing panel “{activePanel.name}”</> : "No panel"}</strong>
         <small>
           {activePanel
-            ? `Shared with everyone · ${activePanel.source}/bruegel_panels/${activePanel.id}.toml`
+            ? activePanel.location ?? `Shared with everyone · ${activePanel.source}/bruegel_panels/${activePanel.id}.toml`
             : "No panel is linked to this project; colours are kept in this browser."}
         </small>
       </div>

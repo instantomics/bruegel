@@ -24,6 +24,8 @@ export interface StoredPanel extends Panel {
   id: string;
   source: string;
   revision: string;
+  // where a host keeps the panel, as the editor says it
+  location?: string | null;
 }
 
 /** What each browser keeps for itself: which groups and genes are shown, and how large. */

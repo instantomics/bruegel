@@ -255,6 +255,21 @@
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
 }
 
+/* pressed often: the icons alone, their names on hover (title) and to screen readers */
+.studio .mode-switch > button {
+  padding: 6px 10px;
+  font-size: 15px;
+}
+
+.studio .mode-switch .mode-label {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+}
+
 /* ---- the layers ---- */
 
 .studio .layer-section {
@@ -1451,4 +1466,71 @@
 .studio .map-fab-group {
   right: 16px;
   bottom: 70px;
+}
+
+/* ---- the depth (a project's depth axis: a field's z-stack and transcript slices) ----
+   above the dock, in its glass and colours; depth.css is the light layout's */
+
+.studio .floating-depth {
+  bottom: 84px;
+}
+
+.studio .floating-depth-panel,
+.studio .depth-toggle {
+  color: var(--pt-text);
+  background: var(--studio-glass);
+  border-color: var(--studio-edge);
+  box-shadow: var(--studio-shadow);
+}
+
+.studio .depth-toggle:hover {
+  background: var(--pt-surface);
+  border-color: var(--pt-border-strong);
+}
+
+.studio .depth-control,
+.studio .layer-depth {
+  color: var(--pt-text);
+}
+
+.studio .depth-toggle > span,
+.studio .depth-tick,
+.studio .depth-physical,
+.studio .depth-heading .depth-hide,
+.studio .layer-depth summary {
+  color: var(--pt-text-muted);
+}
+
+.studio .depth-heading button:hover,
+.studio .layer-depth button:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.studio .depth-heading button[aria-pressed="true"] {
+  color: var(--pt-accent);
+  background: var(--pt-accent-subtle);
+}
+
+.studio .depth-values input {
+  border-bottom-color: var(--pt-border-strong);
+}
+
+.studio .depth-rail {
+  background: rgba(255, 255, 255, 0.18);
+}
+
+.studio .depth-band {
+  background: var(--pt-accent);
+}
+
+.studio .depth-handle {
+  background: var(--pt-bg);
+  border-color: var(--pt-accent);
+}
+
+/* beside ALN's chat the dock is the bottom row and the table bar sits above it */
+@media (min-width: 561px) and (max-width: 1080px) {
+  .studio .floating-depth {
+    bottom: 128px;
+  }
 }

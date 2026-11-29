@@ -124,6 +124,9 @@ class StoredPanel(Panel):
     id: str
     source: str
     revision: str
+    #: where a host keeps the panel, as the editor says it (else the source's bruegel_panels
+    #: folder, ``<source>/bruegel_panels/<id>.toml``)
+    location: str | None = None
 
 
 class PanelSource(BaseModel):

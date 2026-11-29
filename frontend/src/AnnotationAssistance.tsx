@@ -57,7 +57,8 @@ export function AnnotationAssistance({
 }: AnnotationAssistanceProps) {
   const autoStarted = useRef(false);
   const [selectedOverlayId, setSelectedOverlayId] = useState("");
-  const [allDepths, setAllDepths] = useState(false);
+  // the checks count each cell through the whole section first, as its suggestion does
+  const [allDepths, setAllDepths] = useState(true);
   const [analyzing, setAnalyzing] = useState(false);
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysis, setAnalysis] = useState<AnalysisEnvelope | null>(null);

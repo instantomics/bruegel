@@ -65,7 +65,8 @@ export function TranscriptEnrichmentModal({
   onClose: () => void;
 }) {
   const [referenceMode, setReferenceMode] = useState<TranscriptEnrichmentReferenceMode>("annotated_cells");
-  const [allDepths, setAllDepths] = useState(false);
+  // a shape's genes through the whole section first, as its suggestion counts them
+  const [allDepths, setAllDepths] = useState(true);
   const [referenceKey, setReferenceKey] = useState("");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);

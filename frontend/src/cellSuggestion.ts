@@ -48,7 +48,9 @@ export function useCellSuggestion(
       : null;
   }, [overlay, panel, zonePanels]);
   const geometryKey = cell ? JSON.stringify(cell.feature.geometry) : "";
-  const markerKey = request ? `${request.overlay.overlay_id}:${JSON.stringify(request.panel)}:${JSON.stringify(request.zones)}:${zonesRevision}:${JSON.stringify(request.overlay.selected_depth)}` : "";
+  // A cell's outline stands for it through the whole section: it is scored with its transcripts
+  // at every depth, whichever slice the map shows (one 1 µm slice holds a fraction of them).
+  const markerKey = request ? `${request.overlay.overlay_id}:${JSON.stringify(request.panel)}:${JSON.stringify(request.zones)}:${zonesRevision}` : "";
 
   useEffect(() => {
     const geometry = cell?.feature.geometry;
@@ -83,8 +85,7 @@ export function useCellSuggestion(
         document_version: document.version,
         ...(request.panel ? { panel: request.panel } : {}),
         zone_panels: request.zones,
-        overlay_id: request.overlay.overlay_id,
-        ...(request.overlay.selected_depth ? { depth: request.overlay.selected_depth } : {})
+        overlay_id: request.overlay.overlay_id
       },
       project.csrf_token,
       controller.signal

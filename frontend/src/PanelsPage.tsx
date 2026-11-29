@@ -241,7 +241,7 @@ export function PanelsPage() {
                 aria-label="Panel name"
                 onChange={(event) => setDraft({ ...draft, name: event.target.value })}
               />
-              <code>{selected.source}/bruegel_panels/{selected.id}.toml</code>
+              <code>{selected.location ?? `${selected.source}/bruegel_panels/${selected.id}.toml`}</code>
               <div className="panels-actions">
                 {dirty && <Badge tone="warning">Unsaved</Badge>}
                 <Button disabled={!dirty || saving} onClick={() => setDraft(editable(selected))}>Revert</Button>

@@ -2695,11 +2695,12 @@ function Workbench({ projectId, descriptor }: { projectId: string; descriptor?: 
                 <button
                   key={mode}
                   type="button"
-                  title={help}
+                  title={`${label}: ${help}`}
+                  aria-label={label}
                   aria-pressed={workingMode === mode}
                   className={workingMode === mode ? "active" : ""}
                   onClick={() => changeWorkingMode(mode)}
-                ><i className={`bi bi-${icon}`} aria-hidden="true" />{label}</button>
+                ><i className={`bi bi-${icon}`} aria-hidden="true" /><span className="mode-label">{label}</span></button>
               ))}
           </div>
           {workingMode !== "comparison" && segmentationGroupId && (cellViewUseful || displayView === "segmentation") && <label>View

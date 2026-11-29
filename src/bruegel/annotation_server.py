@@ -46,7 +46,7 @@ from .drawing import values_rgba
 from .expression_cache import read_expression_cache
 from .view import overlay_values
 from .annotation_assistance import register_annotation_assistance_routes
-from .annotation_panels import register_panel_routes
+from .annotation_panels import PanelHost, register_panel_routes
 from .annotation_profiles import (
     CellNucleusDiagnostic,
     reconcile_cell_nucleus_annotations,
@@ -1534,6 +1534,7 @@ def create_annotation_app(
     store: FilesystemGroupStore | None = None,
     default_mode: Literal["annotation", "exploration"] | None = None,
     export_label: str | None = None,
+    panels: PanelHost | None = None,
 ) -> FastAPI:
     """Bruegel's annotation server.
 
@@ -1548,6 +1549,8 @@ def create_annotation_app(
     ``current_request()`` tells it whose request it serves).
     ``default_mode``: the mode a project opens in the first time (ALN: exploration).
     ``export_label``: what the export button says (ALN: "Save to experiment").
+    ``panels``: where a project's marker panels are kept (a host's ``PanelHost``; else the
+    ``bruegel_panels`` folders beside the manifests).
     """
     if catalog is None:
         catalog = discover_annotation_projects(list(roots or []))
@@ -3300,7 +3303,7 @@ def create_annotation_app(
         )
 
     register_project_management_routes(app, catalog)
-    register_panel_routes(app, catalog)
+    register_panel_routes(app, catalog, panels)
     register_annotation_assistance_routes(app, catalog, cached_transcript_overlay, current_zones)
 
     @app.get("/")

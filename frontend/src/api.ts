@@ -255,14 +255,20 @@ export function getProjectPanels(projectId: string, signal?: AbortSignal): Promi
 }
 
 /** Replace a panel at its loaded revision, or create it in a source when revision is null. */
+/** Save a panel: one of a project's under the project (the host knows whose it is; a new one
+ *  goes where the project's panels are), else in the library (``source`` for a new one). */
 export async function putPanel(
   panelId: string,
   panel: Panel,
   revision: string | null,
   source: string | null,
-  csrfToken: string
+  csrfToken: string,
+  projectId?: string
 ): Promise<StoredPanel> {
-  const response = await fetch(publicUrl(`/api/v1/panels/${encodeURIComponent(panelId)}`), {
+  const path = projectId
+    ? `/api/v1/annotations/${encodeURIComponent(projectId)}/panels/${encodeURIComponent(panelId)}`
+    : `/api/v1/panels/${encodeURIComponent(panelId)}`;
+  const response = await fetch(publicUrl(path), {
     method: "PUT",
     headers: {
       Accept: "application/json",

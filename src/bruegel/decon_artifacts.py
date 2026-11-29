@@ -9,7 +9,7 @@ from typing import Any
 import numpy as np
 from scipy import sparse
 
-from .decon_data import PreparedEvaluationDataset, PreparedReference
+from .decon_data import PreparedDataset, PreparedEvaluationDataset, PreparedReference
 
 
 def write_reference_resources(
@@ -109,29 +109,7 @@ def normalized_dataset_for_hash(
     dataset: PreparedEvaluationDataset,
 ) -> PreparedEvaluationDataset:
     dataset.validate()
-    spatial = dataset.observations.spatial
-    references = tuple(
-        replace(
-            reference,
-            samples=tuple(
-                replace(sample, metadata=_json_round_trip(dict(sample.metadata)))
-                for sample in reference.samples
-            ),
-            cell_type_mapping=dict(sorted(reference.cell_type_mapping.items())),
-            metadata=_json_round_trip(dict(reference.metadata)),
-            cell_metadata={
-                str(key): tuple(values) for key, values in sorted(reference.cell_metadata.items())
-            },
-        )
-        for reference in dataset.observations.references
-    )
-    observations = replace(
-        dataset.observations,
-        references=references,
-        spatial=replace(
-            spatial, coordinates=np.ascontiguousarray(spatial.coordinates, dtype=np.float32)
-        ),
-    )
+    observations = _normalized_observations(dataset.observations)
     # The content hash covers memory layout, and the task loads C-contiguous arrays.
     truth = dataset.region_contrast_truth
     groups = tuple(
@@ -161,26 +139,53 @@ def normalized_dataset_for_hash(
     )
 
 
+def normalized_slide_for_hash(observations: PreparedDataset) -> PreparedEvaluationDataset:
+    """A whole slide's content as the decon task hashes it: observations, no truth.
+
+    Slides are application datasets; the held-out views they contain carry the
+    truth, so the slide itself is hashed as an evaluation dataset without any.
+    """
+    observations.validate()
+    return PreparedEvaluationDataset(observations=_normalized_observations(observations))
+
+
+def _normalized_observations(observations: PreparedDataset) -> PreparedDataset:
+    spatial = observations.spatial
+    references = tuple(
+        replace(
+            reference,
+            samples=tuple(
+                replace(sample, metadata=_json_round_trip(dict(sample.metadata)))
+                for sample in reference.samples
+            ),
+            cell_type_mapping=dict(sorted(reference.cell_type_mapping.items())),
+            metadata=_json_round_trip(dict(reference.metadata)),
+            cell_metadata={
+                str(key): tuple(values) for key, values in sorted(reference.cell_metadata.items())
+            },
+        )
+        for reference in observations.references
+    )
+    return replace(
+        observations,
+        references=references,
+        spatial=replace(
+            spatial, coordinates=np.ascontiguousarray(spatial.coordinates, dtype=np.float32)
+        ),
+    )
+
+
+def write_slide_resources(folder: str | Path, observations: PreparedDataset) -> None:
+    """Write a whole slide's counts and metadata, laid out as a view's, without truth."""
+    observations.validate()
+    _write_observations(Path(folder), observations)
+
+
 def write_dataset_resources(folder: str | Path, dataset: PreparedEvaluationDataset) -> None:
     dataset.validate()
     root = Path(folder)
-    root.mkdir(parents=True, exist_ok=True)
     observations = dataset.observations
-    sparse.save_npz(root / "spatial_counts.npz", observations.spatial.counts, compressed=True)
-    _write_json(
-        root / "dataset.json",
-        {
-            "schema_version": 4,
-            "dataset_id": observations.dataset_id,
-            "spatial_gene_ids": list(observations.spatial_gene_ids),
-            "references": reference_metadata(observations.references),
-            "spatial_bin_ids": list(observations.spatial.bin_ids),
-            "spatial_sections": list(observations.spatial.sections),
-            "coordinates": np.asarray(observations.spatial.coordinates).tolist(),
-            "coordinate_unit": observations.spatial.coordinate_unit,
-            "reference_complete": observations.reference_complete,
-        },
-    )
+    _write_observations(root, observations)
 
     mask_rows = []
     mask_entries = []
@@ -225,6 +230,25 @@ def write_dataset_resources(folder: str | Path, dataset: PreparedEvaluationDatas
                 "axes": ["mask", "spatial_bin"],
                 "masks": mask_entries,
             },
+        },
+    )
+
+
+def _write_observations(root: Path, observations: PreparedDataset) -> None:
+    root.mkdir(parents=True, exist_ok=True)
+    sparse.save_npz(root / "spatial_counts.npz", observations.spatial.counts, compressed=True)
+    _write_json(
+        root / "dataset.json",
+        {
+            "schema_version": 4,
+            "dataset_id": observations.dataset_id,
+            "spatial_gene_ids": list(observations.spatial_gene_ids),
+            "references": reference_metadata(observations.references),
+            "spatial_bin_ids": list(observations.spatial.bin_ids),
+            "spatial_sections": list(observations.spatial.sections),
+            "coordinates": np.asarray(observations.spatial.coordinates).tolist(),
+            "coordinate_unit": observations.spatial.coordinate_unit,
+            "reference_complete": observations.reference_complete,
         },
     )
 

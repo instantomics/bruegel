@@ -707,6 +707,36 @@ export function FieldControl({
 }
 
 /** How a traced outline is cleaned up: spikes trimmed, near-straight corners dropped. */
+/** The drawing options of the cell and nucleus profile, behind the dock's Freehand arrow: what a
+ *  new outline does to those it overlaps, and how a traced one is cleaned up. */
+export function ProfileDrawingOptions({ drawing, onDrawing }: {
+  drawing: DrawingPreferences;
+  onDrawing: (preferences: DrawingPreferences) => void;
+}) {
+  return (
+    <>
+      <label className="profile-drawing-toggle">
+        <input type="checkbox" checked={drawing.autoTrim}
+          onChange={(event) => onDrawing({ ...drawing, autoTrim: event.target.checked })} />
+        <span>Auto-trim <kbd>A</kbd><small>Cut a new outline back where it overlaps cells, nuclei or empty regions; Shift as you finish it eats into them instead</small></span>
+      </label>
+      <label className="profile-drawing-toggle">
+        <input type="checkbox" checked={drawing.autoInclude}
+          onChange={(event) => onDrawing({ ...drawing, autoInclude: event.target.checked })} />
+        <span>Auto-include<small>Grow a new or grown cell over the nuclei lying inside it, and a cell over a new nucleus inside it</small></span>
+      </label>
+      {drawing.autoInclude && <label className="profile-drawing-control">
+        <span>Inside by at least</span>
+        <input type="range" aria-label="Auto-include nuclei lying inside a cell by at least, in percent"
+          min="0.1" max="0.95" step="0.05" value={drawing.includeShare}
+          onChange={(event) => onDrawing({ ...drawing, includeShare: Number(event.target.value) })} />
+        <output>{Math.round(drawing.includeShare * 100)}%</output>
+      </label>}
+      <DrawingCleanup drawing={drawing} onDrawing={onDrawing} />
+    </>
+  );
+}
+
 export function DrawingCleanup({ drawing, onDrawing }: {
   drawing: DrawingPreferences;
   onDrawing: (preferences: DrawingPreferences) => void;

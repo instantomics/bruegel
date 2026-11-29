@@ -926,6 +926,10 @@
     bottom: 76px;
   }
 
+  .studio .map-fab-group {
+    bottom: 128px;
+  }
+
   .studio .workbench-grid.table-open .annotation-table-panel {
     left: 16px;
     right: 16px;
@@ -1417,4 +1421,34 @@
   flex: 1 1 auto;
   height: 8px;
   border-radius: 4px;
+}
+
+/* the cell and nucleus profile: a cell's suggested types beside it, in the dock's glass */
+.studio .cell-suggestion {
+  background: var(--studio-glass);
+  border: 1px solid var(--studio-edge);
+  box-shadow: var(--studio-shadow);
+  backdrop-filter: blur(10px);
+}
+
+.studio .cell-suggestion-option:hover {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.studio .cell-suggestion-option.is-active {
+  background: var(--pt-accent-subtle);
+}
+
+/* the profile's "N to type" button, as Studio's other floating buttons: above the save button */
+.studio .map-fab {
+  color: var(--pt-text);
+  background: var(--studio-glass);
+  border-color: var(--studio-edge);
+  box-shadow: var(--studio-shadow);
+  backdrop-filter: blur(10px);
+}
+
+.studio .map-fab-group {
+  right: 16px;
+  bottom: 70px;
 }

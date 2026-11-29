@@ -165,7 +165,7 @@ export function MessageWithIds({ text, onShow, isKnown }: {
 }
 
 export interface ToolHelpItem {
-  icon: string;
+  icon: ToolIconName;
   name: string;
   description: string;
   shortcut?: string;
@@ -212,7 +212,7 @@ export function ToolHelp({ items, onClose }: { items: ToolHelpItem[]; onClose: (
           <ul className="tool-help-list">
             {items.map((item) => (
               <li key={item.name}>
-                <span className="tool-help-icon" dangerouslySetInnerHTML={{ __html: item.icon }} />
+                <span className="tool-help-icon"><ToolIcon name={item.icon} /></span>
                 <span>
                   <strong>{item.name}{item.shortcut && <kbd>{item.shortcut}</kbd>}</strong>
                   {item.description && <small>{item.description}</small>}

@@ -1,5 +1,6 @@
 import { searchExpression,searchGenes,useDebouncedSearch } from "./debouncedSearch";
 import { useEffect,useId,useRef,useState } from "react";
+import { createPortal } from "react-dom";
 import { MAX_OVERLAY_GENES } from "./overlaySemantics";
 import {
 ANNOTATION_PALETTE,cellTypeChoices
@@ -403,7 +404,7 @@ export function OverlayControl({
           ) : (
             <p className="expression-prompt">Configure colours and genes to render transcripts.</p>
           )}
-          {configureOpen && (
+          {configureOpen && createPortal(
             <div className="overlay-drawer-dock">
               <section
                 ref={configureModalRef}
@@ -594,7 +595,8 @@ export function OverlayControl({
                   </div>
                 </div>
               </section>
-            </div>
+            </div>,
+            configureButtonRef.current?.closest(".workbench") ?? document.body
           )}
         </div>
       )}

@@ -3433,6 +3433,10 @@ code,
 .profile-drawing-control { display: grid; grid-template-columns: 1fr 52px; gap: 2px 8px; align-items: center; margin-top: 8px; }
 .profile-drawing-control > span { grid-column: 1 / -1; color: var(--pt-text-muted, #68717d); font-size: 11px; }
 .profile-drawing-control > output { text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; }
+.profile-drawing-toggle { display: grid; grid-template-columns: auto 1fr; gap: 8px; align-items: start; margin-top: 8px; font-size: 12px; }
+.profile-drawing-toggle input { margin-top: 2px; }
+.profile-drawing-toggle small { display: block; color: var(--pt-text-muted, #68717d); font-size: 11px; line-height: 1.35; }
+.profile-drawing-toggle kbd { margin-left: 6px; }
 
 /* Cursors say what a click or drag does with the active tool. */
 .map-target[data-tool="draw"],

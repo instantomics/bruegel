@@ -181,3 +181,17 @@ def test_cells_coloured_and_filled_by_the_types_the_layer_opens_with(tmp_path: P
     assert a[0] > 240 and 100 < a[1] < 160  # A: its own colour (red), half filled over white
     assert tuple(_pixel(picture, 3.05, 8)[:3]) == (255, 0, 0)  # and outlined in it
     assert b[0] > 240 and 120 < b[2] < 150  # B: the palette's second colour (orange), half
+
+
+def test_small_dots_are_painted_as_pixels_strongest_on_top() -> None:
+    """Points of no grid (StrataMap's sites) zoomed out: a pixel block each, not an ellipse."""
+    from bruegel.drawing import draw_points
+
+    xs = np.array([10.0, 10.2, 40.0])
+    ys = np.array([10.0, 10.1, 30.0])
+    rgba = np.array([[255, 0, 0, 40], [0, 0, 255, 250], [0, 255, 0, 200]], np.uint8)
+    picture = np.asarray(draw_points(xs, ys, rgba, region=(0, 0, 64, 64), size=(16, 16),
+                                     grid=None, dot_radius=1.0))
+    assert tuple(picture[2, 2]) == (0, 0, 255, 250)  # the stronger of the two on top
+    assert tuple(picture[7, 10]) == (0, 255, 0, 200)
+    assert int((picture[..., 3] > 0).sum()) == 8  # two blocks of 2 x 2

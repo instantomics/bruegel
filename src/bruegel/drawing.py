@@ -204,10 +204,15 @@ def draw_points(
     pxs = (xs[selected] - x0) / scale
     pys = (ys[selected] - y0) / scale
     side = grid[0] / scale if grid else 0.0
-    if grid and side < 2.5:
+    # dots of a pixel or two (many points zoomed out: StrataMap's native sites, a million in
+    # a tile) are painted as pixels, as small bins are: an ellipse each takes seconds
+    small_dots = not grid and radius <= 1.5
+    if (grid and side < 2.5) or small_dots:
         # smaller than a few pixels: each bin fills its pixel(s), strongest on top. The
         # block is the bin's size rounded up: rounded down or to nearest, bins 1.4 px
         # apart painted 1 px each and left lines of empty pixels between them
+        if small_dots:
+            side = 2 * radius
         k = max(1, math.ceil(side))
         order = np.argsort(rgba[:, 3], kind="stable")
         ix = np.floor(pxs - side / 2).astype(np.int64)[order]

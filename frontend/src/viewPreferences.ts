@@ -428,7 +428,9 @@ function expressionKey(projectId: string): string {
 /** What a layer's start genes are, to know whether a browser's genes began as these. */
 export function startGenesKey(expression: ExpressionLayerSpec): string {
   return JSON.stringify((expression.genes ?? []).map((gene) =>
-    [gene.feature.feature_index, gene.color, gene.vmin, gene.vmax]));
+    gene.set
+      ? [gene.set.features.map((feature) => feature.feature_index), gene.color, gene.vmin, gene.vmax]
+      : [gene.feature.feature_index, gene.color, gene.vmin, gene.vmax]));
 }
 
 /** A layer as its project's config starts it: its start genes, or none. */
@@ -437,7 +439,8 @@ export function startExpressionViewState(expression: ExpressionLayerSpec): Expre
     feature: gene.feature,
     color: gene.color,
     vmin: String(gene.vmin),
-    vmax: String(gene.vmax)
+    vmax: String(gene.vmax),
+    ...(gene.set ? { set: { name: gene.set.name, features: gene.set.features } } : {})
   }));
   return genes.length ? { genes, from: startGenesKey(expression) } : { genes };
 }

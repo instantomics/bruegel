@@ -107,6 +107,17 @@ def test_genes_where_counted_on_the_image_at_its_opacity(tmp_path: Path) -> None
     assert np.abs(right - 100).max() <= 2  # not counted: the image, as it is
     assert picture.genes["expression:alpha"][0]["gene"] == "Alpha"
 
+    # a marker set is drawn as one gene, in its colour, where any of its genes was counted
+    sets = _project(tmp_path / "sets", expressions=[
+        {"expression_id": "genes", "label": "Genes", "cache_path": "expression"},
+        {"expression_id": "alpha", "label": "Alpha", "cache_path": "expression",
+         "visible": True, "opacity": 1.0,
+         "genes": [{"name": "Set", "genes": ["alpha", "nope"], "color": "#00ff00"}]}])
+    drawn = view.render(sets, size=256, show=["expression:alpha", "raster:image"])
+    assert drawn.genes["expression:alpha"][0]["genes"] == ["Alpha"]
+    assert drawn.skipped["expression:alpha"] == "no such gene: nope"
+    assert _pixel(drawn, 10, 10)[1] > 200 and _pixel(drawn, 10, 10)[0] < 80
+
     half = _project(tmp_path / "half", rasters=[{"raster_id": "image", "path": "image.zarr",
                                                  "opacity": 0.5}])
     faded = view.render(half, size=256, show=["raster:image"])

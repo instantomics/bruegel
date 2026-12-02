@@ -124,20 +124,47 @@ def expression_cache(expression: ResolvedExpression) -> ExpressionCache:
 
 
 def start_genes(expression: ResolvedExpression) -> tuple[list[dict[str, Any]], list[str]]:
-    """The genes a gene layer's config starts it with, as drawn: name, index, colour, range
-    (by default 0 to the gene's 99th percentile where counted); and the names not found."""
+    """The genes a gene layer's config starts it with, as drawn: name, index (``indices``: a
+    marker set's genes, drawn as their mean), colour, range (by default 0 to the gene's or
+    set's 99th percentile where counted); and the names not found."""
     cache = expression_cache(expression)
     found, missing = [], []
     for gene in expression.config.genes:
+        if gene.genes:
+            indices = []
+            for name in gene.genes:
+                index = cache.find(name)
+                if index is None:
+                    missing.append(name)
+                elif index not in indices:
+                    indices.append(index)
+            if not indices:
+                continue
+            low = 0.0 if gene.minimum is None else gene.minimum
+            high = _set_top(cache, tuple(indices)) if gene.maximum is None else gene.maximum
+            found.append({"gene": gene.name, "index": indices[0], "indices": tuple(indices),
+                          "genes": [cache.name(i) for i in indices],
+                          "color": gene.color.lower(), "minimum": low,
+                          "maximum": max(high, low + 1e-6)})
+            continue
         index = cache.find(gene.name)
         if index is None:
             missing.append(gene.name)
             continue
         low = 0.0 if gene.minimum is None else gene.minimum
         high = float(cache.positive_q99[index]) if gene.maximum is None else gene.maximum
-        found.append({"gene": cache.name(index), "index": index, "color": gene.color.lower(),
-                      "minimum": low, "maximum": max(high, low + 1e-6)})
+        found.append({"gene": cache.name(index), "index": index, "indices": (index,),
+                      "color": gene.color.lower(), "minimum": low,
+                      "maximum": max(high, low + 1e-6)})
     return found, missing
+
+
+def _set_top(cache: ExpressionCache, indices: tuple[int, ...]) -> float:
+    """A marker set's default top: the 99th percentile of its values where counted."""
+    _, values = drawing.channel_values(cache, indices)
+    positive = values[np.isfinite(values) & (values > 0)]
+    top = float(np.percentile(positive, 99)) if len(positive) else 1.0
+    return top if top > 0 else 1.0
 
 
 def overlay_values(overlay: ResolvedOverlay, filters: tuple = ()
@@ -266,7 +293,8 @@ def _genes(project: AnnotationProject, expression_id: str, region, size,
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     for g in reversed(genes):  # the last at the bottom, the first on top
         xs, ys, _strength, rgba = drawing.genes_layer(
-            cache, [((g["index"],), drawing.hex_rgb(g["color"]), g["minimum"], g["maximum"])])
+            cache, [(tuple(g.get("indices") or (g["index"],)), drawing.hex_rgb(g["color"]),
+                     g["minimum"], g["maximum"])])
         layer = drawing.draw_points(xs, ys, rgba, region=region, size=size, grid=grid,
                                     sites=sites)
         canvas = Image.alpha_composite(canvas, layer)

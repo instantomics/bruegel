@@ -369,13 +369,20 @@ class ExpressionFeature(ApiModel):
     default_vmax: float
 
 
+class ExpressionStartSet(ApiModel):
+    name: str
+    features: list[ExpressionFeature]
+
+
 class ExpressionStartGene(ApiModel):
-    """A gene the layer starts with, as its project's config names it."""
+    """A gene the layer starts with, as its project's config names it; of a marker set its
+    first gene, and ``set`` its genes."""
 
     feature: ExpressionFeature
     color: str
     vmin: float
     vmax: float
+    set: ExpressionStartSet | None = None
 
 
 class ExpressionDescriptor(ApiModel):
@@ -3174,11 +3181,10 @@ def create_annotation_app(
         project = _project(catalog, project_id)
         expression = _expression(project, expression_id)
         cache = _load_expression_cache(project, expression)
-        _, values = _channel_values(cache, _feature_indices(cache, features))
-        histogram = _histogram(values, bins)
-        positive = values[np.isfinite(values) & (values > 0)]
-        top = float(np.percentile(positive, 99)) if len(positive) else 1.0
-        return {**histogram, "default_vmin": 0.0, "default_vmax": top if top > 0 else 1.0}
+        indices = _feature_indices(cache, features)
+        _, values = _channel_values(cache, indices)
+        return {**_histogram(values, bins), "default_vmin": 0.0,
+                "default_vmax": _set_top(cache, indices)}
 
     @app.get(
         "/api/v1/annotations/{project_id}/expressions/{expression_id}/resolve",
@@ -4017,6 +4023,24 @@ def _expression_start_genes(
                 by_name.setdefault(value.casefold(), feature)
     found, missing = [], []
     for gene in expression.config.genes:
+        if gene.genes:
+            members = []
+            for name in gene.genes:
+                feature = by_name.get(name.strip().casefold())
+                if feature is None:
+                    missing.append(name)
+                elif feature not in members:
+                    members.append(feature)
+            if not members:
+                continue
+            low = 0.0 if gene.minimum is None else gene.minimum
+            high = (_set_top(cache, tuple(f.feature_index for f in members))
+                    if gene.maximum is None else gene.maximum)
+            found.append(ExpressionStartGene(
+                feature=members[0], color=gene.color.lower(), vmin=low,
+                vmax=max(high, low + 1e-6),
+                set=ExpressionStartSet(name=gene.name, features=members)))
+            continue
         feature = by_name.get(gene.name.strip().casefold())
         if feature is None:
             missing.append(gene.name)
@@ -4026,6 +4050,14 @@ def _expression_start_genes(
         found.append(ExpressionStartGene(feature=feature, color=gene.color.lower(),
                                          vmin=low, vmax=max(high, low + 1e-6)))
     return found, missing
+
+
+def _set_top(cache: _ExpressionCache, indices: tuple[int, ...]) -> float:
+    """A marker set's default top: the 99th percentile of its values where counted."""
+    _, values = _channel_values(cache, indices)
+    positive = values[np.isfinite(values) & (values > 0)]
+    top = float(np.percentile(positive, 99)) if len(positive) else 1.0
+    return top if top > 0 else 1.0
 
 
 def _expression_status(

@@ -158,12 +158,15 @@ class OverlayConfig(StrictModel):
 
 class ExpressionGeneConfig(StrictModel):
     """A gene an expression layer starts with (a host's file names it): its symbol or id,
-    its colour and its range (by default 0 to the gene's 99th percentile where counted)."""
+    its colour and its range (by default 0 to the gene's 99th percentile where counted).
+    With ``genes`` it is a marker set: those genes drawn as one, their mean per bin, and
+    ``name`` its label (its range by default 0 to the set's 99th percentile)."""
 
     name: str = Field(min_length=1)
     color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
     minimum: float | None = None
     maximum: float | None = None
+    genes: list[str] = Field(default_factory=list, max_length=500)
 
     @model_validator(mode="after")
     def validate_range(self) -> ExpressionGeneConfig:

@@ -369,6 +369,8 @@ export interface ExpressionStartGene {
   color: string;
   vmin: number;
   vmax: number;
+  /** a marker set: its label and genes (``feature`` is its first) */
+  set?: { name: string; features: ExpressionFeature[] } | null;
 }
 
 export interface ExpressionFeature {

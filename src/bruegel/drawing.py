@@ -151,6 +151,42 @@ def expression_lattice(cache: Any) -> tuple[float, float] | None:
     return found
 
 
+def spread_side(xs: np.ndarray, ys: np.ndarray) -> float | None:
+    """The side of the square each point has where points are spread evenly on no grid (one
+    over the square root of their density, image pixels): counted in boxes of about a hundred
+    points, the median of the boxes that hold any (most are inside the area, not at its
+    edge). None for fewer than 50 points."""
+    n = len(xs)
+    if n < 50:
+        return None
+    xs = np.asarray(xs, np.float64)
+    ys = np.asarray(ys, np.float64)
+    width = max(float(xs.max() - xs.min()), 1e-9)
+    height = max(float(ys.max() - ys.min()), 1e-9)
+    density = n / (width * height)  # over the points' box: at most what it is inside
+    for _ in range(2):  # boxes of about a hundred points at the density found so far
+        box = math.sqrt(100.0 / density)
+        cx = np.floor((xs - xs.min()) / box).astype(np.int64)
+        cy = np.floor((ys - ys.min()) / box).astype(np.int64)
+        counts = np.bincount(cx * (int(cy.max()) + 1) + cy)
+        density = float(np.median(counts[counts > 0])) / (box * box)
+    return 1.0 / math.sqrt(density)
+
+
+def expression_grid(cache: Any, squares: bool = False) -> tuple[float, float] | None:
+    """How an expression cache's bins are drawn: (side, angle) of the grid they are on, else,
+    when ``squares``, unturned squares of the area each has (``spread_side``); None: dots."""
+    found = expression_lattice(cache)
+    if found or not squares:
+        return found
+    key = ("spread", cache.identity)
+    if key not in LATTICES:
+        coordinates = np.asarray(cache.coordinates_yx[:], dtype=np.float64)
+        side = spread_side(coordinates[:, 1], coordinates[:, 0])
+        LATTICES[key] = (side, 0.0) if side else None
+    return LATTICES[key]
+
+
 def hex_rgb(value: str) -> tuple[int, int, int]:
     """'#rrggbb' or 'rrggbb' as (r, g, b); ValueError when it is no colour."""
     value = value.strip().lstrip("#")

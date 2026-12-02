@@ -39,6 +39,7 @@ from ._shared_files import open_shared
 from ._tile_cache import TileCache
 from .drawing import channel_values as _channel_values
 from .drawing import draw_points
+from .drawing import expression_grid as _expression_grid
 from .drawing import expression_lattice as _expression_lattice
 from .drawing import genes_layer as _genes_layer
 from .drawing import lattice as _lattice
@@ -86,7 +87,7 @@ RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
 _OVERLAY_RENDERER_VERSION = 7  # 7: a minimum the config says hides the bins at or below it
-_EXPRESSION_RENDERER_VERSION = 5
+_EXPRESSION_RENDERER_VERSION = 6
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
@@ -3125,7 +3126,7 @@ def create_annotation_app(
             x=x,
             y=y,
             zero_transparent=True,
-            lattice=_expression_lattice(cache),
+            lattice=_expression_grid(cache, expression.config.squares),
         )
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
@@ -3285,7 +3286,7 @@ def create_annotation_app(
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
         from PIL import Image
 
-        lattice = _expression_lattice(cache)
+        lattice = _expression_grid(cache, expression.config.squares)
         canvas = None
         # the last asked for at the bottom, the first on top
         for (_, _, _, _, size), (xs, ys, strength, rgba) in reversed(list(zip(genes, layers))):

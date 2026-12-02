@@ -261,7 +261,7 @@ def _genes(project: AnnotationProject, expression_id: str, region, size,
 
     expression = project.expression(expression_id)
     cache = expression_cache(expression)
-    grid = drawing.expression_lattice(cache)
+    grid = drawing.expression_grid(cache, expression.config.squares)
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     for g in reversed(genes):  # the last at the bottom, the first on top
         xs, ys, _strength, rgba = drawing.genes_layer(

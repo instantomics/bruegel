@@ -180,6 +180,10 @@ class ExpressionConfig(StrictModel):
     opacity: float = Field(default=0.72, ge=0.0, le=1.0)
     #: the genes the layer starts with, the first on top (one to twelve; none: people pick)
     genes: list[ExpressionGeneConfig] = Field(default_factory=list, max_length=12)
+    #: observations on no grid (StrataMap's native sites, about one a µm²) drawn as squares of
+    #: the area each has (one over their density), unturned, at every zoom as a grid's bins
+    #: are; else as dots, close up only
+    squares: bool = False
 
 
 class TranscriptGeneConfig(StrictModel):

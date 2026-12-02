@@ -171,7 +171,8 @@ def test_the_reader_knows_the_capture_area_from_every_listed_bin() -> None:
     np.testing.assert_allclose(corners, [[195, 95], [245, 95], [245, 135], [195, 135]])
 
 
-def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING):
+def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING,
+                 jitter: float = 0.0, squares: bool = False):
     """A grid in a 4096 px image of eight levels: far zoomed out, a bin is under a pixel."""
     root = tmp_path / "big"
     root.mkdir()
@@ -188,6 +189,8 @@ def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING):
         {"name": "x", "type": "space"}], "datasets": datasets}]
     jj, ii = np.meshgrid(np.arange(60), np.arange(60))
     xy = np.column_stack([1000 + jj.ravel() * spacing, 1000 + ii.ravel() * spacing])
+    # sites on no grid (StrataMap's): each moved off its place by up to ``jitter`` bins
+    xy += np.random.default_rng(3).uniform(-jitter, jitter, xy.shape) * spacing
     counts = np.column_stack([np.full(len(xy), 5.0), np.full(len(xy), 1.0)]).astype(np.float32)
     adata = anndata.AnnData(
         X=sparse.csr_matrix(counts), obs=pd.DataFrame(index=[f"b{i}" for i in range(len(xy))]),
@@ -206,7 +209,7 @@ def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING):
         "coordinate_extent": [0.0, 0.0, float(size), float(size)],
         "rasters": [{"raster_id": "image", "path": "image.zarr"}],
         "expressions": [{"expression_id": "genes", "label": "Genes",
-                         "cache_path": "expression"}],
+                         "cache_path": "expression", "squares": squares}],
     }, root)
 
     class Catalog:
@@ -220,6 +223,22 @@ def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING):
             return iter([project])
 
     return TestClient(create_annotation_app(catalog=Catalog()))
+
+
+def test_sites_on_no_grid_are_squares_of_their_area_at_every_zoom(tmp_path: Path) -> None:
+    """StrataMap's native sites: about one a µm², on no grid. As squares of the area each has
+    they cover the tissue close up, and far zoomed out they still colour their pixels."""
+    client = _big_project(tmp_path, with_area=False, jitter=0.35, squares=True)
+    alpha = client.get("/api/v1/annotations/big/expressions/genes/features",
+                       params={"q": "Alpha"}).json()["features"][0]
+    url = "/api/v1/annotations/big/expressions/genes/genes/{}/{}/{}.png"
+    gene = {"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}"}
+    # full resolution (level 7, tiles of 512): the sites' tile, well inside them
+    close = _pixels(client.get(url.format(7, 2, 2), params=gene))[40:300, 40:300, 3]
+    assert (close > 0).mean() > 0.85  # squares that nearly touch, not dots with gaps
+    # level 0 of eight: a site under a twentieth of a pixel, still there (dots were not)
+    far = np.argwhere(_pixels(client.get(url.format(0, 0, 0), params=gene))[..., 3] > 0)
+    assert len(far) > 0 and far.min() >= 7 and far.max() <= 11
 
 
 def test_far_zoomed_out_bins_still_colour_their_pixels(tmp_path: Path) -> None:

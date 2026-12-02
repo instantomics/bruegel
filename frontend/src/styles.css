@@ -3621,18 +3621,148 @@ code,
 
 .expression-gene {
   display: grid;
-  grid-template-columns: 26px minmax(0, 1fr) auto 22px 22px;
+  grid-template-columns: 26px minmax(0, 1fr) auto 22px;
   align-items: center;
   gap: 6px;
 }
 
+/* a gene or marker set of a gene layer: its colour, its name (what is read), its eye, and
+   a caret to its genes, range and size */
+.gene-row {
+  grid-template-columns: 12px minmax(0, 1fr) 18px 14px;
+  gap: 7px;
+  min-height: 22px;
+}
+
+.expression-gene.gene-row input.gene-swatch {
+  width: 12px;
+  height: 12px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.gene-row .gene-swatch::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+
+.gene-row .gene-swatch::-webkit-color-swatch {
+  border: 0;
+  border-radius: 3px;
+}
+
+.gene-row .gene-swatch::-moz-color-swatch {
+  border: 0;
+  border-radius: 3px;
+}
+
+.gene-name {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.gene-count,
+.gene-invalid {
+  margin-left: 5px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--pt-text-muted, #68717d);
+}
+
+.gene-invalid {
+  color: #b91c1c;
+}
+
+.gene-more {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pt-text-muted, #68717d);
+  cursor: pointer;
+}
+
+.gene-more .caret {
+  width: 9px;
+  height: 9px;
+}
+
+.gene-details {
+  display: grid;
+  gap: 6px;
+  margin: 4px 0 2px 19px;
+}
+
+.gene-details .expression-range-slider {
+  margin: 0;
+}
+
+/* a gene's range in its settings: a low histogram, the two numbers on one line beside
+   their words */
+.gene-details .expression-range-track,
+.gene-details .expression-range-track svg {
+  height: 20px !important;
+}
+
+.gene-details .expression-range-numbers {
+  margin-top: 8px;
+}
+
+.gene-details .expression-range-numbers label {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 10px;
+}
+
+.gene-details .expression-range-numbers .pt-input {
+  width: 60px;
+  height: 20px;
+  min-height: 0;
+  padding: 0 4px;
+  font-size: 11px;
+}
+
+.set-genes {
+  display: grid;
+  gap: 5px;
+}
+
+.gene-remove {
+  justify-self: start;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--pt-text-muted, #68717d);
+  font-size: 11px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+.gene-remove:hover {
+  color: #b91c1c;
+}
+
 /* a gene or marker set switched off: kept in its layer, not drawn */
 .expression-gene-eye {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   border: 0;
   background: none;
   padding: 0;
   cursor: pointer;
   color: var(--pt-text-muted, #68717d);
+}
+
+.expression-gene-eye svg {
+  width: 14px;
+  height: 14px;
 }
 
 .gene-hidden .expression-gene > :not(.expression-gene-eye) {
@@ -4149,6 +4279,20 @@ code,
 
 .expression-genes .layer-list-ordered {
   padding: 0;
+  gap: 0;
+}
+
+/* a gene layer's rows: as tall as their text, the handle beside it */
+.expression-genes .layer-item {
+  grid-template-columns: 12px minmax(0, 1fr);
+  align-items: start;
+}
+
+.expression-genes .layer-handle {
+  width: 12px;
+  height: 22px;
+  margin-top: 0;
+  font-size: 11px;
 }
 
 /* transcripts as puncta: the layer's genes, all transcripts, planes; the tip of a dot */

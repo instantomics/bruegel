@@ -238,25 +238,64 @@ def expression_sites(cache: Any, voronoi: bool = False) -> Sites | None:
 
 
 def voronoi_cells(pxs: np.ndarray, pys: np.ndarray, rgba: np.ndarray, sites_x: np.ndarray,
-                  sites_y: np.ndarray, reach: float, size: tuple[int, int]) -> np.ndarray:
+                  sites_y: np.ndarray, side: float, size: tuple[int, int],
+                  grow: float = 1.0) -> np.ndarray:
     """A picture (height, width, RGBA) of the coloured points' Voronoi cells among all the
     sites (picture pixels; the coloured points are among them): each pixel takes the colour
-    of the site nearest to it, when that one is coloured and at most ``reach`` away."""
+    of the site nearest to it, when that one is coloured and at most ``side`` away.
+
+    ``grow`` (a layer's size): below 1 each cell is inset from its edges by ``(1 - grow) *
+    side / 2``, leaving even gaps between the cells; above 1 a coloured site also takes a disc around it as
+    wide as ``grow * side`` (as wide as its square was), over the sites around it that are
+    not coloured and beyond the tissue, the nearer coloured site where discs meet: a gene
+    counted in a few sites shows as round patches, one counted everywhere as before. At 1,
+    the cells."""
     from scipy.spatial import cKDTree
 
     width, height = size
     raster = np.zeros((height, width, 4), np.uint8)
     if not len(pxs) or not len(sites_x):
         return raster
-    tree = cKDTree(np.column_stack([sites_x, sites_y]))
-    colours = np.zeros((len(sites_x) + 1, 4), np.uint8)  # the last: no site within reach
+    sites = np.column_stack([sites_x, sites_y])
+    tree = cKDTree(sites)
+    colours = np.zeros((len(sites_x) + 1, 4), np.uint8)  # the last: no site at all
     order = np.argsort(rgba[:, 3], kind="stable")  # the strongest of a site's last
     _, mine = tree.query(np.column_stack([pxs, pys])[order])
     colours[mine] = rgba[order]
+    coloured = colours[:, 3] > 0
     gx, gy = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
-    _, nearest = tree.query(np.column_stack([gx.ravel(), gy.ravel()]),
-                            distance_upper_bound=reach, workers=1)
-    return colours[nearest].reshape(height, width, 4)
+    pixels = np.column_stack([gx.ravel(), gy.ravel()])
+    far = side * max(grow / 2, 1.0)
+    distance, nearest = tree.query(pixels, distance_upper_bound=far, workers=1)
+    at = np.flatnonzero(coloured[nearest] & (distance <= side))
+    if grow < 1.0 and len(at):
+        # inset by a margin from every edge, as tiles with grout between them (shrunk
+        # toward its site, a cell whose site is near its edge became a wedge): the distance
+        # to the edge with a neighbour t is (|p - t|² - |p - s|²) / (2 |s - t|)
+        margin = (1.0 - grow) * side / 2
+        d, i = tree.query(pixels[at], k=min(7, len(sites)), workers=1)
+        own = sites[i[:, 0]]
+        edge = np.full(len(at), side - d[:, 0])  # the reach, around the tissue
+        for j in range(1, d.shape[1]):
+            other = np.where(i[:, j, None] < len(sites), sites[np.minimum(i[:, j], len(sites) - 1)],
+                             np.inf)
+            apart = np.hypot(*(other - own).T)
+            with np.errstate(invalid="ignore"):
+                edge = np.minimum(edge, (d[:, j] ** 2 - d[:, 0] ** 2) / (2 * apart))
+        at = at[edge >= margin]
+    flat = np.zeros((len(pixels), 4), np.uint8)
+    flat[at] = colours[nearest[at]]
+    if grow > 1.0:
+        # the pixels of sites not coloured (or beyond the tissue): the nearest coloured
+        # site's, within its disc
+        ids = np.unique(mine)
+        rest = np.flatnonzero(flat[:, 3] == 0)
+        if len(rest):
+            d_c, i_c = cKDTree(sites[ids]).query(pixels[rest], distance_upper_bound=far,
+                                                 workers=1)
+            take = d_c <= grow * side / 2
+            flat[rest[take]] = colours[ids[i_c[take]]]
+    return flat.reshape(height, width, 4)
 
 
 def hex_rgb(value: str) -> tuple[int, int, int]:
@@ -338,11 +377,11 @@ def draw_points(
         return Image.fromarray(raster, "RGBA")
     if grid and sites is not None:
         # the cells' edges lie halfway to the neighbours: every site near the tile, coloured
-        # or not, bounds them. As far as a site reaches (``grid``'s side, its size times)
-        reach = grid[0] / scale
+        # or not, bounds them. ``grid``'s side is the sites' times the layer's size: that
+        # shrinks or grows the cells (``voronoi_cells``)
         near_x, near_y = sites.near(region, max(grid[0], sites.side) * 1.5)
         raster = voronoi_cells(pxs, pys, rgba, (near_x - x0) / scale, (near_y - y0) / scale,
-                               reach, size)
+                               sites.side / scale, size, grow=grid[0] / sites.side)
         return Image.fromarray(raster, "RGBA")
     draw = ImageDraw.Draw(canvas, "RGBA")
     order = np.argsort(rgba[:, 3], kind="stable")  # the strongest drawn last, on top

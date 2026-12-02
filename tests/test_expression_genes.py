@@ -240,9 +240,36 @@ def test_sites_on_no_grid_are_their_voronoi_cells_and_squares_far_out(tmp_path: 
     # beyond the last site by more than a site's side: nothing
     edge = 1000 + 59 * SPACING + 0.35 * SPACING - 1024 + 2 * SPACING
     assert not close[:300, int(edge):].any()
+    # a size: below 1 the cells are inset, gaps between them
+    half = {"gene": gene["gene"] + ":0.5"}
+    inset = _pixels(client.get(url.format(7, 2, 2), params=half))[40:300, 40:300, 3]
+    assert 0.1 < (inset > 0).mean() < 0.6
     # level 0 of eight: a site under a twentieth of a pixel, still there (dots were not)
     far = np.argwhere(_pixels(client.get(url.format(0, 0, 0), params=gene))[..., 3] > 0)
     assert len(far) > 0 and far.min() >= 7 and far.max() <= 11
+
+
+def test_a_few_coloured_sites_grow_into_round_patches() -> None:
+    """Above 1, a site a gene was counted in also takes a disc as wide as the size says
+    over its neighbours the gene was not counted in (Clec4f's few sites among Alb's)."""
+    from bruegel import drawing
+
+    rng = np.random.default_rng(1)
+    jj, ii = np.meshgrid(np.arange(40), np.arange(40))
+    xy = np.column_stack([jj.ravel(), ii.ravel()]) * 10.0 + rng.uniform(-3, 3, (1600, 2))
+    order = np.argsort(xy[:, 0])
+    xs, ys = xy[order, 0], xy[order, 1]
+    sites = drawing.Sites(xs.astype(np.float32), ys.astype(np.float32), 10.0)
+    one = np.flatnonzero((np.abs(xs - 200) < 6) & (np.abs(ys - 200) < 6))[:1]
+    rgba = np.array([[255, 0, 0, 255]], np.uint8)
+
+    def area(size: float) -> int:
+        picture = drawing.draw_points(xs[one], ys[one], rgba, region=(150, 150, 250, 250),
+                                      size=(100, 100), grid=(10.0 * size, 0.0), sites=sites)
+        return int((np.asarray(picture)[..., 3] > 0).sum())
+
+    assert 60 < area(1) < 160  # its own cell, about 10 by 10
+    assert 0.8 < area(3) / (np.pi * 15 ** 2) < 1.2  # a disc 30 wide
 
 
 def test_far_zoomed_out_bins_still_colour_their_pixels(tmp_path: Path) -> None:

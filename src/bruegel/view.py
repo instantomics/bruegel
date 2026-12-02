@@ -145,7 +145,7 @@ def start_genes(expression: ResolvedExpression) -> tuple[list[dict[str, Any]], l
             found.append({"gene": gene.name, "index": indices[0], "indices": tuple(indices),
                           "genes": [cache.name(i) for i in indices],
                           "color": gene.color.lower(), "minimum": low,
-                          "maximum": max(high, low + 1e-6)})
+                          "maximum": max(high, low + 1e-6), "size": gene.size or 1.0})
             continue
         index = cache.find(gene.name)
         if index is None:
@@ -155,7 +155,7 @@ def start_genes(expression: ResolvedExpression) -> tuple[list[dict[str, Any]], l
         high = float(cache.positive_q99[index]) if gene.maximum is None else gene.maximum
         found.append({"gene": cache.name(index), "index": index, "indices": (index,),
                       "color": gene.color.lower(), "minimum": low,
-                      "maximum": max(high, low + 1e-6)})
+                      "maximum": max(high, low + 1e-6), "size": gene.size or 1.0})
     return found, missing
 
 
@@ -295,7 +295,9 @@ def _genes(project: AnnotationProject, expression_id: str, region, size,
         xs, ys, _strength, rgba = drawing.genes_layer(
             cache, [(tuple(g.get("indices") or (g["index"],)), drawing.hex_rgb(g["color"]),
                      g["minimum"], g["maximum"])])
-        layer = drawing.draw_points(xs, ys, rgba, region=region, size=size, grid=grid,
+        scale = float(g.get("size") or 1.0)  # its squares, times a bin's (as the tiles)
+        layer = drawing.draw_points(xs, ys, rgba, region=region, size=size,
+                                    grid=(grid[0] * scale, grid[1]) if grid else None,
                                     sites=sites)
         canvas = Image.alpha_composite(canvas, layer)
     return canvas

@@ -371,6 +371,8 @@ export interface ExpressionStartGene {
   vmax: number;
   /** a marker set: its label and genes (``feature`` is its first) */
   set?: { name: string; features: ExpressionFeature[] } | null;
+  /** its squares' size, times a bin's */
+  size?: number | null;
 }
 
 export interface ExpressionFeature {

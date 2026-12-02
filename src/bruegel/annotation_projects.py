@@ -160,13 +160,16 @@ class ExpressionGeneConfig(StrictModel):
     """A gene an expression layer starts with (a host's file names it): its symbol or id,
     its colour and its range (by default 0 to the gene's 99th percentile where counted).
     With ``genes`` it is a marker set: those genes drawn as one, their mean per bin, and
-    ``name`` its label (its range by default 0 to the set's 99th percentile)."""
+    ``name`` its label (its range by default 0 to the set's 99th percentile). ``size``: its
+    squares, times a bin's."""
 
     name: str = Field(min_length=1)
     color: str = Field(pattern=r"^#[0-9a-fA-F]{6}$")
     minimum: float | None = None
     maximum: float | None = None
     genes: list[str] = Field(default_factory=list, max_length=500)
+    #: its squares' size, times a bin's (as the viewer's size slider)
+    size: float | None = Field(default=None, ge=0.1, le=5.0)
 
     @model_validator(mode="after")
     def validate_range(self) -> ExpressionGeneConfig:

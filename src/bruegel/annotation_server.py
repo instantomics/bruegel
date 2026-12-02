@@ -41,6 +41,7 @@ from .drawing import channel_values as _channel_values
 from .drawing import draw_points
 from .drawing import expression_grid as _expression_grid
 from .drawing import expression_lattice as _expression_lattice
+from .drawing import expression_sites as _expression_sites
 from .drawing import genes_layer as _genes_layer
 from .drawing import lattice as _lattice
 from .drawing import values_rgba
@@ -87,7 +88,7 @@ RASTER_JPEG_QUALITY = 95
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 _GROUP_COLORS = ("#ef8354", "#38bdf8", "#a78bfa", "#2dd4bf", "#facc15", "#fb7185")
 _OVERLAY_RENDERER_VERSION = 7  # 7: a minimum the config says hides the bins at or below it
-_EXPRESSION_RENDERER_VERSION = 6
+_EXPRESSION_RENDERER_VERSION = 7  # 7: sites on no grid as Voronoi cells
 _POINT_OVERZOOM_LEVELS = 3
 _OVERLAY_CACHE_SIZE = 8
 _CATEGORY_INDEX_CACHE_SIZE = 8
@@ -3126,7 +3127,8 @@ def create_annotation_app(
             x=x,
             y=y,
             zero_transparent=True,
-            lattice=_expression_grid(cache, expression.config.squares),
+            lattice=_expression_grid(cache, expression.config.voronoi),
+            sites=_expression_sites(cache, expression.config.voronoi),
         )
         if tile is None:
             raise BackendError("annotation_tile_not_found", "Unknown tile.", status_code=404)
@@ -3286,7 +3288,8 @@ def create_annotation_app(
             return Response(status_code=304, headers={"ETag": f'"{etag}"'})
         from PIL import Image
 
-        lattice = _expression_grid(cache, expression.config.squares)
+        lattice = _expression_grid(cache, expression.config.voronoi)
+        sites = _expression_sites(cache, expression.config.voronoi)
         canvas = None
         # the last asked for at the bottom, the first on top
         for (_, _, _, _, size), (xs, ys, strength, rgba) in reversed(list(zip(genes, layers))):
@@ -3294,6 +3297,7 @@ def create_annotation_app(
                 xs, ys, strength, (0.0, 1.0),
                 dimensions=_project_dimensions(project), z=z, x=x, y=y,
                 lattice=(lattice[0] * size, lattice[1]) if lattice else None, colors=rgba,
+                sites=sites,
             )
             if image is None:
                 canvas = None
@@ -4735,12 +4739,14 @@ def _overlay_tile_image(
     lattice: tuple[float, float] | None | bool = True,
     colors: np.ndarray | None = None,
     floor: float | None = None,
+    sites: Any = None,
 ) -> Any:
     """A tile of points (``drawing.draw_points``): bins of a grid (Visium HD) as squares of
     the bin's size, turned as the grid is (``lattice``: (side in image pixels, angle in
     radians); True: found from the points themselves; None/False: dots), at every zoom;
-    other points (transcripts) as dots, only close up. ``colors``: an RGBA per point; else
-    magma over ``value_range``."""
+    other points (transcripts) as dots, only close up; ``sites``: all the points of a layer on
+    no grid, which close up are drawn as their Voronoi cells. ``colors``: an RGBA per point;
+    else magma over ``value_range``."""
     from PIL import Image
 
     height, width, shapes = dimensions
@@ -4764,7 +4770,7 @@ def _overlay_tile_image(
               (x + 1) * TILE_SIZE * scale, (y + 1) * TILE_SIZE * scale)
     return draw_points(xs[keep], ys[keep], rgba[keep], region=region,
                        size=(TILE_SIZE, TILE_SIZE), grid=lattice or None,
-                       dot_radius=max(1.0, 4.0 / scale))
+                       dot_radius=max(1.0, 4.0 / scale), sites=sites)
 
 
 def _expression_outline(project: AnnotationProject, expression: ResolvedExpression):

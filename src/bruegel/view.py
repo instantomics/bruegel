@@ -261,12 +261,14 @@ def _genes(project: AnnotationProject, expression_id: str, region, size,
 
     expression = project.expression(expression_id)
     cache = expression_cache(expression)
-    grid = drawing.expression_grid(cache, expression.config.squares)
+    grid = drawing.expression_grid(cache, expression.config.voronoi)
+    sites = drawing.expression_sites(cache, expression.config.voronoi)
     canvas = Image.new("RGBA", size, (0, 0, 0, 0))
     for g in reversed(genes):  # the last at the bottom, the first on top
         xs, ys, _strength, rgba = drawing.genes_layer(
             cache, [((g["index"],), drawing.hex_rgb(g["color"]), g["minimum"], g["maximum"])])
-        layer = drawing.draw_points(xs, ys, rgba, region=region, size=size, grid=grid)
+        layer = drawing.draw_points(xs, ys, rgba, region=region, size=size, grid=grid,
+                                    sites=sites)
         canvas = Image.alpha_composite(canvas, layer)
     return canvas
 

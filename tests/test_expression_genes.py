@@ -172,7 +172,7 @@ def test_the_reader_knows_the_capture_area_from_every_listed_bin() -> None:
 
 
 def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING,
-                 jitter: float = 0.0, squares: bool = False):
+                 jitter: float = 0.0, voronoi: bool = False):
     """A grid in a 4096 px image of eight levels: far zoomed out, a bin is under a pixel."""
     root = tmp_path / "big"
     root.mkdir()
@@ -209,7 +209,7 @@ def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING,
         "coordinate_extent": [0.0, 0.0, float(size), float(size)],
         "rasters": [{"raster_id": "image", "path": "image.zarr"}],
         "expressions": [{"expression_id": "genes", "label": "Genes",
-                         "cache_path": "expression", "squares": squares}],
+                         "cache_path": "expression", "voronoi": voronoi}],
     }, root)
 
     class Catalog:
@@ -225,17 +225,21 @@ def _big_project(tmp_path: Path, with_area: bool, spacing: float = SPACING,
     return TestClient(create_annotation_app(catalog=Catalog()))
 
 
-def test_sites_on_no_grid_are_squares_of_their_area_at_every_zoom(tmp_path: Path) -> None:
-    """StrataMap's native sites: about one a µm², on no grid. As squares of the area each has
-    they cover the tissue close up, and far zoomed out they still colour their pixels."""
-    client = _big_project(tmp_path, with_area=False, jitter=0.35, squares=True)
+def test_sites_on_no_grid_are_their_voronoi_cells_and_squares_far_out(tmp_path: Path) -> None:
+    """StrataMap's native sites: about one a µm², on no grid. Close up each is the area nearer
+    to it than to any other, so they tile the tissue without gaps or overlaps and stop at its
+    edge; far zoomed out they still colour their pixels."""
+    client = _big_project(tmp_path, with_area=False, jitter=0.35, voronoi=True)
     alpha = client.get("/api/v1/annotations/big/expressions/genes/features",
                        params={"q": "Alpha"}).json()["features"][0]
     url = "/api/v1/annotations/big/expressions/genes/genes/{}/{}/{}.png"
     gene = {"gene": f"{alpha['feature_index']}:ff0000:0:{alpha['default_vmax']}"}
-    # full resolution (level 7, tiles of 512): the sites' tile, well inside them
-    close = _pixels(client.get(url.format(7, 2, 2), params=gene))[40:300, 40:300, 3]
-    assert (close > 0).mean() > 0.85  # squares that nearly touch, not dots with gaps
+    # full resolution (level 7, tiles of 512): the sites' tile, well inside them, filled
+    close = _pixels(client.get(url.format(7, 2, 2), params=gene))[..., 3]
+    assert (close[40:300, 40:300] > 0).mean() > 0.99
+    # beyond the last site by more than a site's side: nothing
+    edge = 1000 + 59 * SPACING + 0.35 * SPACING - 1024 + 2 * SPACING
+    assert not close[:300, int(edge):].any()
     # level 0 of eight: a site under a twentieth of a pixel, still there (dots were not)
     far = np.argwhere(_pixels(client.get(url.format(0, 0, 0), params=gene))[..., 3] > 0)
     assert len(far) > 0 and far.min() >= 7 and far.max() <= 11

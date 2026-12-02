@@ -1,18 +1,44 @@
 """Drawing bins and points on a map, the same for the viewer's tiles and for a picture of a
 region (``bruegel.view``): bins of a grid (Visium HD) as squares of the bin's size turned as
 the grid is, a bin smaller than a pixel giving its pixel its colour, the strongest bin of a
-pixel on top; other points as dots. numpy and PIL only (scipy to find a grid)."""
+pixel on top; points on no grid (StrataMap's native sites) as the area nearer to each than to
+any other (its Voronoi cell); other points as dots. numpy and PIL only (scipy to find a grid
+and the nearest site)."""
 
 from __future__ import annotations
 
 import math
+import threading
 from collections import OrderedDict
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 LATTICES: OrderedDict[tuple[Any, ...], tuple[float, float] | None] = OrderedDict()
 MAGMA_LUT = None
+#: the sites of the expression caches drawn as Voronoi cells, by cache identity (the last two)
+SITES: OrderedDict[str, Sites] = OrderedDict()
+_SITES_LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class Sites:
+    """Every observation of a layer on no grid (image pixels), sorted by x, and the side of
+    the square of the area each has (``spread_side``): what a Voronoi cell is bounded by. A
+    cell reaches at most ``side`` from its site, so a gap in the tissue stays a gap."""
+
+    xs: np.ndarray
+    ys: np.ndarray
+    side: float
+
+    def near(self, region: tuple[float, float, float, float],
+             margin: float) -> tuple[np.ndarray, np.ndarray]:
+        x0, y0, x1, y1 = region
+        left, right = np.searchsorted(self.xs, [x0 - margin, x1 + margin])
+        ys = self.ys[left:right]
+        keep = (ys >= y0 - margin) & (ys < y1 + margin)
+        return self.xs[left:right][keep], ys[keep]
 
 
 def lattice(xs: np.ndarray, ys: np.ndarray) -> tuple[float, float] | None:
@@ -173,11 +199,12 @@ def spread_side(xs: np.ndarray, ys: np.ndarray) -> float | None:
     return 1.0 / math.sqrt(density)
 
 
-def expression_grid(cache: Any, squares: bool = False) -> tuple[float, float] | None:
+def expression_grid(cache: Any, voronoi: bool = False) -> tuple[float, float] | None:
     """How an expression cache's bins are drawn: (side, angle) of the grid they are on, else,
-    when ``squares``, unturned squares of the area each has (``spread_side``); None: dots."""
+    when ``voronoi``, unturned squares of the area each has (``spread_side``), what a site is
+    zoomed out (``expression_sites`` close up); None: dots."""
     found = expression_lattice(cache)
-    if found or not squares:
+    if found or not voronoi:
         return found
     key = ("spread", cache.identity)
     if key not in LATTICES:
@@ -185,6 +212,51 @@ def expression_grid(cache: Any, squares: bool = False) -> tuple[float, float] | 
         side = spread_side(coordinates[:, 1], coordinates[:, 0])
         LATTICES[key] = (side, 0.0) if side else None
     return LATTICES[key]
+
+
+def expression_sites(cache: Any, voronoi: bool = False) -> Sites | None:
+    """All of an expression cache's sites, when they are drawn as Voronoi cells (``voronoi``
+    and on no grid): 17 million of a StrataMap sample, some 200 MB, kept for the last two."""
+    if not voronoi:
+        return None
+    grid = expression_grid(cache, voronoi)
+    if not grid or expression_lattice(cache):
+        return None
+    with _SITES_LOCK:
+        if cache.identity in SITES:
+            SITES.move_to_end(cache.identity)
+            return SITES[cache.identity]
+        coordinates = np.asarray(cache.coordinates_yx[:], dtype=np.float32)
+        order = np.argsort(coordinates[:, 1], kind="stable")
+        sites = Sites(np.ascontiguousarray(coordinates[order, 1]),
+                      np.ascontiguousarray(coordinates[order, 0]), grid[0])
+        del coordinates, order
+        SITES[cache.identity] = sites
+        while len(SITES) > 2:
+            SITES.popitem(last=False)
+        return sites
+
+
+def voronoi_cells(pxs: np.ndarray, pys: np.ndarray, rgba: np.ndarray, sites_x: np.ndarray,
+                  sites_y: np.ndarray, reach: float, size: tuple[int, int]) -> np.ndarray:
+    """A picture (height, width, RGBA) of the coloured points' Voronoi cells among all the
+    sites (picture pixels; the coloured points are among them): each pixel takes the colour
+    of the site nearest to it, when that one is coloured and at most ``reach`` away."""
+    from scipy.spatial import cKDTree
+
+    width, height = size
+    raster = np.zeros((height, width, 4), np.uint8)
+    if not len(pxs) or not len(sites_x):
+        return raster
+    tree = cKDTree(np.column_stack([sites_x, sites_y]))
+    colours = np.zeros((len(sites_x) + 1, 4), np.uint8)  # the last: no site within reach
+    order = np.argsort(rgba[:, 3], kind="stable")  # the strongest of a site's last
+    _, mine = tree.query(np.column_stack([pxs, pys])[order])
+    colours[mine] = rgba[order]
+    gx, gy = np.meshgrid(np.arange(width) + 0.5, np.arange(height) + 0.5)
+    _, nearest = tree.query(np.column_stack([gx.ravel(), gy.ravel()]),
+                            distance_upper_bound=reach, workers=1)
+    return colours[nearest].reshape(height, width, 4)
 
 
 def hex_rgb(value: str) -> tuple[int, int, int]:
@@ -216,11 +288,14 @@ def draw_points(
     grid: tuple[float, float] | None,
     dots: bool = True,
     dot_radius: float = 4.0,
+    sites: Sites | None = None,
 ) -> Any:
     """Points (image pixels) in their colours on a transparent picture of ``size`` (width,
     height) showing ``region`` (x0, y0, x1, y1). ``grid`` (side, angle): the points are bins
     of it, drawn as its squares; else dots of ``dot_radius`` picture pixels, only when
-    ``dots``. ``xs`` sorted. Where bins share a pixel, the most opaque is seen."""
+    ``dots``. ``sites``: all the points of a layer on no grid (``grid`` the squares of their
+    area): close up, each point is drawn as its Voronoi cell among them, as far as ``grid``'s
+    side from it. ``xs`` sorted. Where bins share a pixel, the most opaque is seen."""
     from PIL import Image, ImageDraw
 
     width, height = size
@@ -260,6 +335,14 @@ def draw_points(
                 cx, cy = ix + dx, iy + dy
                 inside = (cx >= 0) & (cx < width) & (cy >= 0) & (cy < height)
                 raster[cy[inside], cx[inside]] = painted[inside]
+        return Image.fromarray(raster, "RGBA")
+    if grid and sites is not None:
+        # the cells' edges lie halfway to the neighbours: every site near the tile, coloured
+        # or not, bounds them. As far as a site reaches (``grid``'s side, its size times)
+        reach = grid[0] / scale
+        near_x, near_y = sites.near(region, max(grid[0], sites.side) * 1.5)
+        raster = voronoi_cells(pxs, pys, rgba, (near_x - x0) / scale, (near_y - y0) / scale,
+                               reach, size)
         return Image.fromarray(raster, "RGBA")
     draw = ImageDraw.Draw(canvas, "RGBA")
     order = np.argsort(rgba[:, 3], kind="stable")  # the strongest drawn last, on top

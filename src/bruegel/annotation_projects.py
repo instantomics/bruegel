@@ -170,6 +170,8 @@ class ExpressionGeneConfig(StrictModel):
     genes: list[str] = Field(default_factory=list, max_length=500)
     #: its squares' size, times a bin's (as the viewer's size slider)
     size: float | None = Field(default=None, ge=0.1, le=5.0)
+    #: drawn when the layer opens (off: listed in the layer, switched on by its eye)
+    visible: bool = True
 
     @model_validator(mode="after")
     def validate_range(self) -> ExpressionGeneConfig:

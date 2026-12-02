@@ -384,6 +384,7 @@ class ExpressionStartGene(ApiModel):
     vmax: float
     set: ExpressionStartSet | None = None
     size: float | None = None
+    visible: bool = True
 
 
 class ExpressionDescriptor(ApiModel):
@@ -4039,7 +4040,7 @@ def _expression_start_genes(
                     if gene.maximum is None else gene.maximum)
             found.append(ExpressionStartGene(
                 feature=members[0], color=gene.color.lower(), vmin=low,
-                vmax=max(high, low + 1e-6), size=gene.size,
+                vmax=max(high, low + 1e-6), size=gene.size, visible=gene.visible,
                 set=ExpressionStartSet(name=gene.name, features=members)))
             continue
         feature = by_name.get(gene.name.strip().casefold())
@@ -4050,7 +4051,7 @@ def _expression_start_genes(
         high = feature.default_vmax if gene.maximum is None else gene.maximum
         found.append(ExpressionStartGene(feature=feature, color=gene.color.lower(),
                                          vmin=low, vmax=max(high, low + 1e-6),
-                                         size=gene.size))
+                                         size=gene.size, visible=gene.visible))
     return found, missing
 
 

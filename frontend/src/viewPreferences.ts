@@ -429,8 +429,8 @@ function expressionKey(projectId: string): string {
 export function startGenesKey(expression: ExpressionLayerSpec): string {
   return JSON.stringify((expression.genes ?? []).map((gene) =>
     gene.set
-      ? [gene.set.features.map((feature) => feature.feature_index), gene.color, gene.vmin, gene.vmax, gene.size ?? 1]
-      : [gene.feature.feature_index, gene.color, gene.vmin, gene.vmax, gene.size ?? 1]));
+      ? [gene.set.features.map((feature) => feature.feature_index), gene.color, gene.vmin, gene.vmax, gene.size ?? 1, gene.visible ?? true]
+      : [gene.feature.feature_index, gene.color, gene.vmin, gene.vmax, gene.size ?? 1, gene.visible ?? true]));
 }
 
 /** A layer as its project's config starts it: its start genes, or none. */
@@ -441,7 +441,8 @@ export function startExpressionViewState(expression: ExpressionLayerSpec): Expre
     vmin: String(gene.vmin),
     vmax: String(gene.vmax),
     ...(gene.set ? { set: { name: gene.set.name, features: gene.set.features } } : {}),
-    ...(gene.size ? { size: gene.size } : {})
+    ...(gene.size ? { size: gene.size } : {}),
+    ...(gene.visible === false ? { hidden: true } : {})
   }));
   return genes.length ? { genes, from: startGenesKey(expression) } : { genes };
 }

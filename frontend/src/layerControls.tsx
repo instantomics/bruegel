@@ -811,7 +811,7 @@ function ExpressionGeneRow({
   const valid = Number.isFinite(lo) && Number.isFinite(hi) && hi > lo;
   const size = gene.size ?? 1;
   return (
-    <div className={open ? "expression-gene-item open" : "expression-gene-item"}>
+    <div className={`expression-gene-item${open ? " open" : ""}${gene.hidden ? " gene-hidden" : ""}`}>
       <div className="expression-gene">
         <input
           type="color"
@@ -835,6 +835,14 @@ function ExpressionGeneRow({
           {size !== 1 && <span className="expression-gene-size">×{shortNumber(size)}</span>}
           <Caret open={open} />
         </button>
+        <button
+          type="button"
+          className="expression-gene-eye"
+          aria-label={`${gene.hidden ? "Show" : "Hide"} ${name}`}
+          aria-pressed={!gene.hidden}
+          title={`${gene.hidden ? "Show" : "Hide"} ${name}`}
+          onClick={() => onChange({ hidden: !gene.hidden })}
+        ><EyeIcon visible={!gene.hidden} /></button>
         <button
           type="button"
           className="expression-gene-remove"

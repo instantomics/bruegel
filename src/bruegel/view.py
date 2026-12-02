@@ -145,7 +145,8 @@ def start_genes(expression: ResolvedExpression) -> tuple[list[dict[str, Any]], l
             found.append({"gene": gene.name, "index": indices[0], "indices": tuple(indices),
                           "genes": [cache.name(i) for i in indices],
                           "color": gene.color.lower(), "minimum": low,
-                          "maximum": max(high, low + 1e-6), "size": gene.size or 1.0})
+                          "maximum": max(high, low + 1e-6), "size": gene.size or 1.0,
+                          "visible": gene.visible})
             continue
         index = cache.find(gene.name)
         if index is None:
@@ -155,7 +156,8 @@ def start_genes(expression: ResolvedExpression) -> tuple[list[dict[str, Any]], l
         high = float(cache.positive_q99[index]) if gene.maximum is None else gene.maximum
         found.append({"gene": cache.name(index), "index": index, "indices": (index,),
                       "color": gene.color.lower(), "minimum": low,
-                      "maximum": max(high, low + 1e-6), "size": gene.size or 1.0})
+                      "maximum": max(high, low + 1e-6), "size": gene.size or 1.0,
+                      "visible": gene.visible})
     return found, missing
 
 
@@ -369,11 +371,14 @@ def render(
     show: list[str] | None = None,
     shapes: dict[str, list[dict[str, Any]]] | None = None,
     puncta: dict[str, list[dict[str, Any]]] | None = None,
+    genes: dict[str, list[str]] | None = None,
 ) -> Picture:
     """A region (x0, y0, x1, y1 in image pixels; default: the whole project) with its shown
     layers, ``size`` pixels on its longer side. ``shapes``: a group's features to draw
     instead of its file's (a host's saved version). ``puncta``: a puncta layer's genes
-    ({name, color, size}) instead of its config's."""
+    ({name, color, size}) instead of its config's. ``genes``: of a gene layer (its key), the
+    genes or marker sets to draw by name, whether its config starts them on or off (else the
+    ones it starts on)."""
     from PIL import Image
 
     if region is None:
@@ -394,13 +399,21 @@ def render(
         if kind == "raster":
             layer = _raster(project, ident, region, out)
         elif kind == "expression":
-            genes, missing = start_genes(project.expression(ident))
-            picture.genes[key] = genes
+            started, missing = start_genes(project.expression(ident))
+            asked = (genes or {}).get(key)
+            if asked is not None:
+                names = {n.casefold() for n in asked}
+                if unknown := names - {g["gene"].casefold() for g in started}:
+                    raise KeyError(f"{key}: no gene or set {', '.join(sorted(unknown))}")
+                drawn = [g for g in started if g["gene"].casefold() in names]
+            else:
+                drawn = [g for g in started if g.get("visible", True)]
+            picture.genes[key] = drawn
             if missing:
                 picture.skipped[key] = f"no such gene: {', '.join(missing)}"
-            if not genes:
+            if not drawn:
                 continue
-            layer = _genes(project, ident, region, out, genes)
+            layer = _genes(project, ident, region, out, drawn)
         elif kind == "transcripts":
             genes, missing = _puncta_genes(project, ident, (puncta or {}).get(ident))
             picture.genes[key] = [{"gene": g["name"], "color": g["color"]} for g in genes]
@@ -556,6 +569,7 @@ def plot(
     shapes: dict[str, list[dict[str, Any]]] | None = None,
     legend: bool = True,
     puncta: dict[str, list[dict[str, Any]]] | None = None,
+    genes: dict[str, list[str]] | None = None,
 ) -> Any:
     """``render`` in matplotlib: the picture on ``ax`` (a new figure when None) with its
     axes in image pixels, and a legend of the genes drawn. Returns the axes."""

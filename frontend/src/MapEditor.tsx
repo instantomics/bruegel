@@ -313,6 +313,7 @@ function expressionTileUrl(
 ): string | undefined {
   // the genes whose range can be read: each in its colour and size, the first on top, in one tile
   const genes = (state?.genes ?? []).filter((gene) => {
+    if (gene.hidden) return false;
     const low = Number(gene.vmin);
     const high = Number(gene.vmax);
     return gene.vmin.trim() !== "" && gene.vmax.trim() !== "" && Number.isFinite(low) && Number.isFinite(high) && high > low;

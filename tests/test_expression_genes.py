@@ -379,7 +379,8 @@ def test_a_layer_starts_with_the_genes_its_config_names(tmp_path: Path) -> None:
          "genes": [{"name": "beta", "color": "#17BECF", "maximum": 2.0},
                    {"name": "Alpha", "color": "#e4572e"},
                    {"name": "Gamma", "color": "#000000"},
-                   {"name": "KC set", "genes": ["alpha", "Beta", "Delta"], "color": "#00ff00"}]},
+                   {"name": "KC set", "genes": ["alpha", "Beta", "Delta"], "color": "#00ff00",
+                    "visible": False}]},
     ])
     plain, kc = client.get("/api/v1/annotations/bins").json()["expressions"]
     assert plain["genes"] == [] and plain["diagnostics"] == []
@@ -388,7 +389,7 @@ def test_a_layer_starts_with_the_genes_its_config_names(tmp_path: Path) -> None:
     assert beta["color"] == "#17becf" and beta["vmin"] == 0 and beta["vmax"] == 2.0
     assert alpha["vmax"] == alpha["feature"]["default_vmax"] and alpha["set"] is None
     # a marker set: its genes found, its range the set's own (as its histogram says)
-    assert both["set"]["name"] == "KC set"
+    assert both["set"]["name"] == "KC set" and both["visible"] is False and beta["visible"]
     assert [f["feature_symbol"] for f in both["set"]["features"]] == ["Alpha", "Beta"]
     members = "+".join(str(f["feature_index"]) for f in both["set"]["features"])
     hist = client.get(kc["set_histogram_url"].replace("{features}", members)).json()

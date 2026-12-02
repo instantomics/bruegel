@@ -373,6 +373,8 @@ export interface ExpressionStartGene {
   set?: { name: string; features: ExpressionFeature[] } | null;
   /** its squares' size, times a bin's */
   size?: number | null;
+  /** drawn when the layer opens (false: listed, switched on by its eye) */
+  visible?: boolean;
 }
 
 export interface ExpressionFeature {
@@ -399,6 +401,8 @@ export interface ExpressionGene {
   set?: { name: string; features: ExpressionFeature[] };
   /** the squares' size, times a bin's (1 when not given) */
   size?: number;
+  /** switched off: kept in the layer, not drawn */
+  hidden?: boolean;
 }
 
 export interface ExpressionViewState {

@@ -118,6 +118,21 @@ def test_genes_where_counted_on_the_image_at_its_opacity(tmp_path: Path) -> None
     assert drawn.skipped["expression:alpha"] == "no such gene: nope"
     assert _pixel(drawn, 10, 10)[1] > 200 and _pixel(drawn, 10, 10)[0] < 80
 
+    # a set switched off is not drawn, unless a picture asks for it by name
+    off = _project(tmp_path / "off", expressions=[
+        {"expression_id": "genes", "label": "Genes", "cache_path": "expression"},
+        {"expression_id": "alpha", "label": "Alpha", "cache_path": "expression",
+         "visible": True, "opacity": 1.0,
+         "genes": [{"name": "Set", "genes": ["alpha"], "color": "#00ff00", "visible": False}]}])
+    plain = view.render(off, size=256, show=["expression:alpha", "raster:image"])
+    assert plain.genes["expression:alpha"] == []
+    assert np.abs(_pixel(plain, 10, 10) - 100).max() <= 2
+    asked = view.render(off, size=256, show=["expression:alpha", "raster:image"],
+                        genes={"expression:alpha": ["set"]})
+    assert _pixel(asked, 10, 10)[1] > 200
+    with pytest.raises(KeyError):
+        view.render(off, size=256, show=["expression:alpha"], genes={"expression:alpha": ["x"]})
+
     half = _project(tmp_path / "half", rasters=[{"raster_id": "image", "path": "image.zarr",
                                                  "opacity": 0.5}])
     faded = view.render(half, size=256, show=["raster:image"])

@@ -1,9 +1,6 @@
 [build-system]
-requires = ["setuptools>=41", "wheel", "setuptools_scm[toml]>=6.2", "numpy"]
+requires = ["setuptools>=77", "wheel", "setuptools_scm[toml]>=6.2", "numpy"]
 build-backend = "setuptools.build_meta"
-
-[tool.setuptools-git-versioning]
-enabled = true
 
 [project]
 name = "bruegel"
@@ -31,7 +28,8 @@ dependencies = [
     "zarr>=2.18",
 ]
 dynamic = ["version", "readme"]
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 
 [project.urls]
 "Homepage" = "https://github.com/instantomics/bruegel"
